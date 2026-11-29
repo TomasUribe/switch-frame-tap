@@ -20,10 +20,14 @@
  *   - a full-screen one (the power menu: hold POWER) - the same, kept at
  *     half size (a whole buffer does not fit the area).
  *   - Tesla / Ultrahand (nx-ovlloader) draws 2 x 448x720 RGBA4444 (1344 KB,
- *     premultiplied). Its presents come through vi:m (wrapped while this is
- *     on); while it presents, the buffer it last queued is looked at 10 times
- *     a second (30 while its picture keeps changing - someone navigating it)
- *     and converted to RGBA8 when it changed; it is attached only then (attaching stalls it
+ *     premultiplied). libultrahand overlays (Status Monitor's MangoHUD / Mini
+ *     / FPS / Micro) ask for larger layers instead (1280x720, 832x1080 docked
+ *     pixel-perfect, ...): those are found by region size and their leftmost
+ *     448x720 is streamed (applet_mitm_teslageo.hpp). Its presents come
+ *     through vi:m (wrapped while this is on); while it presents, the buffer
+ *     it last queued is looked at 10 times a second (30 while its picture
+ *     keeps changing - someone navigating it) and converted to RGBA8 when it
+ *     changed; it is attached only then (attaching stalls it
  *     while a debug event waits; events are answered every 10 ms).
  * Both go into an area of the VIC's own output buffer that streaming does not
  * use (applet_mitm_nv.cpp lends it while the engines are up), double-
@@ -49,6 +53,7 @@
 #include "applet_mitm_uibinder.hpp"
 #include "applet_mitm_ovlprobe.hpp"
 #include "applet_mitm_overlay.hpp"
+#include "applet_mitm_teslageo.hpp"
 #include "vic40_config.hpp"
 
 namespace ams::mitm::applet {
@@ -201,6 +206,29 @@ namespace ams::mitm::applet {
                 addr = next;
             }
             return 0;
+        }
+        /* Tesla / Ultrahand layers come in several sizes (teslageo): the
+         * device-shared region whose size matches a known geometry. Returns
+         * the table index, or -1. */
+        int FindTeslaEntry(svc::Handle h, u64 *out_base) {
+            u64 addr = 0;
+            for (u32 guard = 0; guard < 4096; ++guard) {
+                svc::MemoryInfo mi = {};
+                svc::PageInfo pi = {};
+                if (!DbgQuery(h, std::addressof(mi), std::addressof(pi), addr) || mi.size == 0) { break; }
+                const bool dev = (static_cast<u32>(mi.attribute) & svc::MemoryAttribute_DeviceShared) != 0 || mi.device_count != 0;
+                if (dev && (mi.permission & svc::MemoryPermission_Read) != 0) {
+                    const int e = teslageo::FindFirst(mi.size);
+                    if (e >= 0) {
+                        if (out_base != nullptr) { *out_base = mi.base_address; }
+                        return e;
+                    }
+                }
+                const u64 next = mi.base_address + mi.size;
+                if (next <= addr) { break; }
+                addr = next;
+            }
+            return -1;
         }
         /* keep: stay attached without the region (Tesla makes its buffers as it
          * opens - ovl3d found none 0.3 s in, detached and waited 5 s, and a
@@ -494,6 +522,11 @@ namespace ams::mitm::applet {
         constinit u32 g_tesla_gen_seen = 0, g_tesla_hash = 0;
         constinit u64 g_tesla_next_ns = 0, g_tesla_busy_until = 0;
         constinit u32 g_tesla_misses = 0;
+        /* geometry of Tesla's current buffers (teslageo): index into
+         * kEntries, or -1 while unknown. Larger libultrahand layers stream
+         * their leftmost 448x720. */
+        constinit int g_tesla_geo = -1;
+        constinit u32 g_tesla_empty = 0;   /* empty looks in a row while presenting */
         /* what each of our two Tesla buffers holds, strip by strip */
         constinit u32 g_tesla_held[2][6] = {};
         constinit bool g_tesla_held_valid[2] = {};
@@ -513,31 +546,95 @@ namespace ams::mitm::applet {
              * it, or Horizon OC's live numbers), 10 while it sits still */
             g_tesla_next_ns = now + (now < g_tesla_busy_until ? UINT64_C(50000000) : UINT64_C(100000000));
             const u32 gen = g_tesla_buffers_gen.load(std::memory_order_relaxed);
-            if (g_tesla.h != svc::InvalidHandle && gen != g_tesla_gen_seen) { g_tesla.base = 0; g_tesla_held_valid[0] = g_tesla_held_valid[1] = false; }   /* new buffers: find them again */
+            if (g_tesla.h != svc::InvalidHandle && gen != g_tesla_gen_seen) { g_tesla.base = 0; g_tesla_geo = -1; g_tesla_empty = 0; g_tesla_held_valid[0] = g_tesla_held_valid[1] = false; }   /* new buffers: find them again */
             g_tesla_gen_seen = gen;
-            if (g_tesla.h == svc::InvalidHandle && !Attach(g_tesla, TeslaProgramId, TeslaRegion, true)) { return; }
-            if (g_tesla.base == 0) {
-                /* looked for again every look while it presents */
-                g_tesla.base = FindRegion(g_tesla.h, TeslaRegion);
-                if (g_tesla.base == 0) {
-                    if (++g_tesla_misses == 10) { static_cast<void>(FindRegion(g_tesla.h, TeslaRegion, "Tesla (no 1344 KB region after 10 looks)")); }
+            if (g_tesla.h == svc::InvalidHandle) {
+                /* attach without demanding a region yet: the geometry (stock
+                 * 1344 KB or a larger libultrahand layer) is discovered below */
+                if (NowNs() < g_tesla.retry_at) { return; }
+                g_tesla.retry_at = NowNs() + UINT64_C(5000000000);
+                const u64 pid = PidOf(TeslaProgramId);
+                if (pid == 0) { return; }
+                svc::Handle h = svc::InvalidHandle;
+                if (const Result rc = svc::DebugActiveProcess(std::addressof(h), pid); R_FAILED(rc)) {
+                    LogLine("overlays: %s (pid %llu) - DebugActiveProcess rc=0x%x", g_tesla.name, static_cast<unsigned long long>(pid), rc.GetValue());
                     return;
                 }
-                if (g_tesla_misses != 0) { LogLine("overlays: Tesla frame buffers at %010llx after %u look(s)", static_cast<unsigned long long>(g_tesla.base), g_tesla_misses); }
-                g_tesla_misses = 0;
+                u32 nev = 0;
+                static_cast<void>(DbgResume(h, std::addressof(nev)));
+                g_tesla.h = h;
+                g_tesla.base = 0;
+                g_tesla_geo = -1;
+                LogLine("overlays: %s attached (pid %llu)", g_tesla.name, static_cast<unsigned long long>(pid));
             }
+            if (g_tesla.base == 0 || g_tesla_geo < 0) {
+                /* looked for again every look while it presents */
+                u64 base = 0;
+                const int e = FindTeslaEntry(g_tesla.h, std::addressof(base));
+                if (e < 0) {
+                    if (++g_tesla_misses == 10) {
+                        LogLine("overlays: Tesla (no known frame-buffer region after 10 looks)");
+                        static_cast<void>(FindRegion(g_tesla.h, TeslaRegion, "Tesla regions"));
+                    }
+                    return;
+                }
+                g_tesla.base = base;
+                g_tesla_geo = e;
+                g_tesla_empty = 0;
+                const auto &ge = teslageo::kEntries[e];
+                if (e == 0) {
+                    LogLine("overlays: Tesla frame buffers at %010llx after %u look(s)", static_cast<unsigned long long>(g_tesla.base), g_tesla_misses);
+                } else {
+                    LogLine("overlays: Tesla frame buffers %ux%u at %010llx - streaming their leftmost 448x720", ge.w, ge.h, static_cast<unsigned long long>(g_tesla.base));
+                }
+                g_tesla_misses = 0;
+                g_tesla_held_valid[0] = g_tesla_held_valid[1] = false;
+            }
+            const auto &geo = teslageo::kEntries[g_tesla_geo];
+            const u64 geo_buf = teslageo::BufOf(geo);
             const u32 slot = g_tesla_slot.load(std::memory_order_relaxed) & 1;
-            const u64 src = g_tesla.base + slot * TeslaSrcBuf;
             u8 *in = g_cached + CachedTeslaIn, *out = g_cached + CachedTeslaOut;
-            /* a menu sits still most of the time: one read, and a conversion
-             * only when the picture changed */
-            if (!DbgRead(g_tesla.h, in, src, TeslaSrcBuf)) { g_tesla.base = 0; return; }   /* its buffers went: find the new ones */
+            /* the leftmost 448 px of each 128-row band, whatever the layer's
+             * width (bands are cols*8 KB apart); bands past the layer's height
+             * read as transparent. A menu sits still most of the time: convert
+             * only when the picture changed. */
+            for (u32 r = 0; r < 6; ++r) {
+                if (r < geo.bands) {
+                    if (!DbgRead(g_tesla.h, in + r * TeslaSrcRow, g_tesla.base + teslageo::BandSrcOff(slot, geo_buf, geo.cols, r), teslageo::kBandBytes)) { g_tesla.base = 0; g_tesla_geo = -1; return; }   /* its buffers went: find the new ones */
+                } else {
+                    std::memset(in + r * TeslaSrcRow, 0, TeslaSrcRow);
+                }
+            }
             Pump(g_tesla);
             /* a hash per 128-row strip: Horizon OC's live numbers change
              * every frame, but only in a strip or two - ovl3f converted the
              * whole picture each time (6-8 s of CPU a minute) */
             u32 rh[6], h = 2166136261u;
             for (u32 r = 0; r < 6; ++r) { rh[r] = Fnv(in + r * TeslaSrcRow, TeslaSrcRow); h = (h ^ rh[r]) * 16777619u; }
+            /* wrong stride on a region-size collision reads padding: all zero
+             * while Tesla presents. After ~2 s try the alternate geometry with
+             * the same region size (1280x720 <-> 1920x480 Micro). */
+            {
+                bool empty = true;
+                for (size_t i = 0; i < TeslaSrcBuf; i += 4) {
+                    u32 w = 0;
+                    std::memcpy(std::addressof(w), in + i, sizeof(w));
+                    if (w != 0) { empty = false; break; }
+                }
+                if (empty) {
+                    if (++g_tesla_empty >= 20) {
+                        const int nxt = teslageo::FindNext(teslageo::RegionOf(geo), g_tesla_geo);
+                        if (nxt >= 0) {
+                            g_tesla_geo = nxt;
+                            g_tesla_empty = 0;
+                            g_tesla_held_valid[0] = g_tesla_held_valid[1] = false;
+                            const auto &ng = teslageo::kEntries[nxt];
+                            LogLine("overlays: Tesla reads empty - trying %ux%u instead", ng.w, ng.h);
+                            return;
+                        }
+                    }
+                } else { g_tesla_empty = 0; }
+            }
             const u32 pub = g_tesla_pub.load(std::memory_order_relaxed);
             if ((pub & 2) && h == g_tesla_hash) { return; }
             g_tesla_busy_until = now + UINT64_C(1000000000);
