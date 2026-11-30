@@ -59,7 +59,7 @@ namespace ams::mitm::applet {
             const Result rc = svc::QueryMemoryMapping(std::addressof(va), std::addressof(got), phys, size);
             LogLine("dcprobe: map %08llx (%llu KB): rc=0x%x va=%llx size=%llx", static_cast<unsigned long long>(phys),
                     static_cast<unsigned long long>(size / 1024), rc.GetValue(), static_cast<unsigned long long>(va), static_cast<unsigned long long>(got));
-            return R_SUCCEEDED(rc) && va != 0 && got >= size ? reinterpret_cast<volatile u32 *>(va) : nullptr;
+            return R_SUCCEEDED(rc) && va != 0 && got >= size ? reinterpret_cast<volatile u32 *>(static_cast<uintptr_t>(va)) : nullptr;
         }
 
         /* CAR: CLK_OUT_ENB_L (word 4) and RST_DEVICES_L (word 1), DISP1 bit 27, DISP2 bit 26 */
