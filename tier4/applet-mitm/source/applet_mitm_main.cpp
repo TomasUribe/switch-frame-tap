@@ -19,6 +19,7 @@
 #include "applet_mitm_am.hpp"
 #include "applet_mitm_audout.hpp"
 #include "applet_mitm_log.hpp"
+#include "applet_mitm_dcprobe.hpp"
 #include "applet_mitm_nv.hpp"
 #include "applet_mitm_nvdrv.hpp"
 #include "applet_mitm_nvjpg.hpp"
@@ -566,6 +567,7 @@ namespace ams {
                     if (t == 0 && (i == 40 || i == 200 || (i > 200 && i % 1200 == 0))) { mitm::applet::LogStackUse(); }
                     LogAppletLimits();
                     mitm::applet::UiProbeStep();   /* v0.7.14 research: off without probe-ui.txt */
+                    mitm::applet::DcProbeStep();   /* research: off without probe-dc.txt */
                     ScreenFollowStream();
                 }
                 /* v0.7.15 (#33): no breadcrumb while a stream runs - its SD
@@ -1172,7 +1174,7 @@ namespace ams {
         /* M76: this line used to print jpg=off before jpg was parsed, and
          * called every build a "read-only observer". The flag dump below is
          * the record of what this boot armed. */
-        mitm::applet::LogLine("applet-mitm v0.7.24-beta6: up (grc IPC interceptor %s), built against Atmosphere %d.%d.%d",
+        mitm::applet::LogLine("applet-mitm v0.7.24-dc1: up (grc IPC interceptor %s), built against Atmosphere %d.%d.%d",
                               mitm::applet::g_grc_armed ? "ARMED" : "off",
                               ATMOSPHERE_RELEASE_VERSION_MAJOR, ATMOSPHERE_RELEASE_VERSION_MINOR, ATMOSPHERE_RELEASE_VERSION_MICRO);
         {

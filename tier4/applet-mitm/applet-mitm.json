@@ -163,6 +163,33 @@
         {
             "type": "handle_table_size",
             "value": 512
+        },
+        {
+            "type": "map",
+            "value": {
+                "address": "0x54200000",
+                "size": "0x40000",
+                "is_ro": true,
+                "is_io": true
+            }
+        },
+        {
+            "type": "map",
+            "value": {
+                "address": "0x54240000",
+                "size": "0x40000",
+                "is_ro": true,
+                "is_io": true
+            }
+        },
+        {
+            "type": "map",
+            "value": {
+                "address": "0x60006000",
+                "size": "0x1000",
+                "is_ro": true,
+                "is_io": true
+            }
         }
     ]
 }
