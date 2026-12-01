@@ -29,6 +29,7 @@
  * request = _NV_IOWR(0, 0x01, sizeof) -> 0xC0??0001 with ?? = total size.
  */
 #include "applet_mitm_nv.hpp"
+#include "applet_mitm_dcprobe.hpp"
 #include "applet_mitm_sm.hpp"
 #include "applet_mitm_log.hpp"
 #include "applet_mitm_dmdbg.hpp"
@@ -796,6 +797,56 @@ namespace ams::mitm::applet {
                 return false;
             }
             return true;
+        }
+
+        /* research probe 2 (applet_mitm_dcprobe.cpp, "pin" in probe-dc.txt): each
+         * of the game's swapchain buffers opened by its nvmap id, pinned in our
+         * VIC channel for a moment, its device address logged next to the
+         * display's windows, then unpinned and freed in the same pass. Run on
+         * the stream thread, which owns the channel; nothing is kept. */
+        void DcPinProbe(u32 vfd, u32 nvmap_fd) {
+            u32 ids[8] = {}, nids = 0;
+            const u32 n = g_game_surface.num_slots < 8 ? g_game_surface.num_slots : 8;
+            for (u32 k = 0; k < n; ++k) {
+                const u32 id = g_game_surface.slot_nvmap[k] != 0 ? g_game_surface.slot_nvmap[k] : g_game_surface.nvmap_id;
+                bool dup = id == 0;
+                for (u32 m = 0; m < nids && !dup; ++m) { dup = ids[m] == id; }
+                if (!dup) { ids[nids++] = id; }
+            }
+            char wins[160];
+            int wl = 0;
+            for (u32 k = 0; k < 6 && wl >= 0 && static_cast<size_t>(wl) < sizeof(wins); ++k) {
+                if (const u64 a = DcWindowAddress(k); a != 0) {
+                    wl += std::snprintf(wins + wl, sizeof(wins) - wl, " DC%u.%c %llx", k / 3, 'A' + k % 3, static_cast<unsigned long long>(a));
+                }
+            }
+            LogLine("   dcpin: the display shows%s; %u buffer object(s) of the game's %u slot(s)", wl > 0 ? wins : " nothing read", nids, n);
+            for (u32 m = 0; m < nids; ++m) {
+                struct { u32 id; u32 handle; } a = { ids[m], 0 };
+                u32 nverr = 0;
+                const ::Result rc = NvIoctl(nvmap_fd, NvmapIocFromId, std::addressof(a), sizeof(a), std::addressof(nverr));
+                if (R_FAILED(rc) || nverr != 0 || a.handle == 0) {
+                    LogLine("   dcpin: nvmap id %u: FROM_ID rc=0x%x nverr=%u", ids[m], rc, nverr);
+                    continue;
+                }
+                u32 iova = 0;
+                MapCmdBuffer(vfd, a.handle, std::addressof(iova), "dcpin", 0);
+                if (iova != 0) { UnmapCmdBuffer(vfd, a.handle); }
+                static_cast<void>(NvmapFree(nvmap_fd, a.handle));
+                char line[200];
+                int len = std::snprintf(line, sizeof(line), "   dcpin: nvmap id %u -> VIC address %#x; slots there:", ids[m], iova);
+                bool hit = false;
+                for (u32 k = 0; k < n && len > 0 && static_cast<size_t>(len) < sizeof(line); ++k) {
+                    const u32 id = g_game_surface.slot_nvmap[k] != 0 ? g_game_surface.slot_nvmap[k] : g_game_surface.nvmap_id;
+                    if (id != ids[m]) { continue; }
+                    const u64 at = static_cast<u64>(iova) + g_game_surface.slot_offset[k];
+                    bool shown = false;
+                    for (u32 w = 0; w < 6; ++w) { if (const u64 d = DcWindowAddress(w); d != 0 && (d & 0xFFFFFFFFFull) == at) { shown = true; } }
+                    hit = hit || shown;
+                    len += std::snprintf(line + len, sizeof(line) - len, " %u@%llx%s", k, static_cast<unsigned long long>(at), shown ? " (on screen)" : "");
+                }
+                LogLine("%s%s", line, hit ? " - the display's address: the VIC can read it in place" : "");
+            }
         }
 
         /* Three jobs, run back-to-back in one probe so a single reboot answers
@@ -8924,6 +8975,7 @@ namespace ams::mitm::applet {
                  * 1080p picture (docked/undocked, ReverseNX)? SizeCheck: a few
                  * 4-byte reads around the 720p corner and the game's crop, every
                  * 250 ms. */
+                if (live && DcPinDue()) { DcPinProbe(vfd, nvmap_fd); }   /* research probe 2 (off without "pin" in probe-dc.txt) */
                 if (live && s.size_check_ok) {
                     const s32 sl = g_queue_slot.load(std::memory_order_relaxed);
                     if (const char *r = size_check.Step(dbg, s.SlotAddr(slot_base, sl), sl, s.src.stride_px, s.src.blk_h_log2)) {

@@ -21,6 +21,15 @@
  * When: the first 3 streams of a boot, 10 s after each starts - one window
  * dump, then 1 s of the scene addresses every 2 ms (distinct values and how
  * often each came), then the dump again. From the heartbeat thread.
+ *
+ * Probe 2 (the word "pin" in probe-dc.txt): after the first dump, the stream
+ * thread opens each of the game's swapchain buffers by its nvmap id, pins it
+ * in our VIC channel, logs the device address it got next to the DC's, and
+ * lets go at once - unmapped and freed in the same pass, about a millisecond
+ * (DcPinProbe, applet_mitm_nv.cpp). The same address as a window's says the
+ * VIC can read the buffer the display shows, where it is. Holding such a
+ * reference past the game's exit hung its relaunch once (M86b, Run L); this
+ * holds none.
  */
 #include <stratosphere.hpp>
 #include <atomic>
@@ -41,6 +50,9 @@ namespace ams::mitm::applet {
         constinit u32 g_runs = 0;
         constinit u64 g_stream_t0 = 0;
         constinit bool g_done_this_stream = false;
+        constinit bool g_pin = false;
+        constinit u64 g_win_addr[6] = {};       /* DC c window i at [c * 3 + i]: hi << 32 | armed, 0 off */
+        constinit std::atomic<bool> g_pin_due{false};
 
         /* exosphere ReadWriteRegister (0xF0000002), mask 0: a read */
         bool ReadMc(u32 off, u32 *out) {
@@ -96,6 +108,7 @@ namespace ams::mitm::applet {
                     const u32 fmt = r[ctl + 3], pos = r[ctl + 4], ext = r[ctl + 5], pre = r[ctl + 6], pitch = r[ctl + 10] & 0xffff, depth = r[ctl + 0x16] & 255;
                     const u32 kind = r[buf + 11], lo = r[buf], armed = r[buf + 1], hi = r[buf + 13], ox = r[buf + 6] / 4, oy = r[buf + 8];
                     const u32 compr = r[buf + 0x2f] & 1, swap = r[ctl + 1];
+                    g_win_addr[c * 3 + i] = (static_cast<u64>(hi) << 32) | armed;
                     LogLine("   window %c: options 0x%08x format %u, src %ux%u at %u,%u -> %ux%u at %u,%u, pitch %u, depth %u, kind 0x%x (%s, block 2^%u), addr %x_%08x armed %08x, compressed %u, byte swap %u",
                             'A' + i, opt, fmt, (pre & 0x7fff) / 4, (pre >> 16) & 0x1fff, ox, oy, ext & 0x1fff, (ext >> 16) & 0x1fff, pos & 0x1fff, (pos >> 16) & 0x1fff,
                             pitch, depth, kind, (kind & 3) == 2 ? "block linear" : (kind & 3) == 0 ? "pitch" : "tiled", (kind >> 4) & 7, hi, lo, armed, compr, swap);
@@ -145,7 +158,18 @@ namespace ams::mitm::applet {
             fs::DirectoryEntryType t;
             g_on = R_SUCCEEDED(fs::GetEntryType(std::addressof(t), "sdmc:/config/switch-frame-tap/probe-dc.txt"));
             if (!g_on) { return; }
-            LogLine("dcprobe: on (probe-dc.txt) - display registers read only, 10 s into each of the first 3 streams");
+            {
+                char words[64] = {};
+                fs::FileHandle f;
+                if (R_SUCCEEDED(fs::OpenFile(std::addressof(f), "sdmc:/config/switch-frame-tap/probe-dc.txt", fs::OpenMode_Read))) {
+                    size_t got = 0;
+                    static_cast<void>(fs::ReadFile(std::addressof(got), f, 0, words, sizeof(words) - 1));
+                    fs::CloseFile(f);
+                }
+                g_pin = std::strstr(words, "pin") != nullptr;
+            }
+            LogLine("dcprobe: on (probe-dc.txt) - display registers read only, 10 s into each of the first 3 streams%s",
+                    g_pin ? "; probe 2: the game's buffers pinned in our VIC for a moment, their addresses next to the display's" : "");
             Setup();
         }
         if (!g_on || !g_mapped || g_runs >= 3) { return; }
@@ -158,12 +182,17 @@ namespace ams::mitm::applet {
         ++g_runs;
         LogLine("dcprobe: stream %u - game %ux%u, %u slot(s), slot nvmap ids %u %u %u", g_runs, g_game_surface.width, g_game_surface.height, g_game_surface.num_slots,
                 g_game_surface.slot_nvmap[0], g_game_surface.slot_nvmap[1], g_game_surface.slot_nvmap[2]);
+        for (auto &a : g_win_addr) { a = 0; }
         DumpWindows("before");
+        if (g_pin) { g_pin_due.store(true, std::memory_order_release); }
         SampleAddresses();
         DumpWindows("after");
     }
 
+    bool DcPinDue() { return g_pin_due.exchange(false, std::memory_order_acq_rel); }
+    u64 DcWindowAddress(u32 k) { return k < 6 ? g_win_addr[k] : 0; }
+
 }
 #else
-namespace ams::mitm::applet { void DcProbeStep() { } }
+namespace ams::mitm::applet { void DcProbeStep() { } bool DcPinDue() { return false; } u64 DcWindowAddress(u32) { return 0; } }
 #endif

@@ -5,4 +5,9 @@
 #define SFT_DC_PROBE 1
 namespace ams::mitm::applet {
     void DcProbeStep();   /* the heartbeat, every 250 ms; off without probe-dc.txt */
+    /* probe 2: true once after a window dump with "pin" in probe-dc.txt (the
+     * stream thread then runs DcPinProbe); DC c window i's armed address at
+     * k = c * 3 + i (hi << 32 | lo, 0 off) */
+    bool DcPinDue();
+    u64 DcWindowAddress(u32 k);
 }
