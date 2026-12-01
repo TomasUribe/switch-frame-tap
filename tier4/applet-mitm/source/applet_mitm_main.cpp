@@ -1222,6 +1222,13 @@ namespace ams {
         mitm::applet::g_live_armed    = ArmFileContains("live");
         mitm::applet::g_detach_on_home = !ArmFileContains("nodethome");
         mitm::applet::g_ui_stream_armed = ArmFileContains("homemenu");   /* v0.7.14: the HOME menu streams too */
+        {   /* v0.7.24 test (#57 #110 #112): stream_any_core = 1, or an empty
+             * config/switch-frame-tap/stream-any-core.txt (the manager rewrites
+             * config.ini and would drop a key it does not know) */
+            fs::DirectoryEntryType t;
+            mitm::applet::g_stream_any_core = ArmFileContains("anycore") ||
+                R_SUCCEEDED(fs::GetEntryType(std::addressof(t), "sdmc:/config/switch-frame-tap/stream-any-core.txt"));
+        }
         g_screen_off.store(ArmFileContains("screenoff"), std::memory_order_relaxed);
         mitm::applet::g_early_collect = ArmFileContains("earlyoff") ? 0 : ArmFileContains("earlyab") ? 2 : 1;
         mitm::applet::g_mid_collect   = ArmFileContains("midoff") ? 0 : ArmFileContains("midon") ? 1 : ArmFileContains("midab") ? 2 : mitm::applet::MidCollectDefault;

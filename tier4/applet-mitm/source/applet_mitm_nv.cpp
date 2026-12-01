@@ -117,6 +117,7 @@ namespace ams::mitm::applet {
      * HOME / Album is not fighting an active capture session. Set
      * detach_on_home=0 (arm "nodethome") to keep showing the suspended game. */
     constinit std::atomic<bool> g_detach_on_home{true};
+    constinit bool g_stream_any_core = false;
     /* Present stall is a probe only (loads pause queueBuffer too). Confirm with
      * HOME button / Album / applet, else free after this fallback (v0.7.16: 5 s). */
     constinit u32 g_home_detach_ms   = 200;
@@ -8408,7 +8409,26 @@ namespace ams::mitm::applet {
              * each stage's maximum, and the breakdown of the first stalls
              * (work > 50 ms), logged with the progress lines, not in the loop. */
             u64 m_read = 0, m_vic = 0, m_enc = 0, m_copy = 0, m_usbw = 0;
-            struct Stall { u32 frame; u32 read_us, vic_us, enc_us, usbw_us, copy_us; u64 at_ms; };
+            struct Stall { u32 frame; u32 read_us, vic_us, enc_us, usbw_us, copy_us; u64 at_ms; u32 wall_us, idle_us, ran_us; s32 core; };
+            /* v0.7.24 (#57 #110 #112): a stall says whether this thread's core
+             * sat idle (waiting on a lock or an engine) or was busy with other
+             * threads (this one starved), and how long this one ran - per
+             * frame, the current core's idle ticks and this thread's run ticks */
+            u64 cpu_t_prev = armGetSystemTick(), cpu_idle_prev = 0, cpu_ran_prev = 0;
+            s32 cpu_core_prev = -1;
+            auto cpu_sample = [&](u32 *wall_us, u32 *idle_us, u32 *ran_us, s32 *core_out) {
+                const s32 core = svc::GetCurrentProcessorNumber();
+                u64 idle = 0, ran = 0;
+                static_cast<void>(svc::GetInfo(std::addressof(idle), svc::InfoType_IdleTickCount, svc::InvalidHandle, static_cast<u64>(core)));
+                static_cast<void>(svc::GetInfo(std::addressof(ran), svc::InfoType_ThreadTickCount, svc::PseudoHandle::CurrentThread, static_cast<u64>(-1)));
+                const u64 t = armGetSystemTick();
+                const bool same = core == cpu_core_prev;
+                *wall_us = static_cast<u32>(armTicksToNs(t - cpu_t_prev) / 1000);
+                *idle_us = same && idle >= cpu_idle_prev ? static_cast<u32>(armTicksToNs(idle - cpu_idle_prev) / 1000) : ~0u;
+                *ran_us = ran >= cpu_ran_prev ? static_cast<u32>(armTicksToNs(ran - cpu_ran_prev) / 1000) : ~0u;
+                *core_out = core;
+                cpu_t_prev = t; cpu_idle_prev = idle; cpu_ran_prev = ran; cpu_core_prev = core;
+            };
             Stall stalls[8] = {};
             u32 n_stalls = 0, n_stalls_logged = 0;
             u32 viewer_gaps = 0;   /* M86b: USB waits > 500 ms, each followed by an IDR */
@@ -8436,8 +8456,8 @@ namespace ams::mitm::applet {
                 const u32 upto = n_stalls < 8 ? n_stalls : 8;
                 for (; n_stalls_logged < upto; ++n_stalls_logged) {
                     const Stall &k = stalls[n_stalls_logged];
-                    LogLine("   nvstream: STALL at frame %u (+%llu ms): read %u us, VIC %u us, NVENC %u us, waiting for the previous USB transfer %u us, copy %u us",
-                            k.frame, static_cast<unsigned long long>(k.at_ms), k.read_us, k.vic_us, k.enc_us, k.usbw_us, k.copy_us);
+                    LogLine("   nvstream: STALL at frame %u (+%llu ms): read %u us, VIC %u us, NVENC %u us, waiting for the previous USB transfer %u us, copy %u us; core %d idle %u us, this thread ran %u us, of %u us",
+                            k.frame, static_cast<unsigned long long>(k.at_ms), k.read_us, k.vic_us, k.enc_us, k.usbw_us, k.copy_us, k.core, k.idle_us, k.ran_us, k.wall_us);
                 }
             };
             /* v0.7.12: the console-side age of what was sent, per A/B half */
@@ -8590,6 +8610,9 @@ namespace ams::mitm::applet {
                 if (bytes > m_bytes) { m_bytes = bytes; }
                 const u64 work = f.rn + f.vic_ns + enc_wait + (t6 - t3);
                 if (work > m_work) { m_work = work; }
+                u32 c_wall = 0, c_idle = 0, c_ran = 0;
+                s32 c_core = -1;
+                cpu_sample(std::addressof(c_wall), std::addressof(c_idle), std::addressof(c_ran), std::addressof(c_core));
                 if (f.rn > m_read) { m_read = f.rn; }
                 if (f.vic_ns > m_vic) { m_vic = f.vic_ns; }
                 if (enc_wait > m_enc) { m_enc = enc_wait; }
@@ -8599,7 +8622,7 @@ namespace ams::mitm::applet {
                     if (n_stalls < 8) {
                         stalls[n_stalls] = { f.i, static_cast<u32>(f.rn / 1000), static_cast<u32>(f.vic_ns / 1000),
                                              static_cast<u32>(enc_wait / 1000), static_cast<u32>((t4 - t3) / 1000),
-                                             static_cast<u32>((t5 - t4) / 1000), (f.t0 - loop_t0) / 1000000 };
+                                             static_cast<u32>((t5 - t4) / 1000), (f.t0 - loop_t0) / 1000000, c_wall, c_idle, c_ran, c_core };
                     }
                     ++n_stalls;
                 }
@@ -9039,9 +9062,9 @@ namespace ams::mitm::applet {
                     static_cast<unsigned long long>(m_enc / 1000), static_cast<unsigned long long>(m_usbw / 1000),
                     static_cast<unsigned long long>(m_copy / 1000), n_stalls, viewer_gaps);
             for (u32 k = n_stalls_logged; k < (n_stalls < 8 ? n_stalls : 8); ++k) {
-                LogLine("   nvstream: STALL at frame %u (+%llu ms): read %u us, VIC %u us, NVENC %u us, waiting for the previous USB transfer %u us, copy %u us",
+                LogLine("   nvstream: STALL at frame %u (+%llu ms): read %u us, VIC %u us, NVENC %u us, waiting for the previous USB transfer %u us, copy %u us; core %d idle %u us, this thread ran %u us, of %u us",
                         stalls[k].frame, static_cast<unsigned long long>(stalls[k].at_ms), stalls[k].read_us, stalls[k].vic_us,
-                        stalls[k].enc_us, stalls[k].usbw_us, stalls[k].copy_us);
+                        stalls[k].enc_us, stalls[k].usbw_us, stalls[k].copy_us, stalls[k].core, stalls[k].idle_us, stalls[k].ran_us, stalls[k].wall_us);
             }
             DebugPumpLogStats("nvstream");
             if (size_changes != 0) { LogLine("   nvstream: ended to restart at the game's new picture size"); }
@@ -9885,6 +9908,11 @@ namespace ams::mitm::applet {
 
         void VicWorkerThread(void *) {
             bool ui_started = false;
+            if (g_stream_any_core) {
+                /* ideal core 3 as before; cores 0-2 when one of them is idle */
+                os::SetThreadCoreMask(os::GetCurrentThread(), 3, 0xF);
+                LogLine("VIC worker: may run on any core (stream_any_core = 1, a test)");
+            }
             for (;;) {
                 os::SleepThread(TimeSpan::FromMilliSeconds(200));
                 UsbFollowStreamSwitch();
