@@ -150,6 +150,73 @@ namespace ams::mitm::applet::slotmatch {
             return true;
         }
 
+        /* v0.7.24 (#98): Match with ties left open. Dragon Quest XI handheld
+         * has two buffers that change exactly with its slot 2 (982 and 982:
+         * the frame and, by the stream's look, a scratch target written with
+         * it), so Match never decided. Here a slot whose two best both reach
+         * MinScore but sit within MinMargin is a tie: out[s] its best,
+         * other[s] the second, bit s in *ties. A tie whose one side a decided
+         * slot takes is the other side. False when a slot has nothing that
+         * stands out, or two decided slots want one buffer. The stream breaks
+         * a tie by content (applet_mitm_nv.cpp). */
+        bool MatchTies(uint8_t *out, uint8_t *other, uint32_t *ties) const {
+            *ties = 0;
+            if (nslots < 2) { return false; }
+            uint32_t unused = 0, live = 0;
+            for (uint32_t s = 0; s < nslots; ++s) {
+                other[s] = 0xFF;
+                if (tot_in[s] == 0 && tot_out[s] >= UnusedAfter) { unused |= 1u << s; continue; }
+                if (tot_in[s] < MinPerSlot || tot_out[s] < MinPerSlot) { return false; }
+                ++live;
+            }
+            if (live == 0) { return false; }
+            uint64_t used[(MaxCand + 63) / 64] = {};
+            auto is_used = [&](uint32_t c) { return (used[c / 64] & (UINT64_C(1) << (c % 64))) != 0; };
+            auto use = [&](uint32_t c) { used[c / 64] |= UINT64_C(1) << (c % 64); };
+            uint32_t tie = 0;
+            for (uint32_t s = 0; s < nslots; ++s) {
+                if ((unused >> s) & 1) { continue; }
+                int32_t best = -1, second = -1, best_score = -100000, second_score = -100000;
+                for (uint32_t c = 0; c < ncand; ++c) {
+                    const int32_t score = static_cast<int32_t>(hit_in[s][c] * 1000u / tot_in[s]) -
+                                          static_cast<int32_t>(hit_out[s][c] * 1000u / tot_out[s]);
+                    if (score > best_score) { second = best; second_score = best_score; best_score = score; best = static_cast<int32_t>(c); }
+                    else if (score > second_score) { second_score = score; second = static_cast<int32_t>(c); }
+                }
+                if (best < 0 || best_score < MinScore) { return false; }
+                out[s] = static_cast<uint8_t>(best);
+                if (best_score - second_score >= MinMargin) {
+                    if (is_used(static_cast<uint32_t>(best))) { return false; }
+                    use(static_cast<uint32_t>(best));
+                } else if (second >= 0 && second_score >= MinScore) {
+                    other[s] = static_cast<uint8_t>(second);
+                    tie |= 1u << s;
+                } else {
+                    return false;
+                }
+            }
+            /* a tie a decided slot settles; two ties on one pair stay open */
+            for (uint32_t s = 0; s < nslots; ++s) {
+                if (((tie >> s) & 1) == 0) { continue; }
+                const bool a = is_used(out[s]), b = is_used(other[s]);
+                if (a && b) { return false; }
+                if (a || b) {
+                    if (a) { out[s] = other[s]; }
+                    other[s] = 0xFF;
+                    tie &= ~(1u << s);
+                    use(out[s]);
+                }
+            }
+            for (uint32_t s = 0, c = 0; s < nslots; ++s) {
+                if (((unused >> s) & 1) == 0) { continue; }
+                while (c < ncand && (is_used(c) || [&] { for (uint32_t t = 0; t < nslots; ++t) { if (((tie >> t) & 1) && (out[t] == c || other[t] == c)) { return true; } } return false; }())) { ++c; }
+                out[s] = static_cast<uint8_t>(c < ncand ? c : 0);
+                if (c < ncand) { use(c); }
+            }
+            *ties = tie;
+            return true;
+        }
+
         bool GaveUp() const { return intervals >= GiveUpAfter || samples >= MaxSamples; }
 
         /* v0.7.23: why no match - per slot the intervals counted (drawn / not

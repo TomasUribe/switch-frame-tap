@@ -6576,6 +6576,7 @@ namespace ams::mitm::applet {
             u32 ncand = 0;
             u8 slot_cand[8] = {};
             slotmatch::Matcher matcher;
+            u32 tie_next = 120;            /* v0.7.24 (#98): the next interval count a tie is looked at */
 
             u64 SlotAddr(u64 slot_base, s32 slot) const {
                 const bool valid = slot >= 0 && static_cast<u32>(slot) < nslots;
@@ -6775,6 +6776,7 @@ namespace ams::mitm::applet {
                     }
                 }
                 matcher.Reset(nslots, ncand);
+                tie_next = 120;
                 sig_points = ncand > 48 ? SigPointsMany : SigPoints;
                 sep = true;
                 LogLine("   %s: %u slot(s), %s; %u candidate buffer(s) of %u B from 0x%010llx%s - matching them to slots while streaming",
@@ -6852,6 +6854,65 @@ namespace ams::mitm::applet {
                 return seed_last_slot;
             }
 
+            /* v0.7.24 (#98): how unlike two buffers are - the byte differences
+             * of SampleSig's samples (sig_points x 64 B, the same offsets) */
+            u64 Distance(::ams::svc::Handle dbg, u64 a, u64 b) const {
+                const u64 step = (buf_bytes / sig_points) & ~UINT64_C(63);
+                u64 d = 0;
+                for (u32 j = 0; j < sig_points; ++j) {
+                    alignas(64) u8 x[64], y[64];
+                    const u64 off = j * step + ((step / 2) & ~UINT64_C(63));
+                    if (!DbgRead(dbg, x, a + off, sizeof(x)) || !DbgRead(dbg, y, b + off, sizeof(y))) { return ~UINT64_C(0); }
+                    for (u32 i = 0; i < sizeof(x); ++i) { d += x[i] > y[i] ? x[i] - y[i] : y[i] - x[i]; }
+                }
+                return d;
+            }
+
+            /* v0.7.24 (#98): every slot decided but one, tied between two
+             * buffers that both change exactly with it - Dragon Quest XI
+             * handheld: its frame and a scratch target written with it (the
+             * stream showed block garbage over the top of every third frame).
+             * Frames look like each other; a scratch target does not. The one
+             * clearly nearer the decided slots' buffers is the slot's. */
+            bool BreakTie(::ams::svc::Handle dbg) {
+                u8 m[8] = {}, o[8] = {};
+                u32 ties = 0;
+                if (!matcher.MatchTies(m, o, &ties) || ties == 0) { return false; }
+                for (u32 s = 0; s < nslots; ++s) {
+                    if (((ties >> s) & 1) == 0) { continue; }
+                    u64 da = 0, db = 0;
+                    u32 refs = 0;
+                    for (u32 r = 0; r < nslots; ++r) {
+                        if (r == s || ((ties >> r) & 1) != 0) { continue; }
+                        const u64 a = this->Distance(dbg, cand[m[s]], cand[m[r]]), b = this->Distance(dbg, cand[o[s]], cand[m[r]]);
+                        if (a == ~UINT64_C(0) || b == ~UINT64_C(0)) { return false; }
+                        da += a; db += b; ++refs;
+                    }
+                    const bool decided = refs != 0 && (da * 2 <= db || db * 2 <= da);
+                    LogLine("   swapchain: slot %u tied between 0x%010llx and 0x%010llx - unlike the other slots' frames by %llu and %llu%s",
+                            s, static_cast<unsigned long long>(cand[m[s]]), static_cast<unsigned long long>(cand[o[s]]),
+                            static_cast<unsigned long long>(da), static_cast<unsigned long long>(db), decided ? "" : " (too close to call)");
+                    if (!decided) { return false; }
+                    if (db < da) { m[s] = o[s]; }
+                }
+                std::memcpy(slot_cand, m, nslots);
+                sep_locked = true;
+                g_slot_match.n = nslots;
+                g_slot_match.buf = buf_bytes;
+                g_slot_match.pid = g_app_pid.load(std::memory_order_relaxed);
+                g_slot_match.gen = g_game_surface.generation;
+                g_slot_match.matched = true;
+                g_slot_match.score = 0;   /* by content: not kept for the next session */
+                char line[200];
+                int len = std::snprintf(line, sizeof(line), "   swapchain: slots matched after %u frame intervals, a tie broken by content:", matcher.intervals);
+                for (u32 s = 0; s < nslots && len > 0 && static_cast<size_t>(len) < sizeof(line); ++s) {
+                    g_slot_match.addr[s] = cand[m[s]];
+                    len += std::snprintf(line + len, sizeof(line) - len, " %u->0x%010llx", s, static_cast<unsigned long long>(cand[m[s]]));
+                }
+                LogLine("%s", line);
+                return true;
+            }
+
             /* once the present of `slot` (present number `count`) is
              * finished, before it is read: a sample for the slot matcher
              * (applet_mitm_slotmatch.hpp) until it has matched every slot */
@@ -6892,6 +6953,8 @@ namespace ams::mitm::applet {
                         len += std::snprintf(line + len, sizeof(line) - len, ((unused >> s) & 1) ? " %u never drawn" : " %u->0x%010llx", s, static_cast<unsigned long long>(cand[m[s]]));
                     }
                     LogLine("%s", line);
+                } else if (matcher.intervals >= tie_next && (tie_next = matcher.intervals + 60, this->BreakTie(dbg))) {
+                    /* v0.7.24 (#98): matched, a tie broken by content (logged there) */
                 } else if (u8 g[8] = {}; !still_guessed && !chain_display && slotmatch::StillGuess(sig, varied, ncand, nslots, !sep_layout, g)) {
                     /* v0.7.17: not over a run the display maps - a homebrew's
                      * still picture matched three other buffers (0138a83c...) */

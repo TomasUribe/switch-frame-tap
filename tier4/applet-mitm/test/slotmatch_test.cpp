@@ -126,7 +126,50 @@ static void ExpectNoMatch(const char *what, const Opts &o) {
     std::printf("ok   %s: no match\n", what);
 }
 
+/* v0.7.24 (#98): slot 2's buffer and a twin that changes exactly with it -
+ * Match never decides; MatchTies decides slots 0 and 1 and leaves slot 2
+ * open between the two */
+static void TestTies() {
+    sm::Matcher m;
+    const uint32_t nslots = 3, ncand = 6;
+    const uint32_t perm[3] = { 1, 2, 3 };   /* DQXI: c1 c2 c3, and c4 its twin */
+    m.Reset(nslots, ncand);
+    uint32_t sigs[sm::MaxCand] = {}, v = 1;
+    for (uint32_t i = 1; i <= 400; ++i) {
+        const uint32_t slot = i % 3;
+        sigs[perm[slot]] = v++;
+        if (slot == 2) { sigs[4] = v++; }
+        sigs[5] = v++;                       /* a render target every frame */
+        m.Add(i, slot, sigs);
+    }
+    uint8_t out[8] = {}, other[8] = {};
+    uint32_t ties = 0;
+    int32_t w = 0;
+    const bool plain = m.Match(out, &w);
+    const bool loose = m.MatchTies(out, other, &ties);
+    const bool ok = !plain && loose && ties == 4u && out[0] == 1 && out[1] == 2 &&
+                    ((out[2] == 3 && other[2] == 4) || (out[2] == 4 && other[2] == 3));
+    std::printf("%s  ties: slot 2 open between its buffer and a twin (Match %d, MatchTies %d, ties %u, out %u %u %u / %u)\n",
+                ok ? "ok  " : "FAIL", plain, loose, ties, out[0], out[1], out[2], other[2]);
+    if (!ok) { ++g_fail; }
+    /* and a clear game: MatchTies agrees with Match, no ties */
+    m.Reset(nslots, ncand);
+    std::memset(sigs, 0, sizeof(sigs));
+    for (uint32_t i = 1; i <= 400; ++i) {
+        const uint32_t slot = i % 3;
+        sigs[perm[slot]] = v++;
+        sigs[5] = v++;
+        m.Add(i, slot, sigs);
+    }
+    uint8_t a[8] = {};
+    const bool p2 = m.Match(a, &w), l2 = m.MatchTies(out, other, &ties);
+    const bool ok2 = p2 && l2 && ties == 0 && std::memcmp(a, out, 3) == 0;
+    std::printf("%s  ties: a clear match has none and agrees with Match\n", ok2 ? "ok  " : "FAIL");
+    if (!ok2) { ++g_fail; }
+}
+
 int main() {
+    TestTies();
     /* Smash Ultimate: three slots, three buffers, nothing else */
     Expect("3 slots, 3 buffers",                    { 3, 3,  false, false, 0.0,  0.0,  0.0,  600 }, 60);
     Expect("3 slots among 6 buffers",               { 3, 6,  true,  true,  0.0,  0.0,  0.0,  600 }, 60);
