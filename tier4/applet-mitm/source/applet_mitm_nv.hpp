@@ -144,6 +144,10 @@ namespace ams::mitm::applet {
      * donor memory, then RunLive reattaches on the next present. nodethome
      * disables it. */
     extern std::atomic<bool> g_detach_on_home;
+    /* v0.7.24 test (#57 #110 #112, config stream_any_core = 1): the stream
+     * thread may run on an idle core 0-2 when core 3 is busy, instead of only
+     * on core 3 at the lowest priority of the system's threads there */
+    extern bool g_stream_any_core;
     extern bool g_nv1080_armed;   /* M90: 1080p encoder probe (frame 0, GOP, timed) */
     extern u32  g_nv1080_n;
     extern bool g_anyfw_armed;    /* M98: capture on firmware this build was not tested on */
