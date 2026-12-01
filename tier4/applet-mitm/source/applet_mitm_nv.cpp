@@ -1940,6 +1940,10 @@ namespace ams::mitm::applet {
     /* v0.7.18: close the engines and set up again on the full donor (DonorCanGrow) */
     constinit std::atomic<bool> g_donor_regrow{false};
     constinit std::atomic<u32> g_size_lock{0};
+    /* v0.7.24 (#114, #98): the last session ended for a new picture size in
+     * the same buffers (the size check) - the buffer generation it saw, ~0u
+     * none. The next one starts without waiting for buffers to settle. */
+    constinit u32 g_size_restart_gen = ~0u;
     void ViewerLockSize(bool lock) {
         if (!lock) { g_size_lock.store(0, std::memory_order_relaxed); return; }
         if (g_size_lock.load(std::memory_order_relaxed) != 0) { return; }   /* already: a repeated request */
@@ -4032,7 +4036,14 @@ namespace ams::mitm::applet {
                  * viewer stood still when a game was quit (ovl3d) */
                 else if (end == StreamEnd::GameGone && g_ui_stream_armed) { os::SleepThread(TimeSpan::FromMilliSeconds(300)); }
                 else if (end != StreamEnd::Reconfigure && end != StreamEnd::Disabled && end != StreamEnd::Regrow) { os::SleepThread(TimeSpan::FromSeconds(1)); }
+                else if (end == StreamEnd::Reconfigure && g_size_restart_gen != ~0u && g_size_restart_gen == g_game_surface.generation) {
+                    /* v0.7.24 (#114, #98): only the picture size changed, in the
+                     * same buffers - nothing to settle; the 1.3 s wait below was
+                     * most of the frozen picture at each switch */
+                    g_size_restart_gen = ~0u;
+                }
                 else if (end == StreamEnd::Reconfigure) {
+                    g_size_restart_gen = ~0u;
                     os::SleepThread(TimeSpan::FromMilliSeconds(300));   /* a new buffer set registers slot by slot */
                     /* not for the Album / SwitchU's menu: it waits on the game's
                      * presents - with no game drawing, the full 8 s every time the
@@ -8928,6 +8939,7 @@ namespace ams::mitm::applet {
                     const s32 sl = g_queue_slot.load(std::memory_order_relaxed);
                     if (const char *r = size_check.Step(dbg, s.SlotAddr(slot_base, sl), sl, s.src.stride_px, s.src.blk_h_log2)) {
                         ++size_changes;
+                        g_size_restart_gen = g_game_surface.generation;
                         why = r;
                         end = StreamEnd::Reconfigure;
                         break;
