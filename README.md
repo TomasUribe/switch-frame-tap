@@ -809,6 +809,11 @@ port ([#22](https://github.com/TomasUribe/switch-frame-tap/issues/22)).
 **Connection** to **Network** in the manager or the overlay and restart the
 console - the connection is chosen once per boot ([#24](https://github.com/TomasUribe/switch-frame-tap/issues/24)).
 
+**One game is slow or flickers, the others are fine.** Check for a cheat file
+for it (`atmosphere/contents/<title id>/cheats/`): with cheats loaded, every
+read goes through Atmosphère's cheat engine and is several times slower (the
+log says "reading through dmnt:cht"). Move the file out and reboot.
+
 Read the SD card through a card reader or Hekate's USB mass storage, **not
 MTP**: MTP returns I/O errors on a log whose tail was cut by a forced
 power-off. The previous boot's log is kept as `log.prev.txt`, so the boot
