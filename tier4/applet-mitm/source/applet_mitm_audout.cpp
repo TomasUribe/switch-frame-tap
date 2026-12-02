@@ -1,10 +1,10 @@
 #include "applet_mitm_audout.hpp"
-#include "audout_frames.hpp"
 #include "applet_mitm_audio.hpp"
 #include "applet_mitm_dmdbg.hpp"
 #include "applet_mitm_log.hpp"
 #include "applet_mitm_sm.hpp"
 #include "applet_mitm_nv.hpp"
+#include "audout_frames.hpp"
 
 namespace ams::mitm::applet {
 
