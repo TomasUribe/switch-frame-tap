@@ -36,6 +36,8 @@ run "version order for the updaters (common/sft_version.h)" \
     bash -c "gcc -std=c99 -Wall common/test/version_test.c -o $tmp/version_test && $tmp/version_test"
 run "viewer messages: old words, controller state, TCP split anywhere (v0.7.20)" \
     bash -c "g++ -std=c++20 -Wall -Itier4/applet-mitm/source tier4/applet-mitm/test/viewermsg_test.cpp -o $tmp/viewermsg_test && $tmp/viewermsg_test"
+run "six-channel narrator folding, clipping, unchanged stereo/mono" \
+    bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/audio_downmix_test.cpp -o $tmp/audio_downmix_test && $tmp/audio_downmix_test"
 run "early encode collection: pending, ready, once only, cancelled (PR #12)" \
     bash -c "g++ -std=c++20 -Itier4/applet-mitm/source tier4/applet-mitm/test/idlework_test.cpp -o $tmp/idlework_test && $tmp/idlework_test"
 run "screenshot PNG: de-swizzle + stored-deflate writer, checked with zlib" \
