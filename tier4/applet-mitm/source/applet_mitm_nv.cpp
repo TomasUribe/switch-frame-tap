@@ -1,4 +1,3 @@
-#include "slot_candidates.hpp"
 /*
  * applet-mitm - hand-rolled nvdrv access + VIC hardware blit.
  *
@@ -30,6 +29,7 @@
  * request = _NV_IOWR(0, 0x01, sizeof) -> 0xC0??0001 with ?? = total size.
  */
 #include "applet_mitm_nv.hpp"
+#include "slot_candidates.hpp"
 #include "applet_mitm_sm.hpp"
 #include "applet_mitm_log.hpp"
 #include "applet_mitm_dmdbg.hpp"
@@ -3379,11 +3379,12 @@ namespace ams::mitm::applet {
              * first; also sample the boundaries of contiguous mapped runs.
              * The temporal matcher still has to identify each slot. */
             if (separate) {
+                u32 added = 0, maps = 0;
                 auto add = [&](u64 base) {
                     for (u32 k = 0; k < n; ++k) {
                         if (sft::slots::OverlappingBuffers(out[k], base, buf)) { return; }
                     }
-                    if (n < max) { out[n] = base; if (devc) { devc[n] = 1; } ++n; }
+                    if (n < max) { out[n] = base; if (devc) { devc[n] = 1; } ++n; ++added; }
                 };
                 u64 run_base = 0, run_end = 0;
                 auto finish = [&]() {
@@ -3403,13 +3404,15 @@ namespace ams::mitm::applet {
                         if (run_end != mi.base_address) { finish(); run_base = mi.base_address; }
                         run_end = mi.base_address + mi.size;
                         if (mi.size >= buf) { add(mi.base_address); add(mi.base_address + mi.size - buf); }
-                        LogLine("   slot map: %llx +%llx devices %u", static_cast<unsigned long long>(mi.base_address), static_cast<unsigned long long>(mi.size), mi.device_count);
+                        ++maps;
                     } else { finish(); }
                     const u64 next = mi.base_address + mi.size;
                     if (next <= addr) { break; }
                     addr = next;
                 }
                 finish();
+                /* one line, not one per mapping: this runs at every stream start */
+                if (added != 0) { LogLine("   slot candidates: %u more from the edges of %u device mappings", added, maps); }
                 for (u32 i = 1; i < n; ++i) {
                     for (u32 j = i; j > 0 && out[j - 1] > out[j]; --j) {
                         std::swap(out[j - 1], out[j]);

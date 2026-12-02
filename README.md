@@ -483,14 +483,8 @@ menu and the overlays in the stream, controls from the viewer), **Extras** (belo
 at once - a running stream restarts with them. Settings live in
 `sdmc:/config/switch-frame-tap/config.ini`.
 
-**Stream volume** in the app or overlay adjusts audio sent to the viewer from
-0 to 100% in steps of 5. Left decreases; Right/A increases. `stream_volume`
-is saved in config.ini (default 100). Changes apply without restarting the
-stream when the updated module is running. With an older/stopped module the
-value is saved for the next updated-module start. Console speaker volume is
-unchanged. 0% sends silence and 100% preserves original PCM; this works in
-USB and network viewer modes (webcam modes have no audio). The viewer's own
-mute/volume controls still apply independently. No extra audio queue is added.
+**Stream volume** (app or overlay, Left/Right) sets how loud the game is in
+the viewer, 0-100% in steps of 5, at once; the console's speakers are unchanged.
 
 ### Get extras
 

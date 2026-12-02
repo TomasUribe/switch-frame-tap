@@ -89,7 +89,7 @@ namespace ams::mitm::applet {
                 }
 
                 Result SetStreamVolume(u32 percent) {
-                    g_stream_volume.store(sft::volume::Normalize(percent),std::memory_order_relaxed);
+                    g_stream_volume.store(sft::volume::Normalize(percent), std::memory_order_relaxed);
                     R_SUCCEED();
                 }
 

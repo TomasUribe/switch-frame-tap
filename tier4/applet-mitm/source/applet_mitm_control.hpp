@@ -10,7 +10,8 @@
  *                            list, sdmc:/config/switch-frame-tap/excluded.txt
  *   4  SetScreenOff(u8 on) - v0.7.12: "screen off while streaming", now (the
  *                            overlay keeps config.ini's screen_off in step)
- *   5  SetStreamVolume(u32 percent) - live, client persists config
+ *   5  SetStreamVolume(u32 percent) - PR #121: the streamed sound's level, now
+ *                            (the manager and overlay save config.ini's stream_volume)
  *  14  (reserved / unused)
  *  15  AckHeadroom(u32 free_kb) - SwitchU finished a hard reclaim so the donor
  *                            may remount; clears NeedHeadroom (reserved3 bit 6)

@@ -221,7 +221,7 @@ namespace {
         int shot_combo = 0;     /* index into ComboNames */
         uint32_t shot_mask = 0;   /* v0.7.11: the custom combo's buttons (HidNpadButton bits 0-15) */
         bool shot_capture = false;/* v0.7.11: ...and the Capture button */
-        unsigned volume=100;
+        unsigned volume = 100;  /* PR #121: stream_volume, the streamed sound only */
         bool audio = true;      /* v0.3 */
         bool shot_album = false;  /* v0.7.11: screenshots next to the system's (Album) */
         bool detach_home = true;  /* v0.7.11 (PR #13): end the stream on HOME; kept when saving */
@@ -282,7 +282,7 @@ namespace {
         if (IniGet(ini, "screen_off", &v)) { s.screen_off = v == "1"; }
         if (IniGet(ini, "early_collect", &v) && (v == "0" || v == "1" || v == "ab")) { s.early = v; }
         if (IniGet(ini, "usb_keyframe_interval", &v) && !v.empty() && v.find_first_not_of("0123456789") == std::string::npos && v.size() <= 3 && std::atoi(v.c_str()) <= 250) { s.usb_gop = std::atoi(v.c_str()); }
-        if(IniGet(ini,"stream_volume",&v))s.volume=sft::volume::Parse(v.c_str());
+        if (IniGet(ini, "stream_volume", &v)) { s.volume = sft::volume::Parse(v.c_str()); }
         if (IniGet(ini, "audio", &v)) { s.audio = v != "0"; }
         if (IniGet(ini, "home_menu", &v)) { s.home_menu = v == "1"; }
         if (IniGet(ini, "overlays", &v)) { s.overlays = v == "1"; }
@@ -343,7 +343,7 @@ namespace {
             "early_collect = %s\n"
             "# audio: 1 = send the game's sound to the PC viewer\n"
             "audio = %d\n"
-            "# stream_volume: streamed audio only,0..100 in steps5; console speakers unchanged\n"
+            "# stream_volume: the streamed sound only, 0-100 in steps of 5; the console's speakers are unchanged\n"
             "stream_volume = %u\n"
             "# connection: usb (the PC viewer over USB) | webcam (a USB camera for OBS; no sound) |\n"
             "#             webcam-any (an uncompressed USB camera for any camera app; no sound) |\n"
@@ -699,15 +699,15 @@ namespace {
                     "app over Wi-Fi or the dock's LAN port, so you can play docked; set the viewer to Network too. A LAN adapter "
                     "or strong 5 GHz Wi-Fi at Medium quality works best. Changes need a restart.",
                     [this] { return (have_status && RunningConn() != set.conn) ? ui::Warn : ui::Ink; }));
-                p.rows.push_back(Choice("Stream volume", [this] { return std::to_string(set.volume)+"%"; },
+                p.rows.push_back(Choice("Stream volume", [this] { return std::to_string(set.volume) + "%"; },
                     [this](int d) {
-                        const unsigned previous=set.volume;
-                        set.volume=static_cast<unsigned>(std::clamp(static_cast<int>(set.volume)+(d>0?5:-5),0,100));
-                        if(!SaveSettings(set)){set.volume=previous;Toast("Could not write config.ini");return;}
-                        bool applied=false;
-                        if(SftapConnect()){const u32 v=set.volume;applied=R_SUCCEEDED(serviceDispatchIn(&g_sftap,5,v));}
-                        Toast(applied?"Stream volume applied":"Saved; restart an updated module to apply");
-                    }, "Audio sent to the viewer over USB or network. 0% mutes; 100% keeps original samples. Console speaker volume is unchanged. Live changes require an updated module."));
+                        const unsigned previous = set.volume;
+                        set.volume = static_cast<unsigned>(std::clamp(static_cast<int>(set.volume) + (d > 0 ? 5 : -5), 0, 100));
+                        if (!SaveSettings(set)) { set.volume = previous; Toast("Could not write config.ini"); return; }
+                        bool applied = false;
+                        if (SftapConnect()) { const u32 v = set.volume; applied = R_SUCCEEDED(serviceDispatchIn(&g_sftap, 5, v)); }
+                        Toast(applied ? "Stream volume applied" : "Saved - used from the next stream");
+                    }, "How loud the game's sound is in the viewer, in steps of 5%. The console's own speakers are unchanged."));
                 p.rows.push_back(Toggle("Game audio", [this] { return set.audio; }, [this](int) { set.audio = !set.audio; Saved(); },
                     "Sends the game's sound to the PC viewer (M in the viewer mutes it). It comes from the console's own video "
                     "recorder, as with SysDVR - games that turn video capture off have no sound in the stream unless "

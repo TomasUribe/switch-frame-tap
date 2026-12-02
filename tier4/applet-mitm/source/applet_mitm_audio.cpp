@@ -538,7 +538,7 @@ namespace ams::mitm::applet {
             i += k;
         }
         g_tail.store(tail + n, std::memory_order_release);
-        sft::volume::Apply(dst,n,g_stream_volume.load(std::memory_order_relaxed));
+        sft::volume::Apply(dst, n, g_stream_volume.load(std::memory_order_relaxed));   /* PR #121: 100% leaves it untouched */
         return n;
     }
 
