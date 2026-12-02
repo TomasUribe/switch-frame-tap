@@ -1,4 +1,5 @@
 #include "applet_mitm_audio.hpp"
+#include "audio_downmix.hpp"
 #include "applet_mitm_sm.hpp"
 #include "applet_mitm_log.hpp"
 #include "applet_mitm_service.hpp"
@@ -525,14 +526,13 @@ namespace ams::mitm::applet {
         g_audout_ns.store(armTicksToNs(armGetSystemTick()), std::memory_order_relaxed);
         if (channels == 2) { Push(pcm, n & ~static_cast<size_t>(3)); return; }
         if (channels == 0 || channels > 8) { return; }
-        /* to 16-bit stereo: mono doubled, more channels the first two */
+        /* Keep the observed six-channel narration in both stereo channels. */
         alignas(8) u8 st[1024];
         const size_t frame = static_cast<size_t>(channels) * 2;
         size_t o = 0;
         for (size_t i = 0; i + frame <= n; i += frame) {
             const u8 *f = pcm + i;
-            if (channels == 1) { std::memcpy(st + o, f, 2); std::memcpy(st + o + 2, f, 2); }
-            else { std::memcpy(st + o, f, 4); }
+            sft::pcm::StereoFrame(f,channels,st+o);
             o += 4;
             if (o == sizeof(st)) { Push(st, o); o = 0; }
         }
