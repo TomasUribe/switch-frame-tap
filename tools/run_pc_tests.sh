@@ -42,6 +42,8 @@ run "early encode collection: pending, ready, once only, cancelled (PR #12)" \
     bash -c "g++ -std=c++20 -Itier4/applet-mitm/source tier4/applet-mitm/test/idlework_test.cpp -o $tmp/idlework_test && $tmp/idlework_test"
 run "screenshot PNG: de-swizzle + stored-deflate writer, checked with zlib" \
     bash -c "g++ -std=c++20 -O2 -Itier4/applet-mitm/source tier4/applet-mitm/test/png_test.cpp -lz -o $tmp/png_test && $tmp/png_test >/dev/null"
+run "slot candidates: reject duplicate and overlapping ranges, retain adjacent slots" \
+    bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/slot_candidates_test.cpp -o $tmp/slot_candidates_test && $tmp/slot_candidates_test"
 run "slot matcher: one buffer per swapchain slot (Smash Ultimate), matched while streaming" \
     bash -c "g++ -std=c++20 -O2 -Itier4/applet-mitm/source tier4/applet-mitm/test/slotmatch_test.cpp -o $tmp/slotmatch_test && $tmp/slotmatch_test >/dev/null"
 run "tesla geometries: stock 448x720 plus larger libultrahand layers (MangoHUD)" \

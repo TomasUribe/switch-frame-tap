@@ -1,3 +1,4 @@
+#include "slot_candidates.hpp"
 /*
  * applet-mitm - hand-rolled nvdrv access + VIC hardware blit.
  *
@@ -3371,6 +3372,50 @@ namespace ams::mitm::applet {
                 const u64 next = mi.base_address + mi.size;
                 if (next <= addr) { break; }
                 addr = next;
+            }
+            /* Device mappings can split a buffer or merge its allocation
+             * with neighbouring resources. Divisibility alone then omits the
+             * real slot (observed in The Witcher 3). Keep the old candidates
+             * first; also sample the boundaries of contiguous mapped runs.
+             * The temporal matcher still has to identify each slot. */
+            if (separate) {
+                auto add = [&](u64 base) {
+                    for (u32 k = 0; k < n; ++k) {
+                        if (sft::slots::OverlappingBuffers(out[k], base, buf)) { return; }
+                    }
+                    if (n < max) { out[n] = base; if (devc) { devc[n] = 1; } ++n; }
+                };
+                u64 run_base = 0, run_end = 0;
+                auto finish = [&]() {
+                    if (run_end - run_base >= buf) {
+                        add(run_base);
+                        add(run_end - buf);
+                    }
+                    run_base = run_end = 0;
+                };
+                addr = 0;
+                for (u32 steps = 0; steps < 4000 && n < max; ++steps) {
+                    ::ams::svc::MemoryInfo mi = {};
+                    ::ams::svc::PageInfo pi = {};
+                    if (!DbgQuery(dbg, std::addressof(mi), std::addressof(pi), addr) || mi.size == 0) { break; }
+                    const bool dev = (static_cast<u32>(mi.attribute) & ::ams::svc::MemoryAttribute_DeviceShared) != 0 || mi.device_count > 0;
+                    if (dev) {
+                        if (run_end != mi.base_address) { finish(); run_base = mi.base_address; }
+                        run_end = mi.base_address + mi.size;
+                        if (mi.size >= buf) { add(mi.base_address); add(mi.base_address + mi.size - buf); }
+                        LogLine("   slot map: %llx +%llx devices %u", static_cast<unsigned long long>(mi.base_address), static_cast<unsigned long long>(mi.size), mi.device_count);
+                    } else { finish(); }
+                    const u64 next = mi.base_address + mi.size;
+                    if (next <= addr) { break; }
+                    addr = next;
+                }
+                finish();
+                for (u32 i = 1; i < n; ++i) {
+                    for (u32 j = i; j > 0 && out[j - 1] > out[j]; --j) {
+                        std::swap(out[j - 1], out[j]);
+                        if (devc) { std::swap(devc[j - 1], devc[j]); }
+                    }
+                }
             }
             return n;
         }
