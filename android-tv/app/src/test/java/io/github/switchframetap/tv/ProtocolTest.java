@@ -27,7 +27,7 @@ public final class ProtocolTest {
     }
     private static byte[] wire(int flags, int width, int height, long seq, byte[] payload) {
         byte[] h = new byte[32 + payload.length];
-        put(h,0,0x52544653); h[4] = 2; h[6] = (byte)flags;
+        put(h,0,0x52544653); h[4] = 2; h[6] = (byte)flags; h[7] = (byte)(flags >> 8);
         put(h,8,width); put(h,12,height); put(h,16,25000); put(h,20,payload.length); put(h,28,seq);
         System.arraycopy(payload,0,h,32,payload.length); return h;
     }
@@ -65,6 +65,14 @@ public final class ProtocolTest {
         SftProtocol.Packet status = SftProtocol.readPacket(new Chunks(wire(24,0,0,3,st)), () -> false);
         check(status.status() && !status.audio() && status.statusReason() == 1, "status packet recognised");
         check(status.statusHead().equals("Connected - no game is running") && status.statusDetail().equals("Start a game."), "status text");
+        // v0.7.24: Save report - pieces of the console's log, audio + report, rate 0, height 1 on the last
+        byte[] piece = "===== log =====\nline\n".getBytes("UTF-8");
+        SftProtocol.Packet rep = SftProtocol.readPacket(new Chunks(wire(8 | 256, 0, 0, 4, piece)), () -> false);
+        check(rep.report() && !rep.audio() && !rep.status() && rep.height == 0 && Arrays.equals(rep.data, piece), "report piece recognised, not audio");
+        SftProtocol.Packet last = SftProtocol.readPacket(new Chunks(wire(8 | 256, 0, 1, 5, piece)), () -> false);
+        check(last.report() && last.height == 1, "last report piece");
+        invalid(wire(256, 0, 0, 0, piece), "report only together with audio");
+        invalid(wire(8 | 256, 0, 0, 0, new byte[0x4001]), "oversized report piece");
         invalid(wire(18,0,0,0,st), "status only together with audio");
         invalid(wire(24,0,0,0,new byte[4]), "status too short");
         invalid(Arrays.copyOf(wire(6,1280,720,0,nal),37), "truncated payload");

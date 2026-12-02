@@ -116,4 +116,40 @@ final class Capture {
         MediaScannerConnection.scanFile(context, new String[]{file.getAbsolutePath()}, new String[]{"image/png"}, null);
         return shown;
     }
+    /** v0.7.24: where a report went - shown in the toast, and on Android 10+ its entry (for sharing). */
+    static final class Saved {
+        final String shown; final Uri uri;
+        Saved(String shown, Uri uri) { this.shown = shown; this.uri = uri; }
+    }
+    /** v0.7.24: a problem report in Download/Switch Frame Tap. */
+    static Saved saveReport(Context context, byte[] text) throws IOException {
+        String name = "switch-frame-tap-report-" + stamp() + ".txt";
+        String shown = Environment.DIRECTORY_DOWNLOADS + "/" + FOLDER + "/" + name;
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentResolver r = context.getContentResolver();
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+            v.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+            v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + FOLDER);
+            v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+            Uri uri = r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            if (uri == null) throw new IOException("the Download folder is not available");
+            boolean ok = false;
+            try (OutputStream out = r.openOutputStream(uri)) {
+                if (out == null) throw new IOException("could not open the new file");
+                out.write(text);
+                ok = true;
+            } finally {
+                if (ok) { v.clear(); v.put(MediaStore.MediaColumns.IS_PENDING, 0); r.update(uri, v, null, null); }
+                else r.delete(uri, null, null);
+            }
+            return new Saved(shown, uri);
+        }
+        File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), FOLDER);
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("could not create " + dir);
+        File file = new File(dir, name);
+        try (FileOutputStream out = new FileOutputStream(file)) { out.write(text); }
+        MediaScannerConnection.scanFile(context, new String[]{file.getAbsolutePath()}, new String[]{"text/plain"}, null);
+        return new Saved(shown, null);
+    }
 }

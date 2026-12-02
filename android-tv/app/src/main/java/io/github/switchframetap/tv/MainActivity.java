@@ -366,6 +366,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         toggleRow(body, "Check at start-up", "Look for a new version when the app opens", prefs.getBoolean("update_check", true), value ->
             prefs.edit().putBoolean("update_check", value).apply());
 
+        section(body, "HELP");
+        actionRow(body, "Save report", "The Switch's log and this app's, in Download/" + Capture.FOLDER + " - attach it to an issue. Best while a game streams",
+                v -> saveReport());
+
         section(body, "ABOUT");
         String version = "";
         try { version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
@@ -485,6 +489,90 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 }, "sft-screenshot").start();
             }, handler);
         } catch (IllegalArgumentException e) { bitmap.recycle(); toast("The screenshot failed: " + e.getMessage()); }
+    }
+    /* ---- v0.7.24: Save report (the PC viewer's Settings > Help > Save report) ---- */
+
+    private boolean reportAsking;
+    private final Runnable reportTimeout = this::finishReport;
+    /** Asks the console for its log; the file is written when it all came, or after 8 s. */
+    private void saveReport() {
+        if (reportAsking) { toast("Already asking the Switch for its log…"); return; }
+        if (!storageReady(this::saveReport)) return;
+        reportAsking = true;
+        if (engine != null && engine.requestReport()) {
+            toast("Asking the Switch for its log…");
+            handler.postDelayed(reportTimeout, 8000);
+        } else finishReport();
+    }
+    private void finishReport() {
+        if (!reportAsking) return;
+        reportAsking = false;
+        handler.removeCallbacks(reportTimeout);
+        boolean[] complete = {false};
+        StreamEngine e = engine;
+        final byte[] console = e != null ? e.takeReport(complete) : null;
+        final String head = reportHead(e, console, complete[0]);
+        new Thread(() -> {
+            String text;
+            android.net.Uri uri = null;
+            try {
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                out.write(head.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                if (console != null) out.write(console);
+                out.write("\n===== this app's log (logcat) =====\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                out.write(appLog());
+                Capture.Saved saved = Capture.saveReport(getApplicationContext(), out.toByteArray());
+                text = "Report saved to " + saved.shown;
+                uri = saved.uri;
+            } catch (IOException | RuntimeException ex) { text = "The report could not be saved: " + ex.getMessage(); }
+            final String shown = text;
+            final android.net.Uri share = uri;
+            handler.post(() -> { toast(shown); if (share != null && !tv) shareReport(share); });
+        }, "sft-report").start();
+    }
+    private String reportHead(StreamEngine e, byte[] console, boolean complete) {
+        String version = "";
+        try { version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
+        catch (PackageManager.NameNotFoundException ignored) { }
+        StringBuilder b = new StringBuilder();
+        b.append("Switch Frame Tap - problem report\nsaved: ")
+         .append(new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(new java.util.Date()))
+         .append("\nviewer: ").append(version).append(" on Android ").append(Build.VERSION.RELEASE)
+         .append(" (").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append(")\n");
+        if (e != null) {
+            StreamStats s = e.stats;
+            b.append("connection: ").append(s.transport.isEmpty() ? "not connected" : s.transport).append('\n')
+             .append(String.format(Locale.ROOT, "stream: %dx%d, decoder %s, %d received, %d decoded, %d rendered, %d skipped, %d decoder errors, %d video resets; audio %s, %d packets\n",
+                     s.width, s.height, s.decoder, s.received, s.decoded, s.rendered, s.skipped, s.decoderErrors, s.videoResets, s.audio, s.audioPackets));
+        } else b.append("connection: none (the app was not connecting)\n");
+        if (console != null && console.length > 0)
+            b.append("console: ").append(complete ? "its log follows" : "part of its log follows - it stopped answering").append(" (").append(console.length).append(" bytes)\n");
+        else if (e != null && !e.stats.transport.isEmpty())
+            b.append("console: did not answer - Switch Frame Tap on the console is older than 0.7.24, or no game was streaming\n");
+        else b.append("console: not connected - copy config/switch-frame-tap/log.txt from the SD card if you can\n");
+        return b.toString();
+    }
+    /** The end of this app's own log (an app reads only its own lines). */
+    private static byte[] appLog() {
+        try {
+            Process p = Runtime.getRuntime().exec(new String[]{ "logcat", "-d", "-v", "time", "-t", "3000" });
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            try (java.io.InputStream in = p.getInputStream()) {
+                byte[] buf = new byte[16384]; int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+            p.destroy();
+            byte[] all = out.toByteArray();
+            final int max = 256 * 1024;
+            return all.length <= max ? all : java.util.Arrays.copyOfRange(all, all.length - max, all.length);
+        } catch (IOException | RuntimeException e) { return ("(could not read it: " + e.getMessage() + ")\n").getBytes(java.nio.charset.StandardCharsets.UTF_8); }
+    }
+    /** Phones: offer to send it straight away (mail, a chat, the browser's upload). */
+    private void shareReport(android.net.Uri uri) {
+        Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain")
+                .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try { startActivity(Intent.createChooser(send, "Send the report")); }
+        catch (RuntimeException ignored) { }   // nothing to send it with: it stays in Download
     }
     private void toggleRecording() {
         if (recorder != null) {
@@ -635,6 +723,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     updateHome();
                 });
             }
+            @Override public void reportReady() { handler.post(() -> { if (engine == identity[0]) finishReport(); }); }
             @Override public void connectedAddress(String value) {
                 handler.post(() -> { if (engine == identity[0]) prefs.edit().putString("last_ip", value).apply(); });
             }

@@ -18,7 +18,10 @@ final class SftProtocol {
      *  but plain audio: they take a controller from the viewer. The bit is dropped on
      *  read and never reaches the format checks; readPacket reports it to an InputFlag. */
     static final int INPUT = 128;
-    static final int MAX_VIDEO = 8 * 1024 * 1024, MAX_AUDIO = 65536, MAX_STATUS = 4096;
+    /** v0.7.24: a piece of the console's log, asked for with "SFTG" (Save report):
+     *  audio + report with rate 0, height 1 on the last piece. */
+    static final int REPORT = 256;
+    static final int MAX_VIDEO = 8 * 1024 * 1024, MAX_AUDIO = 65536, MAX_STATUS = 4096, MAX_REPORT = 0x4000;
     interface Stop { boolean stopped(); }
     /** v0.7.20: whether the console takes a controller from this viewer, said by
      *  every header but plain audio (the PC viewer reads it the same way). */
@@ -35,6 +38,8 @@ final class SftProtocol {
         default boolean request(byte[] message) { return true; }
     }
     static final byte[] KEYFRAME_REQUEST = { 'S', 'F', 'T', 'K' };
+    /** v0.7.24: Save report - the console sends its log; consoles before 0.7.24 ignore it. */
+    static final byte[] REPORT_REQUEST = { 'S', 'F', 'T', 'G' };
     /** v0.7.18: recording - the console keeps the stream at one size (it scales
      *  the picture), so the MP4 stays one file; consoles before 0.7.18 read the
      *  keyframe request only (#44). */
@@ -51,7 +56,9 @@ final class SftProtocol {
             this.receivedNs = receivedNs;
         }
         boolean key() { return (flags & KEY) != 0; }
-        boolean audio() { return (flags & AUDIO) != 0 && (flags & STATUS) == 0; }
+        boolean audio() { return (flags & AUDIO) != 0 && (flags & (STATUS | REPORT)) == 0; }
+        /** v0.7.24: a piece of the console's log; height 1 on the last. */
+        boolean report() { return (flags & REPORT) != 0; }
         /** The console's reason for showing no picture (Switch Frame Tap 0.7.10+). */
         boolean status() { return (flags & STATUS) != 0; }
         int statusReason() { return data.length >= 8 ? (int)u32(data, 4) : 0; }
@@ -76,7 +83,13 @@ final class SftProtocol {
             if (flags == 0 && n == 0) continue;
             break;
         }
-        if ((flags & ~(VIDEO | KEY | AUDIO | STATUS | CROP | CROP_MID)) != 0) throw new IOException("Unsupported stream format");
+        if ((flags & ~(VIDEO | KEY | AUDIO | STATUS | CROP | CROP_MID | REPORT)) != 0) throw new IOException("Unsupported stream format");
+        if ((flags & REPORT) != 0) {
+            if (flags != (AUDIO | REPORT) || n == 0 || n > MAX_REPORT) throw new IOException("Invalid report packet");
+            byte[] data = new byte[(int)n];
+            readFully(source, data, false, stopped);
+            return new Packet(flags, 0, (int)height, u32(h, 28), u32(h, 16), data, receivedNs);
+        }
         if ((flags & STATUS) != 0) {
             // Audio + status, rate 0: why there is no picture. Older viewers drop it as audio.
             if (flags != (AUDIO | STATUS) || n < 8 || n > MAX_STATUS) throw new IOException("Invalid status packet");

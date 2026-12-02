@@ -24,6 +24,8 @@ final class StreamEngine {
         void consoleStatus(int reason, String head, String detail);
         void usbPermission(UsbDevice device);
         void connectedAddress(String ip);
+        /** v0.7.24: the console sent the last piece of its log (Save report). */
+        void reportReady();
     }
     final StreamStats stats = new StreamStats();
     private final Context context;
@@ -43,6 +45,9 @@ final class StreamEngine {
     private volatile boolean oneFile;         // v0.7.19: "One file per recording" (Settings) - the size lock is a choice
     private volatile boolean inputOn;         // v0.7.20: the console takes a controller from us (flag 128 on its headers)
     private final SftProtocol.InputFlag inputFlag = on -> { if (inputOn != on) inputOn = on; };
+    private volatile boolean reportWanted;    // v0.7.24: Save report - "SFTG" to send
+    private java.io.ByteArrayOutputStream reportLog;   // ... the console's log as it comes (guarded by this)
+    private boolean reportComplete;
     private final Thread thread;
     StreamEngine(Context context, Surface surface, boolean usb, String address, String lastAddress,
                  boolean stableAudio, boolean muted, Listener listener) {
@@ -64,6 +69,25 @@ final class StreamEngine {
     boolean sendInput(byte[] message) {
         SftProtocol.Source s = source;
         return s != null && s.request(message);
+    }
+    /** v0.7.24: Save report - asks the console for its log; false when not connected. */
+    synchronized boolean requestReport() {
+        if (source == null) return false;
+        reportLog = new java.io.ByteArrayOutputStream(); reportComplete = false;
+        reportWanted = true;
+        return true;
+    }
+    /** What came of it so far (null: nothing asked) and whether it was all; asking ends. */
+    synchronized byte[] takeReport(boolean[] complete) {
+        java.io.ByteArrayOutputStream log = reportLog; reportLog = null; reportWanted = false;
+        complete[0] = reportComplete;
+        return log == null ? null : log.toByteArray();
+    }
+    private synchronized boolean reportPiece(SftProtocol.Packet p) {
+        if (reportLog == null || reportComplete) return false;
+        if (reportLog.size() + p.data.length <= 4 * 1024 * 1024) reportLog.write(p.data, 0, p.data.length);
+        if (p.height == 1) reportComplete = true;
+        return reportComplete;
     }
     /** Ends the recording (it finishes the file on its own thread). */
     void stopRecording() {
@@ -105,9 +129,16 @@ final class StreamEngine {
                     video = new VideoDecoder(surface, queue, stats, this::status); decoder = video; video.start();
                     if (stopped) break;
                     status("Connected. Open a game on the Switch…");
-                    long keyAskedNs = 0, retryAtNs = 0;
-                    int tries = 0;
+                    long keyAskedNs = 0, retryAtNs = 0, reportRetryNs = 0;
+                    int tries = 0, reportTries = 0;
                     while (!stopped) {
+                        if (reportWanted && System.nanoTime() >= reportRetryNs) {
+                            reportWanted = false;
+                            // as below: over USB the console takes it only while it listens
+                            if (connected.request(SftProtocol.REPORT_REQUEST)) { reportTries = 0; reportRetryNs = 0; }
+                            else if (++reportTries < 14) { reportWanted = true; reportRetryNs = System.nanoTime() + 150_000_000L; }
+                            else { reportTries = 0; reportRetryNs = 0; }
+                        }
                         if (keyWanted && System.nanoTime() >= retryAtNs) {
                             keyWanted = false;
                             byte[] ask = requestNow();
@@ -119,6 +150,10 @@ final class StreamEngine {
                         }
                         SftProtocol.Packet packet = SftProtocol.readPacket(connected, () -> stopped, inputFlag);
                         stats.bytes += packet.data.length + 32;
+                        if (packet.report()) {
+                            if (reportPiece(packet) && !stopped) listener.reportReady();
+                            continue;
+                        }
                         Recorder r = recorder;
                         if (r != null && !packet.status()) r.offer(packet);
                         if (packet.status()) {
