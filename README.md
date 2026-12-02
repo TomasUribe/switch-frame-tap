@@ -338,6 +338,11 @@ with a file manager that can install apps (Android asks once to allow it). It
 plays the stream over the network (set the Switch's Connection to Network) or
 USB, with sound. Made by didix16.
 
+**iOS viewer (preview):** a native network-only iPhone/iPad viewer is being
+developed in [`ios/`](ios/README.md). It is not included in the existing
+v0.7.23 release; building a device-installable IPA requires Apple signing
+credentials.
+
 **HarmonyOS** (phones, tablets, PCs and 2-in-1s on HarmonyOS 5.0 or later):
 [NSSFT](https://appgallery.huawei.com/app/detail?id=wilk.sft.next) on
 AppGallery, made by onewilk - network or USB, controller, keyboard and an

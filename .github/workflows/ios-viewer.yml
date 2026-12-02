@@ -1,0 +1,86 @@
+name: iOS viewer
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (without the leading v)
+        required: true
+        default: 0.7.23
+        type: string
+      publish_release:
+        description: Attach the signed IPA to the matching GitHub release
+        required: true
+        default: false
+        type: boolean
+  push:
+    branches: [master]
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios-viewer.yml'
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate the Xcode project
+        run: xcodegen generate --spec ios/project.yml
+      - name: Test SFTR protocol parser
+        run: >-
+          xcodebuild test -project ios/SwitchFrameTap.xcodeproj
+          -scheme SwitchFrameTap -destination 'platform=iOS Simulator,name=iPhone 16'
+      - name: Build and package iOS app
+        run: |
+          version="${IOS_VERSION:-}"
+          if [[ -z "$version" ]]; then
+            ref_version="${GITHUB_REF_NAME#v}"
+            if [[ "$ref_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.-]+)?$ ]]; then
+              version="$ref_version"
+            else
+              version="0.7.23-${GITHUB_SHA:0:7}"
+            fi
+          fi
+          bash ios/scripts/package-ios.sh "$version"
+        env:
+          IOS_VERSION: ${{ inputs.version }}
+          IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: switch-frame-tap-ios
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
+    needs: build
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: switch-frame-tap-ios
+          path: dist
+      - name: Attach signed IPA to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IOS_VERSION: ${{ inputs.version }}
+        run: |
+          ipa="dist/switch-frame-tap-${IOS_VERSION}-ios.ipa"
+          if [[ ! -f "$ipa" ]]; then
+            echo "Release publishing requires signing secrets and an installable IPA." >&2
+            exit 1
+          fi
+          tag="v${IOS_VERSION}"
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" --verify-tag --title "$tag" \
+              --notes "Switch Frame Tap iOS viewer build for ${tag}." \
+              --repo "$GITHUB_REPOSITORY"
+          fi
+          gh release upload "$tag" "$ipa" --clobber --repo "$GITHUB_REPOSITORY"
