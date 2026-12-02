@@ -1,4 +1,5 @@
 #include "applet_mitm_audout.hpp"
+#include "audout_frames.hpp"
 #include "applet_mitm_audio.hpp"
 #include "applet_mitm_dmdbg.hpp"
 #include "applet_mitm_log.hpp"
@@ -128,10 +129,15 @@ namespace ams::mitm::applet {
         const u32 dbg = g_app_dbg.load(std::memory_order_acquire);
         if (dbg == 0 || g_app_dbg_pid.load(std::memory_order_relaxed) != m_client_info.process_id.value) { return; }
         const u64 src = b.buffer + b.data_offset;
-        for (u64 off = 0; off < b.data_size; off += sizeof(g_audout_scratch)) {
-            const size_t n = static_cast<size_t>(b.data_size - off < sizeof(g_audout_scratch) ? b.data_size - off : sizeof(g_audout_scratch));
+        /* Each AudioOutFeed begins at channel zero. Never split an s16
+         * interleaved frame: six channels require 4092-byte, not 4096-byte,
+         * chunks. An incomplete trailing frame is not submitted. */
+        for (u64 off = 0; off < b.data_size; ) {
+            const size_t n = sft::audout::ReadBytes(static_cast<size_t>(b.data_size-off),sizeof(g_audout_scratch),m_channels);
+            if(n==0)break;
             if (!DbgRead(static_cast<svc::Handle>(dbg), g_audout_scratch, src + off, n)) { return; }
             AudioOutFeed(g_audout_scratch, n, m_channels);
+            off += n;
         }
     }
 
