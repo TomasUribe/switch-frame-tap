@@ -33,7 +33,10 @@ rsync -rlpgoD --checksum --delete \
   "$SRC"/ "$DST"/
 
 set +e
-docker run --rm -e MAKEFLAGS="${MAKEFLAGS:--j$(nproc)}" -v "$AMS":/ams -w /ams/stratosphere/applet-mitm "$IMG" bash -lc 'make nx_release 2>&1'
+# ATMOSPHERE_CHECKED_LIBSTRATOSPHERE=1 links the tree's libstratosphere.a as
+# it is (v0.7.24: the 1.12.2 tree lost some library sources in the Crucial
+# recovery, so a library rebuild fails; the archive itself is intact)
+docker run --rm -e MAKEFLAGS="${MAKEFLAGS:--j$(nproc)}" ${ATMOSPHERE_CHECKED_LIBSTRATOSPHERE:+-e ATMOSPHERE_CHECKED_LIBSTRATOSPHERE=1} -v "$AMS":/ams -w /ams/stratosphere/applet-mitm "$IMG" bash -lc 'make nx_release 2>&1'
 rc=$?
 set -e
 
