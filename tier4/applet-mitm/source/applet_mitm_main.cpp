@@ -705,6 +705,7 @@ namespace ams {
             mitm::applet::g_shot_mask.store(mitm::applet::armfile::Number(g_arm_buf, g_arm_len, "shotmask", 0) & sft::shotbuttons::AllButtons);
             mitm::applet::g_shot_capture.store(mitm::applet::armfile::Contains(g_arm_buf, g_arm_len, "shotcap"));
             mitm::applet::g_shot_album.store(mitm::applet::armfile::Contains(g_arm_buf, g_arm_len, "shotalbum"));
+            mitm::applet::g_stream_volume.store(std::min(mitm::applet::armfile::Number(g_arm_buf,g_arm_len,"streamvol",100),100u)/5*5);
             mitm::applet::g_audio_enabled.store(mitm::applet::armfile::Contains(g_arm_buf, g_arm_len, "audio"));
             mitm::applet::g_nvab_armed = mitm::applet::armfile::Contains(g_arm_buf, g_arm_len, "nvab");
             /* on unless config sets detach_on_home=0 (nodethome) */
@@ -1243,6 +1244,7 @@ namespace ams {
         mitm::applet::g_shot_capture.store(ArmFileContains("shotcap"));
         mitm::applet::g_shot_album.store(ArmFileContains("shotalbum"));
         mitm::applet::NoteAlbumPath();   /* v0.7.11: for the manager's gallery */
+        mitm::applet::g_stream_volume.store(std::min(ArmFileNumber("streamvol",100),100u)/5*5);
         mitm::applet::g_audio_enabled.store(ArmFileContains("audio"));
         mitm::applet::LogLine("install type from GetEntryType(sdmc:/applet-mitm.armed) rc=0x%x", mitm::applet::g_arm_probe_rc);
         if (mitm::applet::LogAll()) { mitm::applet::LogLine("log: log-all.txt is there - every line is written at once (a stream may hitch on each write)"); }

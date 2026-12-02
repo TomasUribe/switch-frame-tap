@@ -10,6 +10,7 @@
  *                            list, sdmc:/config/switch-frame-tap/excluded.txt
  *   4  SetScreenOff(u8 on) - v0.7.12: "screen off while streaming", now (the
  *                            overlay keeps config.ini's screen_off in step)
+ *   5  SetStreamVolume(u32 percent) - live, client persists config
  *  14  (reserved / unused)
  *  15  AckHeadroom(u32 free_kb) - SwitchU finished a hard reclaim so the donor
  *                            may remount; clears NeedHeadroom (reserved3 bit 6)
@@ -80,6 +81,7 @@ namespace ams::mitm::applet {
     AMS_SF_METHOD_INFO(C, H, 2, Result, ReloadConfig, (), ()) \
     AMS_SF_METHOD_INFO(C, H, 3, Result, SetAppExcluded, (u64 program_id, u8 excluded), (program_id, excluded)) \
     AMS_SF_METHOD_INFO(C, H, 4, Result, SetScreenOff, (u8 on), (on)) \
+    AMS_SF_METHOD_INFO(C, H, 5, Result, SetStreamVolume, (u32 percent), (percent)) \
     AMS_SF_METHOD_INFO(C, H, 10, Result, Donate, (u64 size, sf::CopyHandle &&tmem), (size, std::move(tmem))) \
     AMS_SF_METHOD_INFO(C, H, 11, Result, DonateFailed, (u32 rc), (rc)) \
     AMS_SF_METHOD_INFO(C, H, 12, Result, Donate2, (u64 size, u64 nv_size, sf::CopyHandle &&tmem, sf::CopyHandle &&nv_tmem), (size, nv_size, std::move(tmem), std::move(nv_tmem))) \

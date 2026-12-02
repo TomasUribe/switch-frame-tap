@@ -5,11 +5,13 @@
 #include "applet_mitm_service.hpp"
 #include "applet_mitm_nv.hpp"
 #include "applet_mitm_donor.hpp"
+#include "stream_volume.hpp"
 
 namespace ams::mitm::applet {
 
     constinit std::atomic<bool> g_audio_enabled{false};
     constinit std::atomic<bool> g_audio_active{false};
+    constinit std::atomic<u32> g_stream_volume{100};
     constinit std::atomic<u32>  g_audio_state{0};
 
     namespace {
@@ -536,6 +538,7 @@ namespace ams::mitm::applet {
             i += k;
         }
         g_tail.store(tail + n, std::memory_order_release);
+        sft::volume::Apply(dst,n,g_stream_volume.load(std::memory_order_relaxed));
         return n;
     }
 
