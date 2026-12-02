@@ -17,7 +17,7 @@ namespace ams::mitm::applet {
          * hammer the SD card. Log the first few of each transaction code, then
          * only a periodic heartbeat. */
         constinit std::atomic<u32> g_txn_total{0};
-        constinit std::atomic<u32> g_txn_per_code[16] = {};
+        constinit std::atomic<u32> g_txn_per_code[32] = {};
         /* the VIC blit fires exactly once, ever - never per-frame */
         constinit std::atomic<bool> g_blit_attempted{false};
 
@@ -249,11 +249,11 @@ namespace ams::mitm::applet {
         const struct { size_t n; size_t GetSize() const { return n; } } parcel_out{ out_size };
         const bool album = IsAlbumProgram(ci.program_id.value);
         const u32 total = g_txn_total.fetch_add(1) + 1;
-        const u32 per   = (code < 16) ? (g_txn_per_code[code].fetch_add(1) + 1) : 0;
+        const u32 per   = (code < std::size(g_txn_per_code)) ? (g_txn_per_code[code].fetch_add(1) + 1) : 0;
         g_stats.txns.store(total, std::memory_order_relaxed);
 
         /* first 3 of each code, then a heartbeat every 600 transactions */
-        if (per <= 3 || (total % 600) == 0) {
+        if ((per != 0 && per <= 3) || (total % 600) == 0) {
             LogLine("*** binder txn #%u  program=%016llx  session=%d  code=%u(%s) x%u  flags=0x%x  in=%zu out=%zu",
                     total,
                     static_cast<unsigned long long>(ci.program_id.value),
