@@ -1,4 +1,5 @@
 #include "applet_mitm_audout.hpp"
+#include "audout_buffer.hpp"
 #include "applet_mitm_audio.hpp"
 #include "applet_mitm_dmdbg.hpp"
 #include "applet_mitm_log.hpp"
@@ -60,14 +61,7 @@ namespace ams::mitm::applet {
         }
 
         /* libnx's AudioOutBuffer, nn::audio::AudioOutBuffer */
-        struct AudOutBuffer {
-            u64 next;
-            u64 buffer;
-            u64 buffer_size;
-            u64 data_size;
-            u64 data_offset;
-        };
-        static_assert(sizeof(AudOutBuffer) == 0x28);
+        using AudOutBuffer = sft::audout::Buffer;
 
         /* one buffer is read at a time (one server thread) */
         alignas(0x1000) constinit u8 g_audout_scratch[0x1000];
@@ -122,12 +116,12 @@ namespace ams::mitm::applet {
         if (size < sizeof(AudOutBuffer) || !AudioOutWanted()) { return; }
         AudOutBuffer b;
         std::memcpy(std::addressof(b), buf, sizeof(b));
-        if (b.buffer == 0 || b.data_size == 0 || b.data_size > 0x40000) { return; }
+        if (!sft::audout::ValidSamples(b)) { return; }
         /* read through the stream's debug handle on this very game, if it holds one */
         std::scoped_lock lk(g_app_dbg_lock);
         const u32 dbg = g_app_dbg.load(std::memory_order_acquire);
         if (dbg == 0 || g_app_dbg_pid.load(std::memory_order_relaxed) != m_client_info.process_id.value) { return; }
-        const u64 src = b.buffer + b.data_offset;
+        const u64 src = b.buffer; // next/data_offset are unused by audout
         for (u64 off = 0; off < b.data_size; off += sizeof(g_audout_scratch)) {
             const size_t n = static_cast<size_t>(b.data_size - off < sizeof(g_audout_scratch) ? b.data_size - off : sizeof(g_audout_scratch));
             if (!DbgRead(static_cast<svc::Handle>(dbg), g_audout_scratch, src + off, n)) { return; }
