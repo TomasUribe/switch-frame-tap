@@ -475,13 +475,22 @@ update being installed, and the overlay over a game - captured on the console.*
 **Switch Frame Tap** in the homebrew menu, one page per topic in the sidebar
 (L and R change pages): **Home** (what the stream is doing and its frame rate,
 streaming on/off, start with the console), **Stream** (the connection - USB
-viewer, webcam or network - game audio, sound in no-record games, screen off),
+viewer, webcam or network - game audio, stream volume, sound in no-record games, screen off),
 **Picture** (quality, keyframes, maximum resolution, scaling other docked sizes
 up to 1080p, faster memory while streaming), **Screenshots**, **Beta** (the HOME
 menu and the overlays in the stream, controls from the viewer), **Extras** (below), **Setup**
 (the setup check, start delay), **Updates** (below) and **About**. Changes apply
 at once - a running stream restarts with them. Settings live in
 `sdmc:/config/switch-frame-tap/config.ini`.
+
+**Stream volume** in the app or overlay adjusts audio sent to the viewer from
+0 to 100% in steps of 5. Left decreases; Right/A increases. `stream_volume`
+is saved in config.ini (default 100). Changes apply without restarting the
+stream when the updated module is running. With an older/stopped module the
+value is saved for the next updated-module start. Console speaker volume is
+unchanged. 0% sends silence and 100% preserves original PCM; this works in
+USB and network viewer modes (webcam modes have no audio). The viewer's own
+mute/volume controls still apply independently. No extra audio queue is added.
 
 ### Get extras
 

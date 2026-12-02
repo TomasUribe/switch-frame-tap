@@ -11,6 +11,7 @@
  * tokenizer: tokens are whitespace-separated, and "key=value" names "key".
  */
 #pragma once
+#include "stream_volume.hpp"
 #include <cstddef>
 #include <cstring>
 #include <cstdio>
@@ -224,13 +225,17 @@ namespace ams::mitm::applet::armfile {
         }
         char usbgopbuf[24] = "";
         if (usbgop >= 0) { std::snprintf(usbgopbuf, sizeof(usbgopbuf), " usbgop=%d", usbgop); }
+        unsigned volume=100;
+        if(IniValue(ini,n,"stream_volume",v,sizeof(v)))volume=sft::volume::Parse(v);
+        char volbuf[24]="";
+        if(volume!=100)std::snprintf(volbuf,sizeof(volbuf)," streamvol=%u",volume);
         /* one transport: "usb" (the viewer or, with uvc, the webcam) or "net" */
-        const int w = std::snprintf(out, cap, "vic exec dbg %s live nvqp=%u nvgop=%u wait=%u%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s",
+        const int w = std::snprintf(out, cap, "vic exec dbg %s live nvqp=%u nvgop=%u wait=%u%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s",
                                     net ? "net" : "usb", qp, gop, wait, cap720 ? " cap720" : "", anyfw ? " anyfw" : "", shotbuf, audio ? " audio" : "",
                                     uvc ? " uvc" : "", uvcraw ? " uvcraw" : "", nvab ? " nvab" : "", nohb ? " nohb" : "",
                                     nodethome ? " nodethome" : "", screenoff ? " screenoff" : "",
                                     earlyoff ? " earlyoff" : "", earlyab ? " earlyab" : "", midoff ? " midoff" : midon ? " midon" : midab ? " midab" : "", homemenu ? " homemenu" : "", overlays ? " overlays" : "",
-                                    hbdocked ? " hbdocked" : "", vinput ? " vinput" : "", scale1080 ? " scale1080" : "", memboost ? " memboost" : "", anycore ? " anycore" : "", usbgopbuf);
+                                    hbdocked ? " hbdocked" : "", vinput ? " vinput" : "", scale1080 ? " scale1080" : "", memboost ? " memboost" : "", anycore ? " anycore" : "", usbgopbuf,volbuf);
         return (w < 0 || static_cast<size_t>(w) >= cap) ? 0 : static_cast<size_t>(w);
     }
 

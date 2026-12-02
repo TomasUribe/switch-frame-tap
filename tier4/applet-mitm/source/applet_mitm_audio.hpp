@@ -17,6 +17,7 @@
 namespace ams::mitm::applet {
 
     extern std::atomic<bool> g_audio_enabled;   /* the setting ("audio" token / audio = 1) */
+    extern std::atomic<u32> g_stream_volume; // streamed PCM only, percent0..100
     extern std::atomic<bool> g_audio_active;    /* a live stream is running */
     extern std::atomic<u32>  g_audio_state;     /* 0 idle, 1 running, 2 grc:d unavailable, 3 start failed */
 

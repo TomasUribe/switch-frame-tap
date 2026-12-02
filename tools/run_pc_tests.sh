@@ -32,6 +32,8 @@ run "keyframe spacing over USB / network (usb_keyframe_interval)" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/gop_test.cpp -o $tmp/gop_test && $tmp/gop_test"
 run "audout read boundaries preserve interleaved PCM frames" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/audout_frames_test.cpp -o $tmp/audout_frames_test && $tmp/audout_frames_test"
+run "stream volume: PCM gain, mute/unity, persistence and transport preservation" \
+    bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/stream_volume_test.cpp -o $tmp/stream_volume_test && $tmp/stream_volume_test"
 run "version order for the updaters (common/sft_version.h)" \
     bash -c "gcc -std=c99 -Wall common/test/version_test.c -o $tmp/version_test && $tmp/version_test"
 run "viewer messages: old words, controller state, TCP split anywhere (v0.7.20)" \

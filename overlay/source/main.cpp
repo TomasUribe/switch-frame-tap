@@ -22,6 +22,7 @@
  */
 #define TESLA_INIT_IMPL
 #include <tesla.hpp>
+#include "../../tier4/applet-mitm/source/stream_volume.hpp"
 #include <cstdio>
 #include <cstring>
 #include "../../common/sound_patch.hpp"
@@ -288,6 +289,24 @@ namespace {
                 }), 60);
 
                 list->addItem(new tsl::elm::CategoryHeader("Game sound"));
+                {
+                    unsigned volume=100;
+                    tsl::hlp::doWithSDCardHandle([&] {std::string v;if(sftini::Get("stream_volume",&v))volume=sft::volume::Parse(v.c_str());});
+                    auto *item=new tsl::elm::ListItem("Stream volume",std::to_string(volume)+"%");
+                    item->setClickListener([item,volume](u64 keys) mutable {
+                        if(!(keys&(HidNpadButton_A|HidNpadButton_Left|HidNpadButton_Right)))return false;
+                        const unsigned next=static_cast<unsigned>(std::max(0,std::min(100,static_cast<int>(volume)+((keys&HidNpadButton_Left)?-5:5))));
+                        bool saved=false;
+                        tsl::hlp::doWithSDCardHandle([&] {saved=sftini::Set("stream_volume",std::to_string(next).c_str());});
+                        if(saved){
+                            volume=next;bool applied=false;
+                            if(SftapConnect()){const u32 v=volume;applied=R_SUCCEEDED(serviceDispatchIn(&g_sftap,5,v));}
+                            item->setValue(std::to_string(volume)+"%"+(applied?"":" (saved)"));
+                        }
+                        return true;
+                    });
+                    list->addItem(item);
+                }
                 m_patch_state = GetPatchState();
                 m_patch = new tsl::elm::ToggleListItem("Enable sound in no-record games", m_patch_state == PatchState::On);
                 m_patch->setStateChangedListener([this](bool on) {

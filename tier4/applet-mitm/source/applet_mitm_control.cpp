@@ -7,6 +7,7 @@
 #include "applet_mitm_log.hpp"
 #include "applet_mitm_shot.hpp"
 #include "applet_mitm_audio.hpp"
+#include "stream_volume.hpp"
 #include "applet_mitm_uisource.hpp"
 #include "applet_mitm_overlay.hpp"
 
@@ -84,6 +85,11 @@ namespace ams::mitm::applet {
                 Result SetScreenOff(u8 on) {
                     SetScreenOffNow(on != 0);
                     LogLine("sftap: screen off while streaming %s (overlay)", on ? "ON" : "OFF");
+                    R_SUCCEED();
+                }
+
+                Result SetStreamVolume(u32 percent) {
+                    g_stream_volume.store(sft::volume::Normalize(percent),std::memory_order_relaxed);
                     R_SUCCEED();
                 }
 
