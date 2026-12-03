@@ -1239,6 +1239,9 @@ namespace ams {
             fs::DirectoryEntryType t;
             mitm::applet::g_stream_any_core = ArmFileContains("anycore") ||
                 R_SUCCEEDED(fs::GetEntryType(std::addressof(t), "sdmc:/config/switch-frame-tap/stream-any-core.txt"));
+            /* v0.7.25 test: an empty config/switch-frame-tap/stream-inplace.txt */
+            mitm::applet::g_stream_inplace = R_SUCCEEDED(fs::GetEntryType(std::addressof(t), "sdmc:/config/switch-frame-tap/stream-inplace.txt"));
+            if (mitm::applet::g_stream_inplace) { mitm::applet::LogLine("stream-inplace.txt: the VIC reads the game's buffers in place (test)"); }
         }
         g_screen_off.store(ArmFileContains("screenoff"), std::memory_order_relaxed);
         mitm::applet::g_early_collect = ArmFileContains("earlyoff") ? 0 : ArmFileContains("earlyab") ? 2 : 1;

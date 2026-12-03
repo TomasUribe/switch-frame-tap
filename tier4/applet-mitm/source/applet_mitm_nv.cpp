@@ -119,6 +119,7 @@ namespace ams::mitm::applet {
      * detach_on_home=0 (arm "nodethome") to keep showing the suspended game. */
     constinit std::atomic<bool> g_detach_on_home{true};
     constinit bool g_stream_any_core = false;
+    constinit bool g_stream_inplace = false;
     /* Present stall is a probe only (loads pause queueBuffer too). Confirm with
      * HOME button / Album / applet, else free after this fallback (v0.7.16: 5 s). */
     constinit u32 g_home_detach_ms   = 200;
@@ -667,8 +668,11 @@ namespace ams::mitm::applet {
             u32 nverr = 0;
             if (req == 0) { req = NvHostIocChannelMapCmdBuf; }
             const ::Result rc = NvIoctl(chan_fd, req, std::addressof(a), sizeof(a), std::addressof(nverr));
-            LogLine("   MAP_CMD_BUFFER(%s handle=%u compr=%u req=0x%08x) rc=0x%x nverr=%u -> phys=0x%x",
-                    what, handle, is_compr, req, rc, nverr, a.phys_addr_out);
+            /* what nullptr: quiet (v0.7.25 test: a pin every frame) */
+            if (what != nullptr || R_FAILED(rc) || nverr != 0) {
+                LogLine("   MAP_CMD_BUFFER(%s handle=%u compr=%u req=0x%08x) rc=0x%x nverr=%u -> phys=0x%x",
+                        what != nullptr ? what : "in place", handle, is_compr, req, rc, nverr, a.phys_addr_out);
+            }
             if (R_FAILED(rc) || nverr != 0) { return false; }
             if (a.phys_addr_out == 0 && AbsorbDeviceZero(chan_fd, req)) {
                 /* ours was at 0: move it off */
@@ -683,7 +687,7 @@ namespace ams::mitm::applet {
                 a.handle_id_in = handle;
                 nverr = 0;
                 const ::Result rc2 = NvIoctl(chan_fd, req, std::addressof(a), sizeof(a), std::addressof(nverr));
-                LogLine("   MAP_CMD_BUFFER(%s) again -> phys=0x%x (rc=0x%x nverr=%u)", what, a.phys_addr_out, rc2, nverr);
+                LogLine("   MAP_CMD_BUFFER(%s) again -> phys=0x%x (rc=0x%x nverr=%u)", what != nullptr ? what : "in place", a.phys_addr_out, rc2, nverr);
                 if (R_FAILED(rc2) || nverr != 0) { return false; }
             }
             *out_addr = a.phys_addr_out;
@@ -797,6 +801,16 @@ namespace ams::mitm::applet {
                 return false;
             }
             return true;
+        }
+
+        /* v0.7.25 test: let go of our reference to a game's buffer - the game
+         * still holds it, so "still referenced elsewhere" is the normal answer;
+         * only a failed ioctl is worth a line (this runs every frame) */
+        void NvmapDropRef(u32 fd, u32 handle) {
+            struct { u32 handle; u32 pad; u64 address; u32 size; u32 flags; } a = { handle, 0, 0, 0, 0 };
+            u32 nverr = 0;
+            const ::Result rc = NvIoctl(fd, NvmapIocFree, std::addressof(a), sizeof(a), std::addressof(nverr));
+            if (R_FAILED(rc) || nverr != 0) { LogLine("   nvmap FREE(handle %u, in place) rc=0x%x nverr=%u - failed", handle, rc, nverr); }
         }
 
         /* Three jobs, run back-to-back in one probe so a single reboot answers
@@ -6575,6 +6589,16 @@ namespace ams::mitm::applet {
         struct NvfSession {
             u32 vfd = 0, cmd_handle = 0, vsyncpt = 0, cfg_addr = 0;
             u32 sh = 0, slot_vic = 0, arena_vic = 0;
+            /* v0.7.25 test (stream-inplace.txt): the VIC reads the game's own
+             * buffer instead of our copy of it. dc4 (2026-12-03) showed the
+             * game's buffer pinned in our VIC lands at the very address the
+             * display scans out. Pinned for the one job only: M86b held a
+             * FROM_ID reference past the game's exit and its relaunch hung */
+            bool ip_ready = false;         /* after the first (copied) frame decided the size */
+            bool ip_hold = false;          /* this frame copied anyway (a screenshot wants it) */
+            s32 ip_slot = -1;              /* the frame to convert: this slot, in place */
+            u32 ip_frames = 0, ip_fails = 0;
+            u32 ip_logged = 0;
             NvfCtx x = {};
             bool efd_open = false, keep_open = false;
             SrcDesc src{ 1920, 1080, 1920, vic::BLK_KIND_GENERIC_16Bx2, 4, vic::PIXFMT_A8R8G8B8, vic::CACHE_WIDTH_64Bx4, 1920, 1080 };
@@ -7373,6 +7397,7 @@ namespace ams::mitm::applet {
                         cap_crop_o = pick.crop_o;
                         cap_crop_ow = pick.crop_ow;
                         const s32 slot = pick.slot;
+                        if (InPlace(dbg, slot_base, slot, pick.count, read_ns, sig)) { return true; }
                         this->Calibrate(dbg, pick.count, slot);
                         if (!this->ReadSlot(dbg, this->SlotAddr(slot_base, slot), read_ns, sig)) { return false; }
                         /* v0.7.1: the slot is the game's again once the present
@@ -7493,6 +7518,26 @@ namespace ams::mitm::applet {
                 if (row_bytes % 64 != 0 || blk_bytes == 0 || buf_bytes % blk_bytes != 0) { return buf_bytes; }
                 const u64 n = (static_cast<u64>(rows) + blk_rows - 1) / blk_rows * blk_bytes;
                 return n < buf_bytes ? static_cast<u32>(n) : buf_bytes;
+            }
+
+            /* the game's nvmap object for slot k, 0 when unknown */
+            u32 InPlaceId(s32 k) const {
+                if (k < 0 || static_cast<u32>(k) >= nslots || k >= 8) { return 0; }
+                return g_game_surface.slot_nvmap[k] != 0 ? g_game_surface.slot_nvmap[k] : g_game_surface.nvmap_id;
+            }
+
+            /* v0.7.25 test: no copy - a 64-byte read says the game is still
+             * there, and Vic() converts the slot where it is */
+            bool InPlace(::ams::svc::Handle dbg, u64 slot_base, s32 slot, u32 count, u64 *read_ns, u32 *sig) {
+                ip_slot = -1;
+                if (!ip_ready || ip_hold || InPlaceId(slot) == 0) { return false; }
+                const u64 t0 = armTicksToNs(armGetSystemTick());
+                alignas(64) u8 probe[64];
+                if (!DbgRead(dbg, probe, slot_base, sizeof(probe))) { return false; }   /* the copy path says why */
+                ip_slot = slot;
+                *sig = count;
+                *read_ns = armTicksToNs(armGetSystemTick()) - t0;
+                return true;
             }
 
             bool ReadSlot(::ams::svc::Handle dbg, u64 base, u64 *read_ns, u32 *sig) {
@@ -7757,9 +7802,45 @@ namespace ams::mitm::applet {
                 ON_SCOPE_EXIT { g_strip_flip = 0; g_ovl_slots = nullptr; g_ovl_nslots = 0; };
                 JobCtx vc{ vfd, cmd_handle, vsyncpt, cfg_addr, arena_vic + (cur != 0 ? cur : Lay().off_cur), slot_vic, 0, 0, 0, 0, SelfSrc };
                 vc.out_is_dst_buf = false;
+                /* v0.7.25 test: the game's buffer itself, pinned for this job */
+                u32 ip_h = 0, ip_iova = 0;
+                if (ip_slot >= 0) {
+                    const u32 id = InPlaceId(ip_slot);
+                    struct { u32 id; u32 handle; } a = { id, 0 };
+                    u32 nverr = 0;
+                    const ::Result rc = NvIoctl(nvfd, NvmapIocFromId, std::addressof(a), sizeof(a), std::addressof(nverr));
+                    if (R_SUCCEEDED(rc) && nverr == 0 && a.handle != 0) {
+                        ip_h = a.handle;
+                        MapCmdBuffer(vfd, ip_h, std::addressof(ip_iova), nullptr, 0);
+                    }
+                    const u64 at = static_cast<u64>(ip_iova) + g_game_surface.slot_offset[ip_slot];
+                    if (ip_iova != 0 && at + buf_bytes <= UINT64_C(0x100000000)) {
+                        vc.src_addr = static_cast<u32>(at);
+                        ++ip_frames;
+                        if (ip_logged < 3) {
+                            ++ip_logged;
+                            LogLine("   in place: slot %d, nvmap id %u -> VIC address %#x (+%#x)", ip_slot, id, ip_iova, g_game_surface.slot_offset[ip_slot]);
+                        }
+                    } else {
+                        /* not this time, and not again this session: the copy path
+                         * (the VIC gets our last copy for this one frame) */
+                        ++ip_fails;
+                        ip_ready = false;
+                        LogLine("   in place: slot %d, nvmap id %u: FROM_ID rc=0x%x nverr=%u, VIC address %#x - copying again", ip_slot, id, rc, nverr, ip_iova);
+                        if (ip_iova != 0) { UnmapCmdBuffer(vfd, ip_h); ip_iova = 0; }
+                        if (ip_h != 0) { NvmapDropRef(nvfd, ip_h); ip_h = 0; }
+                    }
+                }
                 g_csc_override = src.bgra ? std::addressof(NvfBt709Bgra) : std::addressof(NvfBt709);
                 const bool ok = RunOneJob(stage, VicJob::BlitStrip, true, vc);
                 g_csc_override = nullptr;
+                /* the job is done (RunOneJob waited for it) - let go. A job that
+                 * never finished keeps it: the buffer must not go away under it */
+                if (ip_h != 0 && ok) {
+                    if (ip_iova != 0) { UnmapCmdBuffer(vfd, ip_h); }
+                    NvmapDropRef(nvfd, ip_h);
+                }
+                ip_slot = -1;
                 return ok;
             }
 
@@ -8380,6 +8461,9 @@ namespace ams::mitm::applet {
                 if (!s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg))) { LogLine("   nvstream: %s", SlotReadFailure()); return StreamEnd::GameGone; }
                 s.Decide("nvstream");
             }
+            /* v0.7.25 test: later frames converted where the game drew them */
+            s.ip_ready = g_stream_inplace && !g_uvc_mode;
+            if (s.ip_ready) { LogLine("   nvstream: in place (stream-inplace.txt) - the VIC reads the game's buffers, no copy"); }
             /* v0.1.1b: any 1920x1080 surface, not only MK8's layout.
              * v0.4: a webcam sends the size its host committed to, whatever
              * the game draws - the VIC scales either way (up, too) */
@@ -8869,6 +8953,7 @@ namespace ams::mitm::applet {
                 if (pipe && fl.active) {
                     s.idle_work = { [](void *p) -> bool { return (*static_cast<decltype(hook) *>(p))(); }, std::addressof(hook) };
                 }
+                s.ip_hold = live && ShotRequestPending();   /* a screenshot needs the copy */
                 const bool got = s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg), std::addressof(dropped));
                 if (got && early) { s.idle_work.Poll(); }   /* NVENC done during the copy: send before the VIC */
                 s.idle_work = {};
@@ -9174,6 +9259,7 @@ namespace ams::mitm::applet {
                     static_cast<unsigned long long>(s_read / nd / 1000), static_cast<unsigned long long>(s_vic / nd / 1000),
                     static_cast<unsigned long long>(s_enc / nd / 1000), static_cast<unsigned long long>(s_copy / nd / 1000),
                     static_cast<unsigned long long>(s_usb / nd / 1000), static_cast<unsigned long long>(m_work / 1000));
+            if (g_stream_inplace) { LogLine("   nvstream: in place: %u frames, %u pin failures", s.ip_frames, s.ip_fails); }
             LogLine("   nvstream: avg %llu B/frame (max %llu) -> %llu Mbps at the achieved rate; %u IDR avg %llu B, %u P avg %llu B; clock re-ensured %u time(s)",
                     static_cast<unsigned long long>(s_bytes / nd), static_cast<unsigned long long>(m_bytes),
                     static_cast<unsigned long long>(wall ? s_bytes * 8 * 1000 / wall : 0),
