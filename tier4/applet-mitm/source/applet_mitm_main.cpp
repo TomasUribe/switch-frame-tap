@@ -568,6 +568,7 @@ namespace ams {
                     mitm::applet::UiProbeStep();   /* v0.7.14 research: off without probe-ui.txt */
                     ScreenFollowStream();
                 }
+                mitm::applet::RetryAmMitmWhenIdle();
                 /* v0.7.15 (#33): no breadcrumb while a stream runs - its SD
                  * writes every 3 s showed as a latency spike in the viewer
                  * (vbezniskotempo measured it gone without them) */
@@ -1028,11 +1029,14 @@ namespace ams {
                 "Detached", "Attached", "Powered", "Default", "Address", "Configured", "Suspended",
             };
             UsbState st = UsbState_Detached, best = UsbState_Detached;
-            for (int i = 0; i < 100; ++i) {
+            /* Release startup must register vi/am promptly, even unplugged.
+             * USB state is monitored by the regular streaming threads later. */
+            const int attempts = mitm::applet::g_release_mode ? 1 : 100;
+            for (int i = 0; i < attempts; ++i) {
                 if (R_FAILED(usbDsGetState(std::addressof(st)))) { break; }
                 if (static_cast<int>(st) > static_cast<int>(best)) { best = st; }
                 if (st == UsbState_Configured) { break; }
-                os::SleepThread(TimeSpan::FromMilliSeconds(100));
+                if (i + 1 < attempts) { os::SleepThread(TimeSpan::FromMilliSeconds(100)); }
             }
             const unsigned b = static_cast<unsigned>(best);
             mitm::applet::LogLine("   usb state high-water = %u (%s)", b,
@@ -1780,6 +1784,7 @@ namespace ams::mitm::applet {
                     /* v0.7.20: and it can ask again, so its keyframes may be far apart (usb_keyframe_interval) */
                     case vm::Kind::Key:    g_viewer_key_request.store(true, std::memory_order_relaxed); g_viewer_can_ask.store(true, std::memory_order_relaxed); break;
                     /* v0.7.16: "SFTC" - this viewer draws crops itself */
+                    case vm::Kind::Source: g_viewer_dock_source.store(true, std::memory_order_relaxed); break;
                     case vm::Kind::Crop:   g_viewer_crop.store(true, std::memory_order_relaxed); break;
                     /* v0.7.17: "SFTD" - it records: the pictures cropped here, not in the viewer */
                     case vm::Kind::NoCrop: g_viewer_crop.store(false, std::memory_order_relaxed); break;
@@ -1787,6 +1792,7 @@ namespace ams::mitm::applet {
                     case vm::Kind::Lock:   ViewerLockSize(true); break;
                     case vm::Kind::Unlock: ViewerLockSize(false); break;
                     case vm::Kind::Bye:
+                        g_viewer_dock_source.store(false, std::memory_order_relaxed);
                         g_viewer_crop.store(false, std::memory_order_relaxed);
                         ViewerLockSize(false);
                         VPadRelease("the viewer closed");

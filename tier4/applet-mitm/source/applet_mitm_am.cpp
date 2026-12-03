@@ -1,8 +1,20 @@
 #include "applet_mitm_am.hpp"
 #include "applet_mitm_donor.hpp"
 #include "applet_mitm_log.hpp"
+#include "applet_mitm_nv.hpp"
+#include "applet_mitm_sm.hpp"
 
 namespace ams::mitm::applet {
+
+    namespace { constinit std::atomic<u64> g_dock_focus_snapshot{0}; }
+    bool DockGameBackground(u64 pid) {
+        if (!pid || !g_viewer_dock_source.load(std::memory_order_relaxed)) { return false; }
+        const u64 snapshot = g_dock_focus_snapshot.load(std::memory_order_relaxed);
+        /* libnx: 2 = a LibraryApplet is open, 3 = HOME/sleep.
+         * Both sources must replace the game even if it keeps presenting. */
+        const u8 state = static_cast<u8>(snapshot);
+        return (snapshot >> 8) == pid && (state == 2 || state == 3);
+    }
 
     namespace {
 
@@ -109,11 +121,10 @@ namespace ams::mitm::applet {
 
     constinit std::atomic<bool> g_hb_docked{false};
 
-    /* v0.7.18: homebrew (hbl, v0.7.18.1 a forwarder too) with homebrew_docked
-     * on gets the docked answers; anything else has its state getter go to am
-     * untouched */
+    /* Observe retail focus queries. Only opted-in homebrew gets synthetic
+     * docked answers; retail operation/performance/resolution calls forward. */
     Result AmProxyMitm::GetCommonStateGetter(sf::Out<sf::SharedPointer<IAmStateMitm>> out) {
-        if (!IsHomebrewApp(m_client_info) || !g_hb_docked.load(std::memory_order_relaxed)) {
+        if (IsHomebrewApp(m_client_info) && !g_hb_docked.load(std::memory_order_relaxed)) {
             R_THROW(sm::mitm::ResultShouldForwardToSession());
         }
         ::Service getter = {};
@@ -125,14 +136,37 @@ namespace ams::mitm::applet {
         auto fwd = MakeForward(getter);
         PendForward(fwd);
         out.SetValue(sf::CreateSharedObjectEmplaced<IAmStateMitm, AmStateMitm>(decltype(fwd)(fwd), m_client_info), target);
-        LogLine("am: homebrew in program %016llx is told the console is docked (1920x1080)", static_cast<unsigned long long>(m_client_info.program_id.value));
+        LogLine("am: state observer for program %016llx pid %llu", static_cast<unsigned long long>(m_client_info.program_id.value), static_cast<unsigned long long>(m_client_info.process_id.value));
         R_SUCCEED();
     }
 
     /* AppletOperationMode_Console, ApmPerformanceMode_Boost, the TV's 1080p */
-    Result AmStateMitm::GetOperationMode(sf::Out<u8> out) { out.SetValue(1); R_SUCCEED(); }
-    Result AmStateMitm::GetPerformanceMode(sf::Out<u32> out) { out.SetValue(1); R_SUCCEED(); }
-    Result AmStateMitm::GetDefaultDisplayResolution(sf::Out<s32> out_w, sf::Out<s32> out_h) { out_w.SetValue(1920); out_h.SetValue(1080); R_SUCCEED(); }
+    Result AmStateMitm::GetOperationMode(sf::Out<u8> out) {
+        if (!IsHomebrewApp(m_client_info) || !g_hb_docked.load(std::memory_order_relaxed)) { R_THROW(sm::mitm::ResultShouldForwardToSession()); }
+        out.SetValue(1); R_SUCCEED();
+    }
+    Result AmStateMitm::GetPerformanceMode(sf::Out<u32> out) {
+        if (!IsHomebrewApp(m_client_info) || !g_hb_docked.load(std::memory_order_relaxed)) { R_THROW(sm::mitm::ResultShouldForwardToSession()); }
+        out.SetValue(1); R_SUCCEED();
+    }
+    Result AmStateMitm::GetDefaultDisplayResolution(sf::Out<s32> out_w, sf::Out<s32> out_h) {
+        if (!IsHomebrewApp(m_client_info) || !g_hb_docked.load(std::memory_order_relaxed)) { R_THROW(sm::mitm::ResultShouldForwardToSession()); }
+        out_w.SetValue(1920); out_h.SetValue(1080); R_SUCCEED();
+    }
+
+    /* Observe the game's own query; never consume messages or change focus. */
+    Result AmStateMitm::GetCurrentFocusState(sf::Out<u8> out) {
+        u8 state = 0;
+        R_TRY(serviceDispatchOut(m_forward_service.get(), 9, state));
+        out.SetValue(state);
+        if (!IsHomebrewApp(m_client_info) && m_client_info.process_id.value < (UINT64_C(1) << 56)) {
+            g_dock_focus_snapshot.store((m_client_info.process_id.value << 8) | state, std::memory_order_relaxed);
+        }
+        if (!IsHomebrewApp(m_client_info) && state != m_last_observed_focus.exchange(state, std::memory_order_relaxed)) {
+            LogLine("am: focus pid %llu state %u", static_cast<unsigned long long>(m_client_info.process_id.value), state);
+        }
+        R_SUCCEED();
+    }
 
     Result AmProxyMitm::GetLibraryAppletCreator(sf::Out<sf::SharedPointer<IAmCreatorMitm>> out) {
         ::Service creator = {};
@@ -155,12 +189,35 @@ namespace ams::mitm::applet {
         R_THROW(sm::mitm::ResultShouldForwardToSession());
     }
 
+    namespace {
+        constinit os::SdkMutex g_am_start_lock;
+        constinit std::atomic<bool> g_am_registered{false};
+        constinit std::atomic<bool> g_am_retry{false};
+    }
+
+    void RetryAmMitmWhenIdle() {
+        if (!g_am_retry.load(std::memory_order_relaxed) || g_am_registered.load(std::memory_order_relaxed)) { return; }
+        os::ProcessId pid{0};
+        const Result rc = ::ams::pm::dmnt::GetApplicationProcessId(std::addressof(pid));
+        if (R_SUCCEEDED(rc) && pid.value != 0) { return; }
+        /* Only retry when PM explicitly confirms that there is no application. */
+        if (R_FAILED(rc) && !::ams::pm::ResultProcessNotFound::Includes(rc)) { return; }
+        LogLine("am: retrying focus observer with no application running");
+        StartAmMitm();
+    }
+
     void StartAmMitm() {
+        std::scoped_lock lk(g_am_start_lock);
+        if (g_am_registered.load(std::memory_order_relaxed)) { return; }
+        g_am_retry.store(false, std::memory_order_relaxed);
+        SmUse sm;
+        if (!sm.ok()) { g_am_retry.store(true, std::memory_order_relaxed); return; }
         /* am's pointer buffer must fit in ours, or accepting a session aborts */
         {
             os::NativeHandle h = os::InvalidNativeHandle;
             if (const Result rc = sm::GetServiceHandle(std::addressof(h), AppletOeServiceName); R_FAILED(rc)) {
-                LogLine("am: appletOE not reachable rc=0x%x - no browser guard while streaming", rc.GetValue());
+                g_am_retry.store(::ams::sm::ResultOutOfSessions::Includes(rc), std::memory_order_relaxed);
+                LogLine("am: appletOE not reachable rc=0x%x - focus observer will retry when idle: %u", rc.GetValue(), g_am_retry.load());
                 return;
             }
             ::Service s = {};
@@ -181,6 +238,7 @@ namespace ams::mitm::applet {
             LogLine("am: appletOE mitm not registered rc=0x%x", rc.GetValue());
             return;
         }
+        g_am_registered.store(true, std::memory_order_relaxed);
         const s32 prio = ServerThreadPriority;
         for (size_t i = 0; i < AmThreads; ++i) {
             if (R_FAILED(os::CreateThread(std::addressof(g_am_threads[i]), AmLoopThread, nullptr, g_am_stacks[i], sizeof(g_am_stacks[i]), prio))) {

@@ -31,7 +31,7 @@ namespace sft::viewermsg {
      * The stick directions (bits 16-17, 20-27) come from the sticks. */
     constexpr uint64_t PadButtons = 0xFFFFull | (1ull << 18) | (1ull << 19);
 
-    enum class Kind { Skip, Partial, Key, Crop, NoCrop, Lock, Unlock, Bye, Pad, Report };
+    enum class Kind { Skip, Partial, Key, Crop, NoCrop, Lock, Unlock, Bye, Pad, Report, Source };
 
     struct Msg { Kind kind; size_t len; };
 
@@ -41,6 +41,7 @@ namespace sft::viewermsg {
         if (n < 4) { return { Kind::Partial, 0 }; }
         if (std::memcmp(p, "SFT", 3) != 0) { return { Kind::Skip, 1 }; }
         switch (p[3]) {
+            case 'M': return { Kind::Source, 4 }; /* optional dock source metadata */
             case 'K': return { Kind::Key, 4 };
             case 'C': return { Kind::Crop, 4 };
             case 'D': return { Kind::NoCrop, 4 };

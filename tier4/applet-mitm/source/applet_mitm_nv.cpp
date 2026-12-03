@@ -29,6 +29,7 @@
  * request = _NV_IOWR(0, 0x01, sizeof) -> 0xC0??0001 with ?? = total size.
  */
 #include "applet_mitm_nv.hpp"
+#include "applet_mitm_am.hpp"
 #include "slot_candidates.hpp"
 #include "applet_mitm_sm.hpp"
 #include "applet_mitm_log.hpp"
@@ -1938,6 +1939,7 @@ namespace ams::mitm::applet {
     constinit std::atomic<bool> g_viewer_key_request{false};
     constinit std::atomic<bool> g_viewer_can_ask{false};
     constinit std::atomic<bool> g_viewer_crop{false};
+    constinit std::atomic<bool> g_viewer_dock_source{false};
     /* v0.7.18: close the engines and set up again on the full donor (DonorCanGrow) */
     constinit std::atomic<bool> g_donor_regrow{false};
     constinit std::atomic<u32> g_size_lock{0};
@@ -2985,6 +2987,14 @@ namespace ams::mitm::applet {
         };
         static_assert(sizeof(SftHdrWire) == 32, "must match sft_hdr_t in tools/raw-recv/raw-recv.c");
 
+        /* Optional dock metadata, SFTR v2 layout unchanged. Stock viewers
+         * ignore unknown bits. Only an explicit UI source permits menu buffering. */
+        u16 DockSourceFlags() {
+            if (!g_viewer_dock_source.load(std::memory_order_relaxed)) { return 0; }
+            return static_cast<u16>(0x0100u | (g_ui_session_active.load(std::memory_order_relaxed) ? 0x0200u : 0u));
+        }
+
+
         /* ---- M60: CPU point-sample downscale, no VIC ---------------------
          * M59c measured the VIC at 119,023 us per full-frame blit - 7x the
          * whole 60 fps budget - and that is the lesser problem. nvnflinger
@@ -3846,6 +3856,7 @@ namespace ams::mitm::applet {
                     os::SleepThread(TimeSpan::FromMilliSeconds(200));
                 }
                 bool presenting = g_queue_count.load(std::memory_order_relaxed) != q_before;
+                if (have_app && DockGameBackground(pid.value)) { presenting = false; }
                 /* v0.7.14: whose frames they were - the Album in front of a
                  * suspended game presents, the game does not */
                 bool applet_target = false;
@@ -8227,6 +8238,10 @@ namespace ams::mitm::applet {
                 if (g_app_excluded.load(std::memory_order_relaxed)) { why = "this app was excluded"; end = StreamEnd::Disabled; break; }
                 if (g_ui_session_active.load(std::memory_order_relaxed) && g_game_presented_in_ui.load(std::memory_order_relaxed)) { why = "a game is on screen"; end = StreamEnd::GameGone; break; }   /* v0.7.14 */
                 if (g_detach_on_home && !g_ui_session_active.load(std::memory_order_relaxed)) {
+                    if (g_ui_stream_armed && DockGameBackground(g_live_pid.load(std::memory_order_relaxed))) {
+                        LogLine("home: explicit AM background - switching to UI capture");
+                        why = "AM background"; end = StreamEnd::GameGone; break;
+                    }
                     const u64 qt = g_queue_tick.load(std::memory_order_relaxed);
                     if (qt != 0) {
                         const u64 age_ms = armTicksToNs(armGetSystemTick() - qt) / UINT64_C(1000000);
@@ -8670,7 +8685,7 @@ namespace ams::mitm::applet {
                         SftHdrWire ah = {};
                         ah.magic = 0x52544653u;
                         ah.version = 2;
-                        ah.flags = 8;
+                        ah.flags = static_cast<u16>(8u | DockSourceFlags());
                         ah.width = 48000; ah.height = 2;
                         ah.length = static_cast<u32>(an);
                         ah.kind = audio_seq++;
@@ -8700,7 +8715,7 @@ namespace ams::mitm::applet {
                 SftHdrWire h = {};
                 h.magic = 0x52544653u;        /* "SFTR" */
                 h.version = 2;
-                h.flags = static_cast<u16>(2 | (f.is_idr ? 4 : 0) | (f.crop != 0 ? 32 : 0) | (f.crop != 0 && f.center ? 64 : 0) | VPadHdrFlag());   /* bit 1: H.264 AU; bit 2: IDR; bit 5: crop; bit 6: it is centred; v0.7.20 bit 7: send the controller */
+                h.flags = static_cast<u16>(2 | (f.is_idr ? 4 : 0) | (f.crop != 0 ? 32 : 0) | (f.crop != 0 && f.center ? 64 : 0) | VPadHdrFlag() | DockSourceFlags());   /* bit 1: H.264 AU; bit 2: IDR; bit 5: crop; bit 6: it is centred; v0.7.20 bit 7: send the controller */
                 h.width = L.w; h.height = L.h;
                 h.stride = static_cast<u32>(age / 1000);               /* M85: console-side age, us */
                 h.length = payload;
@@ -8780,6 +8795,10 @@ namespace ams::mitm::applet {
                     why = "a game is on screen"; end = StreamEnd::GameGone; break;
                 }
                 if (live && g_detach_on_home && !g_ui_session_active.load(std::memory_order_relaxed)) {
+                    if (g_ui_stream_armed && DockGameBackground(g_live_pid.load(std::memory_order_relaxed))) {
+                        LogLine("home: explicit AM background - switching to UI capture");
+                        why = "AM background"; end = StreamEnd::GameGone; break;
+                    }
                     const u64 qt = g_queue_tick.load(std::memory_order_relaxed);
                     if (qt != 0) {
                         const u64 age_ms = armTicksToNs(armGetSystemTick() - qt) / UINT64_C(1000000);
@@ -9119,7 +9138,7 @@ namespace ams::mitm::applet {
              * until the next stream's first frame is out. */
             if (end == StreamEnd::GameGone || end == StreamEnd::Reconfigure) { LogDefer(true); }
             LogLine("   nvstream: stopped: %s", why);
-            if (end == StreamEnd::ViewerGone) { g_viewer_crop.store(false, std::memory_order_relaxed); g_size_lock.store(0, std::memory_order_relaxed); }   /* v0.7.16: the next viewer says again */
+            if (end == StreamEnd::ViewerGone) { g_viewer_dock_source.store(false, std::memory_order_relaxed); g_viewer_crop.store(false, std::memory_order_relaxed); g_size_lock.store(0, std::memory_order_relaxed); }   /* v0.7.16: the next viewer says again */
             if (s.center_frames != 0) {   /* v0.7.16 */
                 LogLine("   nvstream: a centred crop in %u frames (the viewer showed only the middle)", s.center_frames);
             }

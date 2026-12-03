@@ -14,6 +14,13 @@ namespace ams::mitm::applet {
     constinit std::atomic<u32> g_stream_volume{100};
     constinit std::atomic<u32>  g_audio_state{0};
 
+    bool AudioMenuSource() {
+        const u64 live = g_live_pid.load(std::memory_order_relaxed);
+        return g_ui_session_active.load(std::memory_order_relaxed) ||
+               (g_viewer_dock_source.load(std::memory_order_relaxed) && live != 0 &&
+                live == g_applet_target_pid.load(std::memory_order_relaxed));
+    }
+
     namespace {
 
         /* grc:d replies 2212-0500 to a transfer when the continuous recorder
@@ -182,15 +189,16 @@ namespace ams::mitm::applet {
         struct RecSet {
             RecBuffer *desc;
             u8 (*pcm)[RecSize];
+            size_t capacity = RecSize;
         };
         constexpr RecSet GameRec = { g_recbuf, g_rec_bufs };
-        constexpr RecSet HomeRec = { g_home_recbuf, g_home_bufs };
+        constexpr RecSet HomeRec = { g_home_recbuf, g_home_bufs, 0x400 };
 
         ::Result RecAppend(::Service *srv, const RecSet &set, size_t i) {
             set.desc[i] = {};
             set.desc[i].sample_buffer_ptr = reinterpret_cast<u64>(set.pcm[i]);
-            set.desc[i].sample_buffer_capacity = RecSize;
-            set.desc[i].data_size = RecSize;
+            set.desc[i].sample_buffer_capacity = set.capacity;
+            set.desc[i].data_size = set.capacity;
             const u64 client = reinterpret_cast<u64>(std::addressof(set.desc[i]));
             return serviceDispatchIn(srv, 8, client,
                 .buffer_attrs = { SfBufferAttr_HipcAutoSelect | SfBufferAttr_In },
@@ -214,7 +222,7 @@ namespace ams::mitm::applet {
                 for (size_t j = 0; j < RecCount; ++j) { if (ptrs[k] == reinterpret_cast<u64>(std::addressof(set.desc[j]))) { i = j; } }
                 if (i == RecCount) { continue; }
                 const u64 d = set.desc[i].data_size;
-                f(set.pcm[i], (d != 0 && d <= RecSize) ? static_cast<size_t>(d) : RecSize);
+                f(set.pcm[i], (d != 0 && d <= set.capacity) ? static_cast<size_t>(d) : set.capacity);
                 static_cast<void>(RecAppend(srv, set, i));
             }
             return true;
@@ -387,29 +395,37 @@ namespace ams::mitm::applet {
          * menu is open. Same AudHome thread + HomeRec buffers either way - no
          * extra BSS. While g_ui_session_active, this recorder has the ring. */
         constexpr u64 QlaunchId = UINT64_C(0x0100000000001000);
-        constexpr u64 AlbumId   = UINT64_C(0x010000000000100D);
+        constexpr u64 PlayerSelectId = UINT64_C(0x0100000000001007);
+        constexpr u64 ControllerId = UINT64_C(0x0100000000001003);
+        constexpr u64 SettingsId = UINT64_C(0x010000000000100E);
+        constexpr u64 MyPageId = UINT64_C(0x0100000000001013);
+        constexpr u64 PhotoViewerId = UINT64_C(0x010000000000100D);
 
-        bool HomeWanted() {
-            // Stock HOME sets g_ui_session_active. SwitchU streams as Album/100D
-            // (live game path) and never arms that flag — also record while its
-            // menu is open or HOME audio stays silent on SwitchU.
-            return g_audio_enabled.load(std::memory_order_relaxed) && g_audio_active.load(std::memory_order_relaxed) &&
-                   (g_ui_session_active.load(std::memory_order_relaxed) || SwitchUOpen());
-        }
-
-        /* Prefer SwitchU's menu (100D) when it is the HOME stand-in; else qlaunch. */
-        bool ResolveHomePid(os::ProcessId *out, const char **out_who) {
-            if (SwitchUOpen()) {
-                if (R_SUCCEEDED(::ams::pm::dmnt::GetProcessId(out, ncm::ProgramId{AlbumId})) && out->value != 0) {
-                    *out_who = "SwitchU's menu";
-                    return true;
+        /* Library applets own separate audio mixes. Only select these
+         * during UI capture; an Album swapchain has an explicit live PID. */
+        u64 HomeAudioPid() {
+            os::ProcessId pid{0};
+            if (g_viewer_dock_source.load(std::memory_order_relaxed)) {
+                const u64 live = g_live_pid.load(std::memory_order_relaxed);
+                if (live != 0 && live == g_applet_target_pid.load(std::memory_order_relaxed)) { return live; }
+                for (const u64 id : {ControllerId, PlayerSelectId, SettingsId, PhotoViewerId, MyPageId}) {
+                    if (R_SUCCEEDED(::ams::pm::dmnt::GetProcessId(std::addressof(pid), ncm::ProgramId{id})) && pid.value != 0) { return pid.value; }
                 }
             }
-            if (R_SUCCEEDED(::ams::pm::dmnt::GetProcessId(out, ncm::ProgramId{QlaunchId})) && out->value != 0) {
-                *out_who = "qlaunch";
-                return true;
-            }
-            return false;
+            pid.value = 0;
+            if (R_SUCCEEDED(::ams::pm::dmnt::GetProcessId(std::addressof(pid), ncm::ProgramId{QlaunchId}))) { return pid.value; }
+            return 0;
+        }
+
+        bool HomeWanted() {
+            return g_audio_enabled.load(std::memory_order_relaxed) && g_audio_active.load(std::memory_order_relaxed) &&
+                   (AudioMenuSource() || SwitchUOpen());
+        }
+
+        bool ResolveHomePid(os::ProcessId *out, const char **out_who) {
+            out->value=HomeAudioPid();
+            *out_who="system UI";
+            return out->value != 0;
         }
 
         void HomeVolumes(u64 pid, const char *who) {
@@ -455,7 +471,16 @@ namespace ams::mitm::applet {
                 u64 bytes = 0;
                 u32 peak = 0, windows = 0, loud = 0;
                 u64 win_t0 = armTicksToNs(armGetSystemTick());
+                u64 next_source_check = win_t0;
                 while (HomeWanted()) {
+                    const u64 tick = armTicksToNs(armGetSystemTick());
+                    if (g_viewer_dock_source.load(std::memory_order_relaxed) && tick >= next_source_check) {
+                        next_source_check = tick + UINT64_C(100000000);
+                        if (HomeAudioPid() != pid.value) {
+                            LogLine("audio: dock UI applet changed - reopening its recorder");
+                            break;
+                        }
+                    }
                     if (R_FAILED(eventWait(&ev, 200000000))) { continue; }
                     const bool ok = RecRelease(&srv, HomeRec, [&](const u8 *pcm, size_t n) {
                         const u32 p = Peak(pcm, n);

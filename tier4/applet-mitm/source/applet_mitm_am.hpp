@@ -27,6 +27,7 @@
 #include <stratosphere.hpp>
 
 #define AMS_AM_STATE_MITM_INTERFACE_INFO(C, H) \
+    AMS_SF_METHOD_INFO(C, H, 9,  Result, GetCurrentFocusState,        (sf::Out<u8> out), (out)) \
     AMS_SF_METHOD_INFO(C, H, 5,  Result, GetOperationMode,            (sf::Out<u8> out), (out)) \
     AMS_SF_METHOD_INFO(C, H, 6,  Result, GetPerformanceMode,          (sf::Out<u32> out), (out)) \
     AMS_SF_METHOD_INFO(C, H, 60, Result, GetDefaultDisplayResolution, (sf::Out<s32> out_w, sf::Out<s32> out_h), (out_w, out_h), hos::Version_3_0_0)
@@ -51,6 +52,10 @@ AMS_SF_DEFINE_MITM_INTERFACE(ams::mitm::applet, IAmOeMitm, AMS_AM_OE_MITM_INTERF
 
 namespace ams::mitm::applet {
 
+    /* Explicit LibraryApplet (2) or HOME/sleep (3), exact PID and SFTM viewer. */
+    bool DockGameBackground(u64 pid);
+    void RetryAmMitmWhenIdle();
+
     /* v0.7.18: homebrew is told the console is docked (config homebrew_docked) */
     extern std::atomic<bool> g_hb_docked;
 
@@ -64,10 +69,13 @@ namespace ams::mitm::applet {
     }
 
     class AmStateMitm : public sf::MitmServiceImplBase {
+        private:
+            std::atomic<u8> m_last_observed_focus{0};
         public:
             using MitmServiceImplBase::MitmServiceImplBase;
             static bool ShouldMitm(const sm::MitmProcessInfo &) { return true; }
         public:
+            Result GetCurrentFocusState(sf::Out<u8> out);
             Result GetOperationMode(sf::Out<u8> out);
             Result GetPerformanceMode(sf::Out<u32> out);
             Result GetDefaultDisplayResolution(sf::Out<s32> out_w, sf::Out<s32> out_h);
