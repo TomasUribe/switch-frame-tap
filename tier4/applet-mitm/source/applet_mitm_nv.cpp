@@ -6655,7 +6655,22 @@ namespace ams::mitm::applet {
                 ::ams::svc::PageInfo   pi = {};
                 const bool exact = DbgQuery(dbg, std::addressof(mi), std::addressof(pi), slot_base) &&
                                    mi.base_address == slot_base && mi.size == span;
-                if (!sep_layout && exact) { return; }
+                if (!sep_layout && exact) {
+                    /* v0.7.25 (#128): unless the last session matched these slots
+                     * elsewhere - same game, same buffer set, a clear match. A
+                     * region of exactly the swapchain's size can appear later
+                     * (Clubhouse Games after ReverseNX switched it to 1080p: a
+                     * render target, device-mapped once) and took every restart
+                     * until the game closed; the match path below finds the old
+                     * buffers again. */
+                    const SlotMatch &lm = g_slot_match;
+                    const bool elsewhere = lm.matched && lm.score >= 900 && lm.n == nslots && lm.buf == buf_bytes &&
+                                           lm.pid == g_app_pid.load(std::memory_order_relaxed) && lm.gen == g_game_surface.generation &&
+                                           (lm.addr[0] < slot_base || lm.addr[0] >= slot_base + span);
+                    if (!elsewhere) { return; }
+                    LogLine("   %s: a region of exactly the swapchain's size at 0x%010llx (device mappings %u), but the last session matched the slots at 0x%010llx - matching again",
+                            who, static_cast<unsigned long long>(slot_base), mi.device_count, static_cast<unsigned long long>(lm.addr[0]));
+                }
                 /* v0.7.17: a homebrew (vi:m) - its own records say where the
                  * slots are; nothing to match */
                 u64 nv_base[8] = {};
