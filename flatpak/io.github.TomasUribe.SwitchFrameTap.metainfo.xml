@@ -45,6 +45,13 @@
   <content_rating type="oars-1.1"/>
   
   <releases>
+    <release version="0.7.25" date="2026-12-03">
+      <description>
+        <ul>
+          <li>On the console: the game's picture is read in place instead of copied (steadier frame rate, less delay), the quick settings no longer flicker, and sound from several sources plays together.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.7.24" date="2026-12-03">
       <description>
         <ul>
