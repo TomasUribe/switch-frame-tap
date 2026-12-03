@@ -1,8 +1,8 @@
 /* menu.h - v0.5: the viewer's text and drawing basics, and the home screen's
  * state (v0.7.12: the screen itself is drawn in ui.h). Drawn with SDL2 alone:
- * text comes from font_dejavu.h, a DejaVu Sans atlas built into the program
+ * text comes from font_ui.h, a Nunito atlas built into the program
  * (tools/raw-recv/gen_font.py). */
-#include "font_dejavu.h"
+#include "font_ui.h"
 
 enum { MENU_WAITING = 0, MENU_NODRIVER, MENU_WRONG_DEVICE, MENU_CONNECTED, MENU_PAUSED };
 

@@ -12,11 +12,13 @@
 #pragma once
 
 /* ---- the theme -------------------------------------------------------- */
-static const SDL_Color UI_BG = { 12, 14, 18, 255 }, UI_SURF = { 21, 24, 30, 255 }, UI_SURF2 = { 31, 35, 43, 255 },
-                       UI_SURF3 = { 44, 49, 59, 255 }, UI_LINE = { 255, 255, 255, 20 },
-                       UI_INK = { 236, 238, 243, 255 }, UI_DIM = { 152, 160, 175, 255 }, UI_FAINT = { 100, 108, 122, 255 },
-                       UI_ACC = { 56, 189, 248, 255 }, UI_GOOD = { 52, 211, 153, 255 }, UI_WARN = { 251, 191, 36, 255 },
-                       UI_BAD = { 248, 113, 113, 255 };
+/* v0.7.26: charcoal, light grey cards and thin lines, one cyan for focus,
+ * green / amber / red only for state */
+static const SDL_Color UI_BG = { 45, 45, 45, 255 }, UI_SURF = { 56, 56, 56, 255 }, UI_SURF2 = { 60, 60, 60, 255 },
+                       UI_SURF3 = { 74, 74, 74, 255 }, UI_LINE = { 255, 255, 255, 26 },
+                       UI_INK = { 255, 255, 255, 255 }, UI_DIM = { 168, 168, 168, 255 }, UI_FAINT = { 143, 143, 143, 255 },
+                       UI_ACC = { 58, 210, 230, 255 }, UI_GOOD = { 74, 222, 128, 255 }, UI_WARN = { 255, 194, 61, 255 },
+                       UI_BAD = { 229, 72, 61, 255 };
 
 static int g_ui_open = 0;                  /* the settings drawer */
 static int g_ui_page = 0;                  /* ...which page: 0 Settings, 1 Controller (padui.h) */
@@ -57,7 +59,7 @@ enum { H_NONE, H_SETTINGS, H_CLOSE, H_BACKDROP, H_CONN, H_IP, H_FULL, H_VSYNC, H
        H_PIC, H_PIC_RESET, H_SOUND, H_VOLUME, H_REC, H_PANEL, H_FSR_SHARP, H_SUPPORT, H_SCROLL,
        H_WIN_MIN, H_WIN_MAX, H_WIN_CLOSE, H_UPD, H_UPD_BETA, H_UPD_AUTO, H_PIN, H_REC1, H_PAD, H_PADKB,
        H_PADMENU, H_PADBACK, H_PADMOUSE, H_PADTAB, H_PADBIND, H_PADMBTN, H_PADMODE, H_PADINV, H_PADSL, H_PADCHANGE,
-       H_PADSWAP, H_PADRESET, H_DOCK, H_DRIVER, H_REPORT };
+       H_PADSWAP, H_PADRESET, H_DOCK, H_DRIVER, H_REPORT, H_HELP, H_RECDIR };
 
 typedef struct { SDL_FRect r; int id, arg, window_space; } ui_hit_t;
 static ui_hit_t g_ui_hits[256];
@@ -1161,6 +1163,59 @@ static void ui_overlay(SDL_Renderer *ren, int W, int H)
 /* Floating status panel (card + key legend), centered like settings - always
  * kept on-screen with desktop / tablet / mobile density. Brand + recordings
  * stay as light chrome in the corners; the black field is just backdrop. */
+/* v0.7.26: the home screen, redesigned - a desktop window in the viewer's
+ * own look: the console and what it is doing in a large card, the USB or
+ * network details under it (the network shows the Switch's address and this
+ * PC's), quick actions on the right, keyboard hints in the footer. Laid out
+ * on a 1280x720 design, scaled to the window. */
+static int g_home_help = 0;                /* "How to connect" unfolded */
+
+/* a handheld console with two side controllers, drawn from rounded shapes
+ * (no artwork): w wide, w * 0.44 tall */
+static void ui_console(SDL_Renderer *ren, float x, float y, float w, SDL_Color pad_l, SDL_Color pad_r, SDL_Color screen)
+{
+    const float k = w / 320.f;
+    const SDL_Color dark = { 30, 30, 30, 255 }, ring = { 58, 58, 58, 255 }, body = { 36, 36, 36, 255 };
+#define CX(v) (x + (v) * k)
+#define CY(v) (y + (v) * k)
+#define CK(v) ((v) * k)
+    ui_rrect(ren, CX(4), CY(6), CK(58), CK(128), CK(29), pad_l);
+    ui_rrect(ren, CX(40), CY(6), CK(22), CK(128), 0, pad_l);
+    ui_rrect(ren, CX(258), CY(6), CK(58), CK(128), CK(29), pad_r);
+    ui_rrect(ren, CX(258), CY(6), CK(22), CK(128), 0, pad_r);
+    ui_rrect(ren, CX(66), CY(6), CK(188), CK(128), CK(10), body);
+    ui_rrect(ren, CX(80), CY(18), CK(160), CK(104), CK(4), screen);
+    /* left: stick, four buttons, minus, capture */
+    ui_rrect(ren, CX(21), CY(25), CK(26), CK(26), CK(13), dark);
+    ui_rrect(ren, CX(25), CY(29), CK(18), CK(18), CK(9), ring);
+    const float lb[4][2] = { { 34, 76 }, { 34, 100 }, { 22, 88 }, { 46, 88 } };
+    for (int i = 0; i < 4; i++) ui_rrect(ren, CX(lb[i][0] - 5), CY(lb[i][1] - 5), CK(10), CK(10), CK(5), dark);
+    ui_rrect(ren, CX(47), CY(17), CK(9), CK(3), CK(1.5f), dark);
+    ui_rrect(ren, CX(40), CY(114), CK(10), CK(10), CK(2.5f), dark);
+    /* right: four buttons, stick, plus, home */
+    const float rb[4][2] = { { 286, 40 }, { 286, 64 }, { 274, 52 }, { 298, 52 } };
+    for (int i = 0; i < 4; i++) ui_rrect(ren, CX(rb[i][0] - 5), CY(rb[i][1] - 5), CK(10), CK(10), CK(5), dark);
+    ui_rrect(ren, CX(273), CY(85), CK(26), CK(26), CK(13), dark);
+    ui_rrect(ren, CX(277), CY(89), CK(18), CK(18), CK(9), ring);
+    ui_rrect(ren, CX(264), CY(17), CK(9), CK(3), CK(1.5f), dark);
+    ui_rrect(ren, CX(267), CY(14), CK(3), CK(9), CK(1.5f), dark);
+    ui_rrect(ren, CX(265), CY(115), CK(10), CK(10), CK(5), dark);
+#undef CX
+#undef CY
+#undef CK
+}
+
+/* a key cap and its meaning, left to right; returns the width used */
+static float ui_hint(SDL_Renderer *ren, float x, float y, float s, const char *key, const char *what)
+{
+    const int kp = (int)(12 * s + 0.5f), wp = (int)(14 * s + 0.5f);
+    const float kw = text_width(key, kp, 1) + 14 * s, kh = 24 * s;
+    ui_rrect(ren, x, y, kw, kh, 6 * s, (SDL_Color){ 68, 68, 68, 255 });
+    text_draw(ren, key, (int)(x + kw / 2), (int)(y + (kh - kp * 1.2f) / 2), kp, 1, UI_INK, 1);
+    text_draw(ren, what, (int)(x + kw + 8 * s), (int)(y + (kh - wp * 1.2f) / 2), wp, 0, (SDL_Color){ 207, 207, 207, 255 }, 0);
+    return kw + 8 * s + text_width(what, wp, 0);
+}
+
 static void menu_draw(SDL_Renderer *ren)
 {
     text_init(ren);
@@ -1177,64 +1232,57 @@ static void menu_draw(SDL_Renderer *ren)
     g_ui_w = (float)ow;
     g_ui_nhits = 0;
     g_ui_hit_window = 1;
+    g_ui_d = 1.f;
 
-    /* what it is waiting for */
-    const char *head = "", *l1 = "", *l2 = "";
-    SDL_Color hc = UI_ACC;
-    char errline[200];
-#ifdef _WIN32
-    char drvline[320];
-#endif
+    /* the design is 1280x720; scaled to fit, centred */
+    float s = (float)ow / 1280.f;
+    if ((float)oh / 720.f < s) s = (float)oh / 720.f;
+    if (s > 1.6f) s = 1.6f;
+    if (s < 0.5f) s = 0.5f;
+    const float ox = ((float)ow - 1280.f * s) * 0.5f, oy = ((float)oh - 720.f * s) * 0.5f;
+#define X(v) (ox + (v) * s)
+#define Y(v) (oy + (v) * s)
+#define L(v) ((v) * s)
+#define PX(v) ((int)((v) * s + 0.5f))
+    const SDL_Color card = UI_SURF, card_in = { 47, 47, 47, 255 }, hint_ink = { 207, 207, 207, 255 };
+    const SDL_Color pad_l = { 59, 167, 201, 255 }, pad_r = { 232, 102, 79, 255 };
+
+    /* what the Switch is doing */
+    const int net = conn_for_menu();
+    const char *pill = "", *head = "", *next = "";
+    SDL_Color sc = { 138, 138, 138, 255 };
+    char nextbuf[220];
     switch (g_menu_state) {
     case MENU_WAITING:
-        if (conn_for_menu()) {
-            head = "Looking for the Switch";
-            l1 = "Set Connection to Network in the Switch Frame Tap app on the Switch too.";
-            if (!ip_edit_for_menu()) { snprintf(errline, sizeof(errline), "%s", net_status_for_menu()); l2 = errline; }
-        } else {
-            head = "Waiting for the Switch";
-            l1 = "Connect it to this PC with a USB-C cable, in handheld mode.";
-            l2 = "Playing docked? Choose Network.";
-        }
+        if (net) { pill = g_found_ip[0] ? "SWITCH FOUND" : "SEARCHING"; head = g_found_ip[0] ? "Your Switch is on the network" : "Looking for your Switch";
+                   next = g_found_ip[0] ? "Connecting..." : "Same network as this PC, with Connection set to Network on the Switch."; if (g_found_ip[0]) sc = UI_WARN; }
+        else { pill = "NO SWITCH ON USB"; head = "Plug in your Switch"; next = "Set Connection to USB in the Switch Frame Tap app, then plug it into this PC."; }
         break;
     case MENU_NODRIVER:
-        hc = UI_WARN;
+        sc = UI_WARN;
 #ifdef _WIN32
-        head = "The Switch needs its USB driver";
-        /* v0.7.24: installed from here (winusb.h); Zadig still works */
-        if (drv_state_for_menu() == DRV_IDLE) l1 = "Windows needs it once. Install it here (Windows asks for permission), or with Zadig - see README-WINDOWS.txt.";
-        else if (drv_state_for_menu() == DRV_FAILED) { snprintf(drvline, sizeof(drvline), "%s Try again, or use Zadig - see README-WINDOWS.txt.", drv_msg_for_menu()); l1 = drvline; }
-        else l1 = drv_msg_for_menu();
+        pill = "NEEDS ITS USB DRIVER"; head = "Install the USB driver";
+        next = "Windows needs it once. Install it here (Windows asks for permission), or with Zadig.";
+        if (drv_state_for_menu() == DRV_FAILED) { snprintf(nextbuf, sizeof(nextbuf), "%s Try again, or use Zadig.", drv_msg_for_menu()); next = nextbuf; }
+        else if (drv_state_for_menu() != DRV_IDLE) next = drv_msg_for_menu();
 #elif defined(__APPLE__)
-        head = "The Switch cannot be opened";
-        l1 = "Is another program using it (another viewer, OBS)? Close it, or plug the cable in again.";
+        pill = "CANNOT OPEN IT"; head = "The Switch cannot be opened"; next = "Is another program using it (another viewer, OBS)? Close it, or plug the cable in again.";
 #else
-        head = "The Switch cannot be opened";
-        l1 = "Install the USB rule (70-switch-frame-tap.rules) - see the README.";
+        pill = "CANNOT OPEN IT"; head = "The Switch cannot be opened"; next = "Install the USB rule (70-switch-frame-tap.rules) - see the README.";
 #endif
-        snprintf(errline, sizeof(errline), "(%s)", g_menu_err);
-        l2 = errline;
         break;
     case MENU_WRONG_DEVICE:
-        hc = UI_WARN;
+        sc = UI_WARN; pill = "ANOTHER USB PROGRAM";
         head = "Another USB program has the Switch";
-        snprintf(errline, sizeof(errline),
-                 "The PC sees \"%s\". Remove or disable it on the SD card, install Switch Frame Tap, and reboot the console.",
-                 g_menu_other[0] ? g_menu_other : "SysDVR");
-        l1 = errline;
-        l2 = "Or set Connection to Network in the Switch Frame Tap app and use Network here (Tab).";
+        snprintf(nextbuf, sizeof(nextbuf), "The PC sees \"%s\". Remove it from the SD card and reboot, or use Network.", g_menu_other[0] ? g_menu_other : "SysDVR");
+        next = nextbuf;
         break;
     case MENU_PAUSED:
-        hc = UI_GOOD;
-        head = "Connected - the game is not on screen";
-        l1 = "Go back to the game, or start one, and the picture returns here.";
-        l2 = "Nothing? Check that streaming is on in the overlay or the app on the Switch.";
+        sc = UI_WARN; pill = "GAME NOT ON SCREEN"; head = "Connected"; next = "Go back to the game, or start one, and the picture returns here.";
         break;
     default:
-        hc = UI_GOOD;
-        head = net_peer_for_menu()[0] ? "Connected over the network" : "Connected";
-        l1 = "Start a game on the Switch and the picture appears here.";
-        l2 = "Nothing? Check that streaming is on in the overlay or the app on the Switch.";
+        sc = UI_WARN; pill = "WAITING FOR A GAME"; head = "Ready. Open a game";
+        next = "The picture opens here as soon as a game is on screen.";
         break;
     }
     char st_head[64], st_detail[120];
@@ -1242,211 +1290,235 @@ static void menu_draw(SDL_Renderer *ren)
     if ((g_menu_state == MENU_CONNECTED || g_menu_state == MENU_PAUSED) &&
         status_for_menu(st_head, sizeof(st_head), st_detail, sizeof(st_detail), &st_reason)) {
         head = st_head;
-        l1 = st_detail;
-        l2 = "";
-        hc = (st_reason == 1 || st_reason == 2 || st_reason == 10) ? UI_GOOD : UI_WARN;
+        next = st_detail;
+        if (st_reason == 1 || st_reason == 2 || st_reason == 10) sc = UI_WARN;
     }
-    char title[96], rest[96], first[200];
-    snprintf(title, sizeof(title), "%s", head);
+
+    /* title row */
     {
-        char *dash = strstr(title, " - ");
-        if (dash) {
-            *dash = 0;
-            snprintf(rest, sizeof(rest), "%s", dash + 3);
-            if (rest[0] >= 'a' && rest[0] <= 'z') rest[0] = (char)(rest[0] - 32);
-            snprintf(first, sizeof(first), "%s", l1);
-            l2 = first;
-            l1 = rest;
+        const float bx = ui_chrome_left_extent_px(ren) > X(24) ? ui_chrome_left_extent_px(ren) + L(8) : X(24);
+        ui_rrect(ren, bx, Y(14), L(38), L(38), L(10), (SDL_Color){ 60, 60, 60, 255 });
+        ui_console(ren, bx + L(5), Y(26), L(28), pad_l, pad_r, (SDL_Color){ 189, 189, 189, 255 });
+        text_draw(ren, "Switch Frame Tap", (int)(bx + L(50)), (int)(Y(20)), PX(19), 1, UI_INK, 0);
+        fill(ren, (int)X(24), (int)Y(64), (int)L(1232), 1 > (int)L(1) ? 1 : (int)L(1), (SDL_Color){ 68, 68, 68, 255 });
+    }
+
+    /* the main card */
+    const float cx0 = 32, cy0 = 88, cw = 872, ch = 556;
+    ui_hit(X(cx0), Y(cy0), L(cw), L(ch), H_PANEL, 0);
+    ui_rrect(ren, X(cx0), Y(cy0), L(cw), L(ch), L(12), card);
+    /* USB / Network, top right of the card */
+    {
+        static const char *const conn[] = { "USB", "Network" };
+        const float segw[2] = { 72, 112 }, sh = 44;
+        float sx = cx0 + cw - 24 - (segw[0] + segw[1] + 6);
+        const float sy = cy0 + 24;
+        ui_rrect(ren, X(sx), Y(sy), L(segw[0] + segw[1] + 6), L(sh + 6), L((sh + 6) / 2), (SDL_Color){ 60, 60, 60, 255 });
+        sx += 3;
+        for (int i = 0; i < 2; i++) {
+            const int on = (net ? 1 : 0) == i;
+            if (on) ui_rrect(ren, X(sx), Y(sy + 3), L(segw[i]), L(sh), L(sh / 2), UI_INK);
+            text_draw(ren, conn[i], (int)X(sx + segw[i] / 2), (int)Y(sy + 3 + (sh - 18) / 2), PX(15), 1, on ? UI_BG : hint_ink, 1);
+            ui_hit(X(sx), Y(sy + 3), L(segw[i]), L(sh), H_CONN, i);
+            sx += segw[i];
         }
     }
-
-    /* Floating panel sized to content (previous frame's measure), capped by the
-     * window - scrolls only when content cannot fit. */
-    const float margin = 16.f, chrome_top = 52.f, chrome_bot = 36.f;
-    float avail_w = (float)ow - 2.f * margin;
-    float avail_h = (float)oh - chrome_top - chrome_bot;
-    if (avail_w < 200.f) avail_w = (float)ow > 8 ? (float)ow - 8 : (float)ow;
-    if (avail_h < 160.f) avail_h = (float)oh > 8 ? (float)oh - 8 : (float)oh;
-
-    const float design_w = 640.f;
-    /* Density from width first; height follows content rather than a fixed card. */
-    const float fit_w = avail_w / design_w;
-    if (fit_w >= 1.0f) g_ui_d = 1.0f;
-    else if (fit_w >= 0.78f) g_ui_d = 0.85f;
-    else g_ui_d = 0.70f;
-
-    float pw = design_w * g_ui_d;
-    if (pw > avail_w) pw = avail_w;
-
-    const float pad_y = ui_d(32); /* top+bottom padding inside the panel */
-    float ph;
-    if (g_home_content_h > 1.f) {
-        ph = g_home_content_h + pad_y;
-        if (ph < ui_d(200)) ph = ui_d(200);
-    } else {
-        ph = ui_d(360); /* first frame before measure */
-    }
-    if (ph > avail_h) ph = avail_h;
-
-    float x0 = ((float)ow - pw) * 0.5f;
-    float y0 = chrome_top + (avail_h - ph) * 0.5f;
-    if (x0 < margin) x0 = margin;
-    if (y0 < chrome_top) y0 = chrome_top;
-    if (x0 + pw > (float)ow - margin) x0 = (float)ow - margin - pw;
-    if (y0 + ph > (float)oh - chrome_bot) y0 = (float)oh - chrome_bot - ph;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-
-    const float cx = x0 + pw * 0.5f;
-    const float pad = ui_d(28);
-    const float top = y0 + ui_d(16), bottom = y0 + ph - ui_d(16);
-    const float view_h = bottom - top;
-    if (g_home_scroll > g_home_content_h - view_h) g_home_scroll = g_home_content_h - view_h;
-    if (g_home_scroll < 0) g_home_scroll = 0;
-
-    /* Panel hit excludes the scrollbar strip so drag does not steal thumb clicks. */
-    const float sb_reserve = 22.f;
-    ui_hit(x0, y0, pw - sb_reserve, ph, H_PANEL, 0);
-    ui_rrect(ren, x0, y0, pw, ph, ui_d(20), UI_SURF);
-
-    SDL_Rect clip = { (int)x0, (int)top, (int)pw + 1, (int)(view_h > 1.f ? view_h : 1.f) };
-    SDL_RenderSetClipRect(ren, &clip);
-    const int first_hit = g_ui_nhits;
-    float y = top - g_home_scroll;
-    const float y_start = y;
-
-    const double t = (double)SDL_GetTicks() / 1000.0;
-    const int pulse = (g_menu_state == MENU_WAITING) ? (int)(60 + 50 * (0.5 + 0.5 * sin(t * 3.0))) : 70;
-    ui_rrect(ren, cx - ui_d(22), y + ui_d(8), ui_d(44), ui_d(44), ui_d(22), ui_alpha(hc, pulse));
-    ui_rrect(ren, cx - ui_d(9), y + ui_d(21), ui_d(18), ui_d(18), ui_d(9), hc);
-    y += ui_d(64);
+    /* the console and its state */
+    float next_h = 22;
+    ui_rrect(ren, X(cx0 + 32), Y(cy0 + 32), L(220), L(150), L(10), sc);
+    ui_rrect(ren, X(cx0 + 32) + L(2), Y(cy0 + 32) + L(2), L(216), L(146), L(9), UI_BG);
+    ui_console(ren, X(cx0 + 47), Y(cy0 + 66), L(190), pad_l, pad_r, (SDL_Color){ 20, 20, 20, 255 });
     {
-        int tpx = ui_px(28);
-        const int tmin = ui_px(18);
-        while (tpx > tmin && text_width(title, tpx, 1) > (int)(pw - pad * 2)) tpx -= 2;
-        text_draw(ren, title, (int)cx, (int)y, tpx, 1, UI_INK, 1);
-        y += ui_d(36);
+        const float tx = cx0 + 280, tw = cw - 280 - 32;
+        const int pp = PX(13);
+        const float pw = text_width(pill, pp, 1) + L(44);
+        ui_rrect(ren, X(tx), Y(cy0 + 84), pw, L(30), L(15), UI_BG);
+        ui_rrect(ren, X(tx) + L(14), Y(cy0 + 84) + L(10.5f), L(9), L(9), L(4.5f), sc);
+        text_draw(ren, pill, (int)(X(tx) + L(30)), (int)(Y(cy0 + 84) + L(7)), pp, 1, UI_INK, 0);
+        ui_text_fit(ren, head, (int)X(tx), (int)Y(cy0 + 122), PX(30), 1, UI_INK, 0, (int)L(tw));
+        next_h = (float)ui_wrap_a(ren, next, (int)X(tx), (int)Y(cy0 + 166), PX(16), 0, UI_DIM, (int)L(tw), (int)L(22), 0) / s;
     }
-    y += ui_wrap(ren, l1, (int)cx, (int)y, ui_px(16), 0, UI_DIM, (int)(pw - pad * 2), (int)ui_d(22));
-    if (l2[0]) y += ui_wrap(ren, l2, (int)cx, (int)y, ui_px(14), 0, UI_FAINT, (int)(pw - pad * 2), (int)ui_d(20));
-    y += ui_d(18);
+
+    float y = cy0 + 166 + next_h + 24;
+    if (y < cy0 + 210) y = cy0 + 210;
+    const float lx = cx0 + 32, lw = cw - 64;
 #ifdef _WIN32
     if (g_menu_state == MENU_NODRIVER) {
         const int ds = drv_state_for_menu();
-        ui_button(ren, -1, cx, y, ds == DRV_FAILED ? "Install the USB driver again" : ds == DRV_RUNNING ? "Installing..." : "Install the USB driver",
-                  UI_ACC, (SDL_Color){ 8, 20, 30, 255 }, H_DRIVER, 0, ds != DRV_RUNNING);
-        y += ui_d(48);
+        const char *lb = ds == DRV_FAILED ? "Install the USB driver again" : ds == DRV_RUNNING ? "Installing..." : "Install the USB driver";
+        const float bw = text_width(lb, PX(16), 1) + L(44);
+        ui_rrect(ren, X(lx), Y(y), bw, L(44), L(22), ds == DRV_RUNNING ? UI_SURF3 : UI_INK);
+        text_draw(ren, lb, (int)(X(lx) + bw / 2), (int)(Y(y) + L(12)), PX(16), 1, ds == DRV_RUNNING ? UI_INK : UI_BG, 1);
+        if (ds != DRV_RUNNING) ui_hit(X(lx), Y(y), bw, L(44), H_DRIVER, 0);
+        y += 64;
     }
 #endif
-
-    /* USB / Network - in document flow, not pinned to the bottom */
-    {
-        static const char *const conn[] = { "USB", "Network" };
-        if (ip_edit_for_menu()) {
-            const float fw = ui_d(280) < pw - pad * 2 ? ui_d(280) : pw - pad * 2;
-            ui_rrect(ren, cx - fw / 2, y - 2, fw, ui_d(36), ui_d(10), UI_ACC);
-            ui_rrect(ren, cx - fw / 2 + 2, y, fw - 4, ui_d(32), ui_d(9), UI_SURF2);
-            char ipl[64];
-            snprintf(ipl, sizeof(ipl), "%s%s", ip_edit_for_menu(), ((SDL_GetTicks() / 500) & 1) ? "_" : " ");
-            text_draw(ren, ipl, (int)(cx - fw / 2 + ui_d(14)), (int)(y + ui_d(6)), ui_px(16), 0, UI_INK, 0);
-            y += ui_d(40);
-            text_draw(ren, "Enter to connect, Esc to cancel", (int)cx, (int)y, ui_px(12), 0, UI_DIM, 1);
-            y += ui_d(28);
+    if (net) {
+        text_draw(ren, "SWITCHES ON THIS NETWORK", (int)X(lx), (int)Y(y), PX(14), 1, UI_DIM, 0);
+        text_draw(ren, g_found_ip[0] || net_peer_for_menu()[0] ? "Found automatically" : "Searching...", (int)X(lx + lw), (int)Y(y), PX(14), 0, UI_DIM, 2);
+        y += 28;
+        const char *ip = net_peer_for_menu()[0] ? net_peer_for_menu() : g_found_ip[0] ? g_found_ip : "";
+        if (ip[0]) {
+            ui_rrect(ren, X(lx), Y(y), L(lw), L(64), L(10), card_in);
+            ui_console(ren, X(lx + 16), Y(y + 22), L(44), (SDL_Color){ 207, 207, 207, 255 }, (SDL_Color){ 207, 207, 207, 255 }, UI_BG);
+            text_draw(ren, "Switch", (int)X(lx + 76), (int)Y(y + 10), PX(18), 1, UI_INK, 0);
+            char l2[120];
+            snprintf(l2, sizeof(l2), "%s  -  %s", ip, net_peer_for_menu()[0] ? "connected, open a game" : "connecting...");
+            text_draw(ren, l2, (int)X(lx + 76), (int)Y(y + 34), PX(15), 0, hint_ink, 0);
+            y += 76;
         } else {
-            ui_seg(ren, -1, cx, y, conn, 2, conn_for_menu(), H_CONN, 14, pw - pad * 2);
-            y += ui_d(40);
-            if (conn_for_menu() && act_ip_possible()) {
-                ui_button(ren, -1, cx, y, "Type the Switch's IP", (SDL_Color){ 0, 0, 0, 0 }, UI_ACC, H_IP, 0, 1);
-                y += ui_d(40);
-            }
+            ui_rrect(ren, X(lx), Y(y), L(lw), L(64), L(10), (SDL_Color){ 85, 85, 85, 255 });
+            ui_rrect(ren, X(lx) + L(2), Y(y) + L(2), L(lw - 4), L(60), L(9), card);
+            char sline[200];
+            snprintf(sline, sizeof(sline), "%s", net_status_for_menu()[0] ? net_status_for_menu() : "Searching... make sure the Switch is set to Network and has restarted once");
+            ui_text_fit(ren, sline, (int)X(lx + lw / 2), (int)Y(y + 21), PX(15), 0, UI_DIM, 1, (int)L(lw - 32));
+            y += 76;
+        }
+        /* or typed */
+        text_draw(ren, "Or type the Switch's IP address", (int)X(lx), (int)Y(y), PX(14), 1, UI_DIM, 0);
+        y += 24;
+        {
+            const float fw = lw - 140;
+            const int editing = ip_edit_for_menu() != NULL;
+            ui_rrect(ren, X(lx), Y(y), L(fw), L(44), L(8), editing ? UI_ACC : (SDL_Color){ 85, 85, 85, 255 });
+            ui_rrect(ren, X(lx) + L(2), Y(y) + L(2), L(fw - 4), L(40), L(7), UI_BG);
+            char ipl[80];
+            if (editing) snprintf(ipl, sizeof(ipl), "%s%s", ip_edit_for_menu(), ((SDL_GetTicks() / 500) & 1) ? "_" : " ");
+            else snprintf(ipl, sizeof(ipl), "%s", g_last_ip[0] ? g_last_ip : "e.g. 192.168.1.42");
+            text_draw(ren, ipl, (int)X(lx + 14), (int)Y(y + 11), PX(17), 0, editing || g_last_ip[0] ? UI_INK : UI_FAINT, 0);
+            if (act_ip_possible()) ui_hit(X(lx), Y(y), L(fw), L(44), H_IP, 0);
+            const char *bl = editing ? "Enter" : "Type";
+            ui_rrect(ren, X(lx + fw + 12), Y(y), L(128), L(44), L(22), UI_SURF3);
+            text_draw(ren, bl, (int)X(lx + fw + 76), (int)Y(y + 12), PX(16), 1, UI_INK, 1);
+            if (act_ip_possible()) ui_hit(X(lx + fw + 12), Y(y), L(128), L(44), H_IP, 0);
+            y += 56;
+        }
+        {
+            const uint32_t me = local_ip();
+            char pcl[120];
+            if (me) {
+                const unsigned char *b = (const unsigned char *)&me;
+                snprintf(pcl, sizeof(pcl), "This PC: %u.%u.%u.%u  -  the Switch shows its own address in the Switch Frame Tap app", b[0], b[1], b[2], b[3]);
+            } else snprintf(pcl, sizeof(pcl), "This PC is not on a network");
+            ui_text_fit(ren, pcl, (int)X(lx), (int)Y(y), PX(14), 0, UI_DIM, 0, (int)L(lw));
+        }
+    } else {
+        ui_rrect(ren, X(lx), Y(y), L(lw), L(64), L(10), card_in);
+        const int have = g_menu_state == MENU_CONNECTED || g_menu_state == MENU_PAUSED;
+        text_draw(ren, have ? "Switch connected over USB" : g_menu_state == MENU_WAITING ? "No Switch on USB yet" : "The Switch is plugged in", (int)X(lx + 20), (int)Y(y + 10), PX(18), 1, UI_INK, 0);
+        text_draw(ren, have ? "Open a game on the Switch" : "A USB-C to USB-A cable, into a USB-A port on this PC", (int)X(lx + 20), (int)Y(y + 34), PX(15), 0, hint_ink, 0);
+        y += 80;
+        const char *hl = g_home_help ? "Hide how to connect" : "How to connect";
+        text_draw(ren, hl, (int)X(lx + 4), (int)Y(y + 12), PX(16), 1, UI_ACC, 0);
+        ui_hit(X(lx), Y(y), text_width(hl, PX(16), 1) + L(8), L(44), H_HELP, 0);
+        y += 52;
+        if (g_home_help) {
+            static const char *const steps[] = {
+                "1.  A USB-C to USB-A cable, into a USB-A port on this PC",
+                "2.  On the Switch, set Connection to USB in the Switch Frame Tap app, then restart it once",
+                "3.  Open a game - the picture opens here by itself"
+            };
+            for (int i = 0; i < 3; i++) { ui_text_fit(ren, steps[i], (int)X(lx + 4), (int)Y(y), PX(15), 0, hint_ink, 0, (int)L(lw - 8)); y += 26; }
         }
     }
 
-    /* v0.7.14: a newer viewer on GitHub (update.h) */
+    /* quick actions */
     {
-        const int us = upd_state();
-        if (us == UPD_FOUND || us == UPD_GETTING || us == UPD_READY || (us == UPD_ERROR && g_upd.failed_update)) {
-            char lb[96];
-            if (us == UPD_FOUND) snprintf(lb, sizeof(lb), "Update to %s", g_upd.tag);
-            else if (us == UPD_GETTING) snprintf(lb, sizeof(lb), "Downloading %s...", g_upd.tag);
-            else if (us == UPD_READY) snprintf(lb, sizeof(lb), "Restart to use %s", g_upd.tag);
-            else snprintf(lb, sizeof(lb), "Update failed - try again");
-            y += ui_d(4);
-            ui_button(ren, -1, cx, y, lb, us == UPD_ERROR ? UI_SURF3 : UI_ACC, us == UPD_ERROR ? UI_WARN : (SDL_Color){ 8, 20, 30, 255 }, H_UPD, 0, us != UPD_GETTING);
-            y += ui_d(40);
-            if (us == UPD_ERROR) {
-                y += ui_wrap(ren, g_upd.msg, (int)cx, (int)y, ui_px(13), 0, UI_FAINT, (int)(pw - pad * 2), (int)ui_d(18));
-            }
-        }
-    }
-
-    y += ui_d(12);
-    {
-        struct { const char *k, *what; } hints[] = {
-            { "Esc", "Settings" }, { "F11", "Fullscreen" }, { "R", "Record" }, { "Tab", "USB / Network" }
+        const float qx = 928, qw = 320;
+        text_draw(ren, "QUICK ACTIONS", (int)X(qx + 4), (int)Y(92), PX(14), 1, UI_DIM, 0);
+        ui_rrect(ren, X(qx), Y(118), L(qw), L(4 * 60 + 12), L(12), card);
+        struct { const char *label, *key; int id; SDL_Color tint; } qa[] = {
+            { "Recordings", "", H_RECDIR, { 229, 72, 61, 255 } },
+            { "Controller setup", "", H_PADMENU, { 59, 130, 196, 255 } },
+            { "Settings", "Esc", H_SETTINGS, { 90, 90, 90, 255 } },
+            { "Save a report", "", H_REPORT, { 90, 90, 90, 255 } },
         };
-        const int nh = 4;
-        float widths[4], gap = ui_d(16), total = 0;
-        for (int i = 0; i < nh; i++) {
-            widths[i] = text_width(hints[i].k, ui_px(12), 1) + ui_d(12) + ui_d(6) + text_width(hints[i].what, ui_px(13), 0);
-            total += widths[i] + (i ? gap : 0);
-        }
-        const float inner = pw - pad * 2.f - sb_reserve;
-        int per_row = total <= inner ? nh : 2;
-        float row_y = y;
-        for (int start = 0; start < nh; start += per_row) {
-            float row_w = 0;
-            int n = start + per_row <= nh ? per_row : nh - start;
-            for (int j = 0; j < n; j++) row_w += widths[start + j] + (j ? gap : 0);
-            float x = cx - row_w * 0.5f;
-            for (int j = 0; j < n; j++) {
-                int i = start + j;
-                x += ui_key(ren, x, row_y, hints[i].k) + ui_d(6);
-                text_draw(ren, hints[i].what, (int)x, (int)(row_y + ui_d(2)), ui_px(13), 0, UI_DIM, 0);
-                x += text_width(hints[i].what, ui_px(13), 0) + gap;
+        for (int i = 0; i < 4; i++) {
+            const float ry = 124 + i * 60;
+            const int hov = ui_in(X(qx + 6), Y(ry), L(qw - 12), L(60));
+            if (hov) ui_rrect(ren, X(qx + 6), Y(ry), L(qw - 12), L(60), L(8), card_in);
+            ui_rrect(ren, X(qx + 18), Y(ry + 10), L(40), L(40), L(10), qa[i].tint);
+            /* a small glyph in the tile, from rounded shapes */
+            {
+                const float gx = qx + 18, gy = ry + 10;   /* the 40x40 tile */
+                const SDL_Color t = qa[i].tint;
+                if (qa[i].id == H_RECDIR) {               /* a film frame */
+                    ui_rrect(ren, X(gx + 9), Y(gy + 12), L(16), L(16), L(4), UI_INK);
+                    ui_rrect(ren, X(gx + 24), Y(gy + 15), L(8), L(10), L(2), UI_INK);
+                } else if (qa[i].id == H_PADMENU) {        /* a controller */
+                    ui_rrect(ren, X(gx + 7), Y(gy + 13), L(26), L(15), L(7.5f), UI_INK);
+                    ui_rrect(ren, X(gx + 12), Y(gy + 19), L(6), L(2.5f), L(1), t);
+                    ui_rrect(ren, X(gx + 13.75f), Y(gy + 17.25f), L(2.5f), L(6), L(1), t);
+                    ui_rrect(ren, X(gx + 24), Y(gy + 17), L(3.5f), L(3.5f), L(1.75f), t);
+                    ui_rrect(ren, X(gx + 27), Y(gy + 20.5f), L(3.5f), L(3.5f), L(1.75f), t);
+                } else if (qa[i].id == H_SETTINGS) {       /* a cog: teeth, ring, hole */
+                    for (int k2 = 0; k2 < 2; k2++) {
+                        ui_rrect(ren, X(gx + 17.5f), Y(gy + 8), L(5), L(24), L(1.5f), UI_INK);
+                        ui_rrect(ren, X(gx + 8), Y(gy + 17.5f), L(24), L(5), L(1.5f), UI_INK);
+                    }
+                    ui_rrect(ren, X(gx + 11), Y(gy + 11), L(18), L(18), L(9), UI_INK);
+                    ui_rrect(ren, X(gx + 16), Y(gy + 16), L(8), L(8), L(4), t);
+                } else {                                   /* a page with lines */
+                    ui_rrect(ren, X(gx + 11), Y(gy + 8), L(18), L(24), L(3), UI_INK);
+                    for (int b = 0; b < 3; b++) ui_rrect(ren, X(gx + 14), Y(gy + 14 + b * 5), L(b == 2 ? 8 : 12), L(2), L(1), t);
+                }
             }
-            row_y += ui_d(30);
+            text_draw(ren, qa[i].label, (int)X(qx + 72), (int)Y(ry + 19), PX(17), 1, UI_INK, 0);
+            if (qa[i].key[0]) {
+                const float kw = text_width(qa[i].key, PX(13), 1) + L(16);
+                ui_rrect(ren, X(qx + qw - 18) - kw, Y(ry + 17), kw, L(26), L(6), UI_BG);
+                text_draw(ren, qa[i].key, (int)(X(qx + qw - 18) - kw / 2), (int)Y(ry + 22), PX(13), 1, hint_ink, 1);
+            }
+            ui_hit(X(qx + 6), Y(ry), L(qw - 12), L(60), qa[i].id, 0);
         }
-        y = row_y + ui_d(6);
+        /* updates */
+        const float uy = 118 + 4 * 60 + 12 + 16;
+        ui_rrect(ren, X(qx), Y(uy), L(qw), L(100), L(12), card);
+        const int us = upd_state();
+        char ut[96], usub[200];
+        int act = 0;
+        if (us == UPD_FOUND) { snprintf(ut, sizeof(ut), "%s is out", g_upd.tag); snprintf(usub, sizeof(usub), "Click to update"); act = 1; }
+        else if (us == UPD_GETTING) { snprintf(ut, sizeof(ut), "Downloading %s...", g_upd.tag); usub[0] = 0; }
+        else if (us == UPD_READY) { snprintf(ut, sizeof(ut), "Restart to use %s", g_upd.tag); snprintf(usub, sizeof(usub), "Click to restart"); act = 1; }
+        else if (us == UPD_ERROR && g_upd.failed_update) { snprintf(ut, sizeof(ut), "Update failed"); snprintf(usub, sizeof(usub), "%s", g_upd.msg); act = 1; }
+        else { snprintf(ut, sizeof(ut), "Version %s", SFT_VERSION); snprintf(usub, sizeof(usub), "Settings > Help and updates"); }
+        text_draw(ren, ut, (int)X(qx + 18), (int)Y(uy + 22), PX(16), 1, act ? UI_ACC : UI_INK, 0);
+        ui_text_fit(ren, usub, (int)X(qx + 18), (int)Y(uy + 52), PX(14), 0, UI_DIM, 0, (int)L(qw - 36));
+        if (act) ui_hit(X(qx), Y(uy), L(qw), L(100), H_UPD, 0);
     }
-    y += ui_d(12);
-    g_home_content_h = y - y_start;
-    SDL_RenderSetClipRect(ren, NULL);
 
-    for (int i = first_hit; i < g_ui_nhits; i++) {
-        SDL_FRect *r = &g_ui_hits[i].r;
-        if (g_ui_hits[i].id == H_PANEL) continue;
-        if (r->y + r->h < top || r->y > bottom) { r->w = 0; r->h = 0; continue; }
-        if (r->y < top) { r->h -= top - r->y; r->y = top; }
-        if (r->y + r->h > bottom) r->h = bottom - r->y;
-    }
-    ui_scrollbar(ren, x0 + pw - ui_d(16), top, view_h, g_home_content_h, &g_home_scroll);
-
-    /* Corner chrome drawn last so it stays above the connection panel.
-     * Brand uses the same density tier as the home panel. */
-    {
-        const float dot = ui_d(10), bx = ui_chrome_left_extent_px(ren) + ui_d(4), by = ui_d(16);
-        ui_rrect(ren, bx, by, dot, dot, dot * 0.5f, UI_ACC);
-        text_draw(ren, "Switch Frame Tap", (int)(bx + ui_d(20)), (int)(by - ui_d(4)), ui_px(18), 1, UI_INK, 0);
-    }
+    /* footer */
+    fill(ren, (int)X(24), (int)Y(668), (int)L(1232), 1, (SDL_Color){ 68, 68, 68, 255 });
     {
         const char *dir = rec_dir_for_menu();
-        if (dir[0]) {
-            char line[1100];
-            snprintf(line, sizeof(line), "Recordings: %s", dir);
-            ui_text_fit(ren, line, (int)ui_d(16), oh - (int)ui_d(28), ui_px(12), 0, UI_FAINT, 0, ow > 40 ? ow - 32 : 200);
-        }
-        if (g_mute) text_draw(ren, "Sound muted (M)", ow - (int)ui_d(16), oh - (int)ui_d(28), ui_px(12), 0, UI_WARN, 2);
-        if (rec_active()) {
-            char rs[200];
-            rec_status(rs, sizeof(rs));
-            const char *r = rs + 5;
-            const float w = text_width(r, ui_px(13), 1) + ui_d(36);
-            ui_rrect(ren, (ow - w) * 0.5f, ui_d(16), w, ui_d(26), ui_d(13), ui_alpha(UI_BAD, 40));
-            ui_rrect(ren, (ow - w) * 0.5f + ui_d(10), ui_d(24), ui_d(8), ui_d(8), ui_d(4), UI_BAD);
-            text_draw(ren, r, (int)((ow - w) * 0.5f + ui_d(24)), (int)ui_d(20), ui_px(13), 1, UI_BAD, 0);
+        char line[1100];
+        if (g_mute) snprintf(line, sizeof(line), "Sound muted (M)");
+        else if (dir[0]) snprintf(line, sizeof(line), "Recordings: %s", dir);
+        else line[0] = 0;
+        ui_text_fit(ren, line, (int)X(32), (int)Y(686), PX(14), 0, g_mute ? UI_WARN : UI_DIM, 0, (int)L(560));
+        float hx = X(1248);
+        struct { const char *k, *w; } hints[] = { { "Tab", "USB / Network" }, { "R", "Record" }, { "F11", "Fullscreen" }, { "Esc", "Settings" } };
+        for (int i = 0; i < 4; i++) {
+            const float wdt = text_width(hints[i].k, PX(12), 1) + L(14) + L(8) + text_width(hints[i].w, PX(14), 0);
+            hx -= wdt;
+            ui_hint(ren, hx, Y(682), s, hints[i].k, hints[i].w);
+            hx -= L(22);
         }
     }
+    if (rec_active()) {
+        char rs[200];
+        rec_status(rs, sizeof(rs));
+        const char *r = rs + 5;
+        const float w = text_width(r, PX(13), 1) + L(36);
+        ui_rrect(ren, ((float)ow - w) * 0.5f, Y(20), w, L(26), L(13), UI_BAD);
+        ui_rrect(ren, ((float)ow - w) * 0.5f + L(10), Y(28), L(8), L(8), L(4), UI_INK);
+        text_draw(ren, r, (int)(((float)ow - w) * 0.5f + L(24)), (int)Y(24), PX(13), 1, UI_INK, 0);
+    }
+#undef X
+#undef Y
+#undef L
+#undef PX
+
     /* Home: always paint + hit-test chrome (connection screen needs it visible). */
     if (!g_ui_open) ui_top_chrome_fixed(ren, UI_SURF2, 1);
 
@@ -1707,6 +1779,13 @@ static int ui_event(SDL_Window *win, SDL_Renderer *ren, const SDL_Event *e)
             case H_SUPPORT: SDL_OpenURL("https://buymeacoffee.com/papux200"); break;
 #ifdef _WIN32
             case H_DRIVER: drv_start(); break;
+            case H_HELP: g_home_help = !g_home_help; break;   /* v0.7.26: the home screen's steps */
+            case H_RECDIR: {                                    /* v0.7.26: open the recordings folder */
+                char url[1200];
+                snprintf(url, sizeof(url), "file://%s", rec_dir_for_menu());
+                if (rec_dir_for_menu()[0]) SDL_OpenURL(url);
+                break;
+            }
 #endif
             case H_UPD: act_update(); break;
             case H_REPORT: report_start(); break;
