@@ -45,6 +45,15 @@
   <content_rating type="oars-1.1"/>
   
   <releases>
+    <release version="0.7.24" date="2026-12-03">
+      <description>
+        <ul>
+          <li>Settings, Help, Save report: one file with the console's log and the viewer's, to attach to an issue.</li>
+          <li>Smooth pacing (off by default), a display orientation setting for Flip-Grip setups, and a dock mode that waits for the Switch.</li>
+          <li>On the console: The Witcher 3's picture and sound, a stream volume, overlays such as Status Monitor in the stream, and shorter freezes when a game changes its picture size.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.7.23" date="2026-11-19">
       <description>
         <ul>
