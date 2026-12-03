@@ -455,13 +455,20 @@ namespace ams::mitm::applet {
             u64 held[2][6];                          /* per buffer of ours: each strip's hash */
             bool held_valid[2];
             u32 copies, torn;
+            /* v0.7.25 (#127): each overlayDisp buffer's strips when last looked
+             * at. A buffer that has not changed since is an older picture (the
+             * one not being drawn) - copying it each other look flipped the
+             * stream between it and the new one: the quick settings flickered */
+            u64 seen[2][6];
+            bool seen_valid[2];
         };
-        constinit Panel g_qs = { "the quick settings", QsCol0, QsCols, false, &g_qs_pub, &g_qs_active, 0, {}, {}, 0, 0 };
-        constinit Panel g_fs = { "a full-screen one (the power menu?)", 0, 80, true, &g_fs_pub, &g_fs_active, 0, {}, {}, 0, 0 };
+        constinit Panel g_qs = { "the quick settings", QsCol0, QsCols, false, &g_qs_pub, &g_qs_active, 0, {}, {}, 0, 0, {}, {} };
+        constinit Panel g_fs = { "a full-screen one (the power menu?)", 0, 80, true, &g_fs_pub, &g_fs_active, 0, {}, {}, 0, 0, {}, {} };
 
         void PanelReset(Panel &p) {
             p.pub->store(0, std::memory_order_relaxed);
             p.held_valid[0] = p.held_valid[1] = false;
+            p.seen_valid[0] = p.seen_valid[1] = false;
         }
 
         enum class Look { Same, Copied, Moving, Failed };
@@ -481,7 +488,10 @@ namespace ams::mitm::applet {
                 h1[r] = Hash64(in, row_bytes);
                 if (p.held[si][r] != h1[r]) { same = false; }
             }
-            if (same) { return Look::Same; }
+            bool unchanged = p.seen_valid[b];
+            for (u32 r = 0; r < 6; ++r) { if (p.seen[b][r] != h1[r]) { unchanged = false; } p.seen[b][r] = h1[r]; }
+            p.seen_valid[b] = true;
+            if (same || (unchanged && shown)) { return Look::Same; }
             Pump(g_od);
             os::SleepThread(TimeSpan::FromMilliSeconds(SettleMs));
             Pump(g_od);
