@@ -59,7 +59,7 @@ enum { H_NONE, H_SETTINGS, H_CLOSE, H_BACKDROP, H_CONN, H_IP, H_FULL, H_VSYNC, H
        H_PIC, H_PIC_RESET, H_SOUND, H_VOLUME, H_REC, H_PANEL, H_FSR_SHARP, H_SUPPORT, H_SCROLL,
        H_WIN_MIN, H_WIN_MAX, H_WIN_CLOSE, H_UPD, H_UPD_BETA, H_UPD_AUTO, H_PIN, H_REC1, H_PAD, H_PADKB,
        H_PADMENU, H_PADBACK, H_PADMOUSE, H_PADTAB, H_PADBIND, H_PADMBTN, H_PADMODE, H_PADINV, H_PADSL, H_PADCHANGE,
-       H_PADSWAP, H_PADRESET, H_DOCK, H_DRIVER, H_REPORT, H_HELP, H_RECDIR };
+       H_PADSWAP, H_PADRESET, H_DOCK, H_DRIVER, H_REPORT, H_HELP, H_RECDIR, H_SETCAT };
 
 typedef struct { SDL_FRect r; int id, arg, window_space; } ui_hit_t;
 static ui_hit_t g_ui_hits[256];
@@ -587,10 +587,37 @@ static const char *const ui_hud_names[HUD_MODES] = { "Off", "FPS", "Graphs", "Fu
  * so controls never collide. Header/footer shrink on short cards so the scroll
  * viewport never goes invalid (that was the "mush together" failure mode).
  * Layout/fonts use g_ui_d (desktop/tablet/mobile) so smaller tiers stay sharp. */
+/* v0.7.26: Settings in categories - a list on the left, one category's
+ * rows on the right (PgUp / PgDn move between them) */
+static int g_set_cat = 0;
+static const char *const g_set_cats[] = { "Connection", "Display", "Picture", "Sound", "Controller", "Dock and recording", "Help and updates" };
+#define SET_NCATS 7
+static int ui_cat_on(int c) { return g_set_cat == c; }
+
 static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
 {
+    /* the category list, then the rows beside it in one column */
+    if (g_ui_page != 1 && pw >= ui_d(560)) {
+        const float sbw = ui_d(260);
+        ui_hit(x0, y0, pw, ph, H_PANEL, 0);
+        ui_rrect(ren, x0, y0, pw, ph, ui_d(14), (SDL_Color){ UI_BG.r, UI_BG.g, UI_BG.b, 252 });
+        text_draw(ren, "Settings", (int)(x0 + ui_d(26)), (int)(y0 + ui_d(22)), ui_px(26), 1, UI_INK, 0);
+        float cy = y0 + ui_d(76);
+        for (int c = 0; c < SET_NCATS; c++) {
+            const float h = ui_d(48);
+            const int sel = c == g_set_cat, hov = ui_in(x0 + ui_d(12), cy, sbw - ui_d(24), h);
+            if (sel || hov) ui_rrect(ren, x0 + ui_d(12), cy, sbw - ui_d(24), h, ui_d(6), sel ? UI_SURF : (SDL_Color){ 52, 52, 52, 255 });
+            if (sel) ui_rrect(ren, x0 + ui_d(16), cy + ui_d(10), ui_d(5), h - ui_d(20), ui_d(2.5f), UI_ACC);
+            text_draw(ren, g_set_cats[c], (int)(x0 + ui_d(32)), (int)(cy + (h - ui_px(17) * 1.25f) / 2), ui_px(17), 1, sel ? UI_ACC : UI_INK, 0);
+            ui_hit(x0 + ui_d(12), cy, sbw - ui_d(24), h, H_SETCAT, c);
+            cy += h + ui_d(4);
+        }
+        fill(ren, (int)(x0 + sbw), (int)(y0 + ui_d(16)), 1, (int)(ph - ui_d(32)), (SDL_Color){ 74, 74, 74, 255 });
+        x0 += sbw;
+        pw -= sbw;
+    }
     const float min_col = ui_d(280), two_col_w = ui_d(720);
-    const int cols = pw >= two_col_w ? 2 : 1;
+    const int cols = (g_ui_page != 1) ? 1 : pw >= two_col_w ? 2 : 1;   /* v0.7.26: one category, one column */
     const float pad = pw >= ui_d(500) ? ui_d(26) : ui_d(16), gap = ui_d(22);
     float col_w = cols == 2 ? (pw - pad * 2 - gap) * 0.5f : pw - 2 * pad;
     if (col_w < ui_d(120)) col_w = pw - 2 * pad;
@@ -642,6 +669,7 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
     /* ---- left column (or full width): connection + display ---- */
     if (g_ui_page != 1) {
         float y = y_l, cxi = cx_l, cwi = col_w, xri = xr_l;
+        if (ui_cat_on(0)) {   /* v0.7.26: connection */
         ui_section(ren, cxi, &y, "CONNECTION");
         {
             static const char *const conn[] = { "USB", "Network" };
@@ -661,6 +689,8 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
             }
         }
 
+        }
+        if (ui_cat_on(1)) {   /* v0.7.26: display */
         ui_section(ren, cxi, &y, "DISPLAY");
         {
             const float h = ui_d(48), gap_y = ui_d(4), tog_y = ui_d(12);
@@ -786,6 +816,7 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
             ui_seg(ren, xri, 0, y + ui_d(32), ui_hud_names, HUD_MODES, g_hud, H_HUD, 13, cwi);
             y += h_hud + gap_y;
         }
+        }
         y_l = y;
     }
 
@@ -794,6 +825,7 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
         float y = use_cols == 2 ? y_r : y_l;
         float cxi = use_cols == 2 ? cx_r : cx_l, cwi = col_w, xri = use_cols == 2 ? xr_r : xr_l;
 
+        if (ui_cat_on(2)) {   /* v0.7.26: picture */
         ui_section(ren, cxi, &y, "PICTURE");
         if (!pic_neutral()) ui_button(ren, xri, 0, y - ui_d(36), "Reset", UI_SURF3, UI_INK, H_PIC_RESET, 0, 1);
         for (int r = 0; r < PIC_N; r++) {
@@ -817,6 +849,8 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
             y += h + ui_d(2);
         }
 
+        }
+        if (ui_cat_on(3)) {   /* v0.7.26: sound */
         ui_section(ren, cxi, &y, "SOUND");
         {
             const float h = ui_d(48);
@@ -840,6 +874,8 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
         }
 
         /* v0.7.20: the controller, keyboard and mouse have their own page */
+        }
+        if (ui_cat_on(4)) {   /* v0.7.26: controller */
         ui_section(ren, cxi, &y, "CONTROLLER");
         {
             const float h = ui_d(48);
@@ -854,6 +890,8 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
 
 #ifdef _WIN32
         /* dock mode: hidden until the Switch is plugged in, then fullscreen */
+        }
+        if (ui_cat_on(5)) {   /* v0.7.26: dock */
         ui_section(ren, cxi, &y, "DOCK");
         {
             const float h = ui_d(48);
@@ -866,6 +904,8 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
             y += h + ui_d(4);
         }
 #endif
+        }
+        if (ui_cat_on(5)) {   /* v0.7.26: recording */
         ui_section(ren, cxi, &y, "RECORDING");
         {
             const float h = ui_d(48);
@@ -893,6 +933,8 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
             }
         }
         /* v0.7.14: updates from GitHub (update.h) */
+        }
+        if (ui_cat_on(6)) {   /* v0.7.26: updates */
         ui_section(ren, cxi, &y, "UPDATES");
         {
             const float h = ui_d(48);
@@ -915,6 +957,8 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
             y += h + ui_d(4);
         }
         /* v0.7.24: the console's log and this viewer's in one file (report.h) */
+        }
+        if (ui_cat_on(6)) {   /* v0.7.26: help */
         ui_section(ren, cxi, &y, "HELP");
         {
             const float h = ui_d(48);
@@ -947,6 +991,7 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
             y += ui_d(22);
         }
         y += ui_d(16);
+        }
         if (use_cols == 2) y_r = y; else y_l = y;
     }
 
@@ -966,7 +1011,7 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
     SDL_FRect hb = { x0 + 1, y0, pw - 1, top - y0 }, fb = { x0 + 1, bottom, pw - 1, y0 + ph - bottom };
     SDL_RenderFillRectF(ren, &hb);
     SDL_RenderFillRectF(ren, &fb);
-    text_draw(ren, g_ui_page == 1 ? "Controller" : "Settings", (int)cx, (int)(y0 + (head_h >= ui_d(70) ? ui_d(24) : ui_d(14))),
+    text_draw(ren, g_ui_page == 1 ? "Controller" : g_set_cats[g_set_cat], (int)cx, (int)(y0 + (head_h >= ui_d(70) ? ui_d(24) : ui_d(14))),
               head_h >= ui_d(70) ? ui_px(24) : ui_px(20), 1, UI_INK, 0);
     {
         const float by = y0 + (head_h >= ui_d(70) ? ui_d(22) : ui_d(12));
@@ -1010,6 +1055,9 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
         kx += text_width("move", ui_px(13), 0) + ui_d(14);
         kx += ui_key(ren, kx, bottom + ui_d(12), "Left/Right") + ui_d(6);
         text_draw(ren, "change", (int)kx, (int)(bottom + ui_d(14)), ui_px(13), 0, UI_DIM, 0);
+        kx += text_width("change", ui_px(13), 0) + ui_d(14);
+        kx += ui_key(ren, kx, bottom + ui_d(12), "PgUp/PgDn") + ui_d(6);
+        text_draw(ren, "category", (int)kx, (int)(bottom + ui_d(14)), ui_px(13), 0, UI_DIM, 0);
     }
     /* Scrollbar on the right of the content view (works without a mouse wheel). */
     ui_scrollbar(ren, x0 + pw - ui_d(14), top, view_h, g_ui_content_h, &g_ui_scroll);
@@ -1035,13 +1083,13 @@ static void ui_settings_popout(SDL_Renderer *ren)
     if (avail_h < 200.f) avail_h = (float)oh > 8 ? (float)oh - 8 : (float)oh;
 
     /* Pick density from how the desktop card (820×640) fits the window. */
-    const float fit_w = avail_w / 820.f, fit_h = avail_h / 640.f;
+    const float fit_w = avail_w / 1100.f, fit_h = avail_h / 640.f;
     const float fit = fit_w < fit_h ? fit_w : fit_h;
     if (fit >= 1.0f) g_ui_d = 1.0f;        /* desktop */
     else if (fit >= 0.78f) g_ui_d = 0.85f; /* tablet */
     else g_ui_d = 0.70f;                   /* mobile */
 
-    const float design_w = 820.f * g_ui_d, design_h = 640.f * g_ui_d;
+    const float design_w = 1100.f * g_ui_d, design_h = 640.f * g_ui_d;   /* v0.7.26: + the category list */
     float pw = design_w < avail_w ? design_w : avail_w;
     float ph = design_h < avail_h ? design_h : avail_h;
     if (pw < 360.f * g_ui_d) pw = avail_w;
@@ -1779,7 +1827,8 @@ static int ui_event(SDL_Window *win, SDL_Renderer *ren, const SDL_Event *e)
             case H_SUPPORT: SDL_OpenURL("https://buymeacoffee.com/papux200"); break;
 #ifdef _WIN32
             case H_DRIVER: drv_start(); break;
-            case H_HELP: g_home_help = !g_home_help; break;   /* v0.7.26: the home screen's steps */
+            case H_HELP: g_home_help = !g_home_help; break;
+            case H_SETCAT: g_set_cat = h->arg; g_ui_scroll = 0; g_ui_focus = 0; break;   /* v0.7.26 */   /* v0.7.26: the home screen's steps */
             case H_RECDIR: {                                    /* v0.7.26: open the recordings folder */
                 char url[1200];
                 snprintf(url, sizeof(url), "file://%s", rec_dir_for_menu());
@@ -1818,6 +1867,9 @@ static int ui_event(SDL_Window *win, SDL_Renderer *ren, const SDL_Event *e)
     switch (k) {
     case SDLK_UP: if (g_ui_kbd) g_ui_focus = (g_ui_focus + g_ui_nrows - 1) % g_ui_nrows; g_ui_kbd = 1; g_ui_scroll_to = g_ui_focus; return 1;
     case SDLK_DOWN: if (g_ui_kbd) g_ui_focus = (g_ui_focus + 1) % g_ui_nrows; g_ui_kbd = 1; g_ui_scroll_to = g_ui_focus; return 1;
+    /* v0.7.26: the next / previous Settings category */
+    case SDLK_PAGEDOWN: if (g_ui_page != 1) { g_set_cat = (g_set_cat + 1) % SET_NCATS; g_ui_focus = 0; g_ui_scroll = 0; } return 1;
+    case SDLK_PAGEUP: if (g_ui_page != 1) { g_set_cat = (g_set_cat + SET_NCATS - 1) % SET_NCATS; g_ui_focus = 0; g_ui_scroll = 0; } return 1;
     case SDLK_LEFT: case SDLK_RIGHT: case SDLK_RETURN: case SDLK_KP_ENTER: case SDLK_SPACE:
         if (!g_ui_kbd) { g_ui_kbd = 1; return 1; }
         ui_change(win, ren, g_ui_rows[g_ui_focus].id, g_ui_rows[g_ui_focus].arg,
