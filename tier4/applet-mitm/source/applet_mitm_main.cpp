@@ -1183,7 +1183,7 @@ namespace ams {
         /* M76: this line used to print jpg=off before jpg was parsed, and
          * called every build a "read-only observer". The flag dump below is
          * the record of what this boot armed. */
-        mitm::applet::LogLine("applet-mitm v0.7.25-ip2: up (grc IPC interceptor %s), built against Atmosphere %d.%d.%d",
+        mitm::applet::LogLine("applet-mitm v0.7.25-beta1: up (grc IPC interceptor %s), built against Atmosphere %d.%d.%d",
                               mitm::applet::g_grc_armed ? "ARMED" : "off",
                               ATMOSPHERE_RELEASE_VERSION_MAJOR, ATMOSPHERE_RELEASE_VERSION_MINOR, ATMOSPHERE_RELEASE_VERSION_MICRO);
         {
@@ -1239,9 +1239,12 @@ namespace ams {
             fs::DirectoryEntryType t;
             mitm::applet::g_stream_any_core = ArmFileContains("anycore") ||
                 R_SUCCEEDED(fs::GetEntryType(std::addressof(t), "sdmc:/config/switch-frame-tap/stream-any-core.txt"));
-            /* v0.7.25 test: an empty config/switch-frame-tap/stream-inplace.txt */
-            mitm::applet::g_stream_inplace = R_SUCCEEDED(fs::GetEntryType(std::addressof(t), "sdmc:/config/switch-frame-tap/stream-inplace.txt"));
-            if (mitm::applet::g_stream_inplace) { mitm::applet::LogLine("stream-inplace.txt: the VIC reads the game's buffers in place (test)"); }
+            /* v0.7.25-beta1: the VIC reads the game's buffers in place (ip1/ip2,
+             * 2026-12-03: MK8 and the HOME menu, every frame, relaunches fine);
+             * an empty config/switch-frame-tap/stream-copy.txt copies them as before */
+            mitm::applet::g_stream_inplace = R_FAILED(fs::GetEntryType(std::addressof(t), "sdmc:/config/switch-frame-tap/stream-copy.txt"));
+            mitm::applet::LogLine("frames: %s", mitm::applet::g_stream_inplace ? "read in place by the VIC (stream-copy.txt copies them instead)"
+                                                                               : "copied (stream-copy.txt)");
         }
         g_screen_off.store(ArmFileContains("screenoff"), std::memory_order_relaxed);
         mitm::applet::g_early_collect = ArmFileContains("earlyoff") ? 0 : ArmFileContains("earlyab") ? 2 : 1;

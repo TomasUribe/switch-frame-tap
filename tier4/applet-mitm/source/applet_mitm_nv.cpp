@@ -119,7 +119,7 @@ namespace ams::mitm::applet {
      * detach_on_home=0 (arm "nodethome") to keep showing the suspended game. */
     constinit std::atomic<bool> g_detach_on_home{true};
     constinit bool g_stream_any_core = false;
-    constinit bool g_stream_inplace = false;
+    constinit bool g_stream_inplace = true;
     /* Present stall is a probe only (loads pause queueBuffer too). Confirm with
      * HOME button / Album / applet, else free after this fallback (v0.7.16: 5 s). */
     constinit u32 g_home_detach_ms   = 200;
@@ -6589,7 +6589,7 @@ namespace ams::mitm::applet {
         struct NvfSession {
             u32 vfd = 0, cmd_handle = 0, vsyncpt = 0, cfg_addr = 0;
             u32 sh = 0, slot_vic = 0, arena_vic = 0;
-            /* v0.7.25 test (stream-inplace.txt): the VIC reads the game's own
+            /* v0.7.25 (stream-copy.txt turns it off): the VIC reads the game's own
              * buffer instead of our copy of it. dc4 (2026-12-03) showed the
              * game's buffer pinned in our VIC lands at the very address the
              * display scans out. Pinned for the one job only: M86b held a
@@ -8468,7 +8468,7 @@ namespace ams::mitm::applet {
             }
             /* v0.7.25 test: later frames converted where the game drew them */
             s.ip_ready = g_stream_inplace && !g_uvc_mode;
-            if (s.ip_ready) { LogLine("   nvstream: in place (stream-inplace.txt) - the VIC reads the game's buffers, no copy"); }
+            if (s.ip_ready) { LogLine("   nvstream: in place - the VIC reads the game's buffers, no copy"); }
             /* v0.1.1b: any 1920x1080 surface, not only MK8's layout.
              * v0.4: a webcam sends the size its host committed to, whatever
              * the game draws - the VIC scales either way (up, too) */
