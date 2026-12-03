@@ -1,3 +1,4 @@
+#include "dock_audio_mix.hpp"
 #include "applet_mitm_audio.hpp"
 #include "audio_downmix.hpp"
 #include "applet_mitm_sm.hpp"
@@ -44,6 +45,17 @@ namespace ams::mitm::applet {
         constinit std::atomic<u64> g_audout_ns{0};        /* v0.7.17: audout PCM last went into the ring */
         constinit std::atomic<bool> g_home_running{false}; /* v0.7.22: the HOME menu's recorder has the ring */
 
+        // The consumer also takes this lock: concurrent sources can add to
+        // already queued PCM, so copying it must be mutually exclusive.
+        struct RingLock {
+            RingLock(){while(g_push_lock.test_and_set(std::memory_order_acquire))os::SleepThread(TimeSpan::FromMicroSeconds(50));}
+            ~RingLock(){g_push_lock.clear(std::memory_order_release);}
+        };
+        u64 g_mix_anchor_ns=0;
+        size_t g_mix_anchor_pos=0;
+        u64 g_mix_generation=1;
+        bool g_last_was_audout=false; // all four fields under RingLock
+
         void Push(const u8 *p, size_t n) {
             while (g_push_lock.test_and_set(std::memory_order_acquire)) { os::SleepThread(TimeSpan::FromMicroSeconds(50)); }
             ON_SCOPE_EXIT { g_push_lock.clear(std::memory_order_release); };
@@ -64,6 +76,18 @@ namespace ams::mitm::applet {
                 i += k;
             }
             g_head.store(head + n, std::memory_order_release);
+            g_last_was_audout=false;
+        }
+
+        void MixPush(const u8 *pcm,size_t bytes,size_t &cursor) {
+            RingLock lock;
+            g_ring_users.fetch_add(1);
+            ON_SCOPE_EXIT{g_ring_users.fetch_sub(1);};
+            u8 *ring=g_ring.load();
+            if(!ring)return;
+            size_t head=g_head.load(std::memory_order_relaxed);
+            sft::mix::Mix(ring,RingSize,g_tail.load(std::memory_order_relaxed),head,cursor,pcm,bytes);
+            g_head.store(head,std::memory_order_release);
         }
 
         ::Result Transfer(::Service *srv, u32 *size) {
@@ -524,6 +548,7 @@ namespace ams::mitm::applet {
     }
 
     size_t AudioTake(u8 *dst, size_t max) {
+        RingLock lock;
         u8 *const ring = g_ring.load();
         if (ring == nullptr) { return 0; }
         const size_t head = g_head.load(std::memory_order_acquire);
@@ -552,13 +577,30 @@ namespace ams::mitm::applet {
         return true;
     }
 
-    void AudioOutFeed(const u8 *pcm, size_t n, u32 channels) {
+    void AudioOutBegin(size_t &cursor,u64 &generation,size_t packet_bytes) {
+        RingLock lock;
+        const u64 now=armTicksToNs(armGetSystemTick());
+        const size_t tail=g_tail.load(std::memory_order_relaxed);
+        if(!g_last_was_audout || !g_mix_anchor_ns) {
+            ++g_mix_generation;g_last_was_audout=true;
+            g_mix_anchor_ns=now;g_mix_anchor_pos=tail;
+        }
+        size_t clock=g_mix_anchor_pos+sft::mix::ClockBytes(now-g_mix_anchor_ns);
+        // Reset a long idle epoch instead of queueing its entire silent gap.
+        if(clock>tail && clock-tail>=RingSize-4){
+            ++g_mix_generation;g_mix_anchor_ns=now;g_mix_anchor_pos=tail;clock=tail;
+        }
+        cursor=sft::mix::Begin(cursor,generation!=g_mix_generation,clock,packet_bytes);
+        generation=g_mix_generation;
+    }
+
+    void AudioOutFeed(const u8 *pcm, size_t n, u32 channels,size_t &cursor) {
         static bool said = false;
         if (!said) { said = true; LogLine("audio: the game's own audout sound goes into the stream (%u channel(s)) - grc:d and the recorder have none", channels); }
         g_audout_ns.store(armTicksToNs(armGetSystemTick()), std::memory_order_relaxed);
-        if (channels == 2) { Push(pcm, n & ~static_cast<size_t>(3)); return; }
+        if (channels == 2) { MixPush(pcm, n & ~static_cast<size_t>(3),cursor); return; }
         if (channels == 0 || channels > 8) { return; }
-        /* Keep the observed six-channel narration in both stereo channels. */
+        /* Preserve stereo directly; six-channel narration joins the first pair. */
         alignas(8) u8 st[1024];
         const size_t frame = static_cast<size_t>(channels) * 2;
         size_t o = 0;
@@ -566,12 +608,14 @@ namespace ams::mitm::applet {
             const u8 *f = pcm + i;
             sft::pcm::StereoFrame(f,channels,st+o);
             o += 4;
-            if (o == sizeof(st)) { Push(st, o); o = 0; }
+            if (o == sizeof(st)) { MixPush(st,o,cursor); o = 0; }
         }
-        if (o != 0) { Push(st, o); }
+        if (o != 0) { MixPush(st,o,cursor); }
     }
 
     void AudioFlush() {
+        RingLock lock;
+        ++g_mix_generation;g_mix_anchor_ns=0;
         g_tail.store(g_head.load(std::memory_order_acquire), std::memory_order_release);
     }
 

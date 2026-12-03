@@ -122,6 +122,7 @@ namespace ams::mitm::applet {
         std::scoped_lock lk(g_app_dbg_lock);
         const u32 dbg = g_app_dbg.load(std::memory_order_acquire);
         if (dbg == 0 || g_app_dbg_pid.load(std::memory_order_relaxed) != m_client_info.process_id.value) { return; }
+        AudioOutBegin(m_audio_cursor,m_audio_generation,static_cast<size_t>(b.data_size/(m_channels*2)*4));
         const u64 src = b.buffer; // next/data_offset are unused by audout
         /* Each AudioOutFeed begins at channel zero. Never split an s16
          * interleaved frame: six channels require 4092-byte, not 4096-byte,
@@ -130,7 +131,7 @@ namespace ams::mitm::applet {
             const size_t n = sft::audout::ReadBytes(static_cast<size_t>(b.data_size-off),sizeof(g_audout_scratch),m_channels);
             if(n==0)break;
             if (!DbgRead(static_cast<svc::Handle>(dbg), g_audout_scratch, src + off, n)) { return; }
-            AudioOutFeed(g_audout_scratch, n, m_channels);
+            AudioOutFeed(g_audout_scratch, n, m_channels,m_audio_cursor);
             off += n;
         }
     }

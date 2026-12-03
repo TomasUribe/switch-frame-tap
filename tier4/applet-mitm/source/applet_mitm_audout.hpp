@@ -56,6 +56,8 @@ namespace ams::mitm::applet {
     class AudOutObjMitm : public sf::MitmServiceImplBase {
         private:
             u32 m_channels = 2;
+            size_t m_audio_cursor=0;
+            u64 m_audio_generation=0;
         public:
             AudOutObjMitm(std::shared_ptr<::Service> &&s, const sm::MitmProcessInfo &c, u32 channels) : MitmServiceImplBase(std::forward<std::shared_ptr<::Service>>(s), c), m_channels(channels) { /* ... */ }
             static bool ShouldMitm(const sm::MitmProcessInfo &) { return true; }
