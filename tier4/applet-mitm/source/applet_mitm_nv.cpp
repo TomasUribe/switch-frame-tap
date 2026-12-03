@@ -7540,6 +7540,7 @@ namespace ams::mitm::applet {
                 alignas(64) u8 probe[64];
                 if (!DbgRead(dbg, probe, slot_base, sizeof(probe))) { return false; }   /* the copy path says why */
                 ip_slot = slot;
+                last_flush_ns = 0;             /* nothing copied, nothing flushed */
                 *sig = count;
                 *read_ns = armTicksToNs(armGetSystemTick()) - t0;
                 return true;
