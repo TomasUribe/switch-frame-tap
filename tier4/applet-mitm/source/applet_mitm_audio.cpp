@@ -412,6 +412,8 @@ namespace ams::mitm::applet {
                     if (R_SUCCEEDED(::ams::pm::dmnt::GetProcessId(std::addressof(pid), ncm::ProgramId{id})) && pid.value != 0) { return pid.value; }
                 }
             }
+            if (SwitchUOpen() &&
+                R_SUCCEEDED(::ams::pm::dmnt::GetProcessId(std::addressof(pid), ncm::ProgramId{PhotoViewerId})) && pid.value != 0) { return pid.value; }
             pid.value = 0;
             if (R_SUCCEEDED(::ams::pm::dmnt::GetProcessId(std::addressof(pid), ncm::ProgramId{QlaunchId}))) { return pid.value; }
             return 0;
