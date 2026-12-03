@@ -6651,6 +6651,7 @@ namespace ams::mitm::applet {
             bool still_guessed = false;    /* slot_cand from StillGuess (a still picture), not yet matched */
             bool chain_display = false;    /* v0.7.17: slot_cand is a run of buffers the display maps too */
             u32 slot_nv[8] = {};           /* v0.7.17: each slot's nvmap id (the parcels) */
+            u32 nv_obj = 0;                /* v0.7.25: the surface's own object, when the slots share one */
             u64 slot_cpu[8] = {};          /* v0.7.17: a homebrew's slots, from libnx's records (FindLibnxNvMaps) */
             bool guess_trusted = false;    /* v0.7.3: slot_cand is the last session's match */
             u32 held_ms = 0;               /* v0.7.3: how long the first frames waited for the match */
@@ -7093,6 +7094,7 @@ namespace ams::mitm::applet {
                     LogLine("   %s: buffer %ux%u, %u B - larger than %zu B, not supported", who, g.width, g.height, g.buf_size, MaxSlotBytes); return false;
                 }
                 for (u32 k = 0; k < 8; ++k) { slot_off[k] = g.slot_offset[k]; slot_nv[k] = g.slot_nvmap[k]; }
+                nv_obj = g.nvmap_id;
                 nslots = g.num_slots;
                 /* one nvmap object per slot (Smash, Minecraft): their ids differ */
                 sep_layout = false;
@@ -7520,10 +7522,13 @@ namespace ams::mitm::applet {
                 return n < buf_bytes ? static_cast<u32>(n) : buf_bytes;
             }
 
-            /* the game's nvmap object for slot k, 0 when unknown */
+            /* this session's nvmap object for slot k, 0 when unknown. The
+             * session's own geometry, not g_game_surface: ip1 streamed garbage
+             * on the HOME menu with the game suspended - it converted the
+             * game's buffers in the HOME menu's layout */
             u32 InPlaceId(s32 k) const {
                 if (k < 0 || static_cast<u32>(k) >= nslots || k >= 8) { return 0; }
-                return g_game_surface.slot_nvmap[k] != 0 ? g_game_surface.slot_nvmap[k] : g_game_surface.nvmap_id;
+                return slot_nv[k] != 0 ? slot_nv[k] : nv_obj;
             }
 
             /* v0.7.25 test: no copy - a 64-byte read says the game is still
@@ -7813,13 +7818,13 @@ namespace ams::mitm::applet {
                         ip_h = a.handle;
                         MapCmdBuffer(vfd, ip_h, std::addressof(ip_iova), nullptr, 0);
                     }
-                    const u64 at = static_cast<u64>(ip_iova) + g_game_surface.slot_offset[ip_slot];
+                    const u64 at = static_cast<u64>(ip_iova) + slot_off[ip_slot];
                     if (ip_iova != 0 && at + buf_bytes <= UINT64_C(0x100000000)) {
                         vc.src_addr = static_cast<u32>(at);
                         ++ip_frames;
                         if (ip_logged < 3) {
                             ++ip_logged;
-                            LogLine("   in place: slot %d, nvmap id %u -> VIC address %#x (+%#x)", ip_slot, id, ip_iova, g_game_surface.slot_offset[ip_slot]);
+                            LogLine("   in place: slot %d, nvmap id %u -> VIC address %#x (+%#x)", ip_slot, id, ip_iova, slot_off[ip_slot]);
                         }
                     } else {
                         /* not this time, and not again this session: the copy path
