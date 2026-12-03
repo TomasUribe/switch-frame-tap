@@ -8294,6 +8294,7 @@ namespace ams::mitm::applet {
                 if (!s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg))) { LogLine("   uvcraw: %s", SlotReadFailure()); return StreamEnd::GameGone; }
                 s.Decide("uvcraw");
             }
+            s.ip_ready = g_stream_inplace;   /* v0.7.26: the raw webcam reads in place too */
             u32 w = 0, h = 0;
             UvcFrameSize(std::addressof(w), std::addressof(h));
             g_uvc_new_consumer.store(false, std::memory_order_relaxed);
@@ -8368,6 +8369,7 @@ namespace ams::mitm::applet {
                     o_t0 = t0; o_sent0 = sent; o_q0 = qn;
                 }
                 u64 rn = 0; u32 sg = 0;
+                s.ip_hold = ShotRequestPending();   /* a screenshot needs the copy */
                 if (!s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg), std::addressof(dropped))) { why = SlotReadFailure(); GameLeft(); end = StreamEnd::GameGone; break; }
                 const u64 t1 = armTicksToNs(armGetSystemTick());
                 if (!s.Vic("uvcraw:vic", L.off_cur)) { why = "VIC did not complete"; end = StreamEnd::Failed; break; }
@@ -8468,7 +8470,7 @@ namespace ams::mitm::applet {
                 s.Decide("nvstream");
             }
             /* v0.7.25 test: later frames converted where the game drew them */
-            s.ip_ready = g_stream_inplace && !g_uvc_mode;
+            s.ip_ready = g_stream_inplace;   /* v0.7.26: the H.264 webcam too (the same capture and VIC) */
             if (s.ip_ready) { LogLine("   nvstream: in place - the VIC reads the game's buffers, no copy"); }
             /* v0.1.1b: any 1920x1080 surface, not only MK8's layout.
              * v0.4: a webcam sends the size its host committed to, whatever
