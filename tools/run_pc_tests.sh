@@ -24,6 +24,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 echo "switch-frame-tap PC-side checks"
+run "concurrent audout PCM mixing, bounds and sample clock" \
+    bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/audio_mix_test.cpp -o $tmp/audio_mix_test && $tmp/audio_mix_test"
 run "arm-file parser (whole tokens, numbers)" \
     bash -c "g++ -std=c++20 -Itier4/applet-mitm/source tier4/applet-mitm/test/armfile_test.cpp -o $tmp/armfile_test && $tmp/armfile_test"
 run "audout sample allocation bounds; unused descriptor fields" \

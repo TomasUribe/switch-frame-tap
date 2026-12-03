@@ -39,6 +39,7 @@ namespace ams::mitm::applet {
      * while a stream runs and neither grc:d nor the final output recorder
      * has had sound for a while; 48 kHz s16, `channels` interleaved */
     bool AudioOutWanted();
-    void AudioOutFeed(const u8 *pcm, size_t n, u32 channels);
+    void AudioOutBegin(size_t &cursor, u64 &generation, size_t packet_bytes);
+    void AudioOutFeed(const u8 *pcm, size_t n, u32 channels, size_t &cursor);
 
 }
