@@ -441,8 +441,18 @@ namespace ams {
              * (#20) */
             const u64 qt = mitm::applet::g_queue_tick.load(std::memory_order_relaxed);
             const bool drawing = qt != 0 && armTicksToNs(armGetSystemTick() - qt) < UINT64_C(2500000000);
-            const bool want = g_screen_off.load(std::memory_order_relaxed) && drawing &&
-                              mitm::applet::g_streaming_now.load(std::memory_order_relaxed);
+            /* v0.7.25 (PR #126, VLPLAY-Games): and dark between two sessions -
+             * a game -> HOME handoff or a restart for a new picture size ended
+             * one session and lit the screen before the next one started.
+             * Only for 4 s: a viewer closed with the cable still in leaves USB
+             * configured, and the screen must come back then. */
+            static u64 s_streamed_ns = 0;
+            const u64 now_ns = armTicksToNs(armGetSystemTick());
+            const bool streaming = mitm::applet::g_streaming_now.load(std::memory_order_relaxed);
+            if (streaming) { s_streamed_ns = now_ns; }
+            const bool handoff = dark && !streaming && s_streamed_ns != 0 && now_ns - s_streamed_ns < UINT64_C(4000000000) &&
+                                 mitm::applet::g_stream_enabled.load(std::memory_order_relaxed);
+            const bool want = g_screen_off.load(std::memory_order_relaxed) && ((drawing && streaming) || handoff);
             if (!tried) {
                 tried = true;
                 mitm::applet::SmUse sm;
