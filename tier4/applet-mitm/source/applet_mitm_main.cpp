@@ -439,10 +439,10 @@ namespace ams {
              * outlives a game's short pauses, and Final Fantasy Resonance's
              * battle transitions (just over 1 s) flashed the screen on and off
              * (#20) */
-            const u64 qt = mitm::applet::g_queue_tick.load(std::memory_order_relaxed);
-            const bool drawing = qt != 0 && armTicksToNs(armGetSystemTick() - qt) < UINT64_C(2500000000);
-            const bool want = g_screen_off.load(std::memory_order_relaxed) && drawing &&
-                              mitm::applet::g_streaming_now.load(std::memory_order_relaxed);
+            const bool want = g_screen_off.load(std::memory_order_relaxed) &&
+                              mitm::applet::g_stream_enabled.load(std::memory_order_relaxed) &&
+                              mitm::applet::UsbReady() &&
+                              (dark || mitm::applet::g_streaming_now.load(std::memory_order_relaxed));
             if (!tried) {
                 tried = true;
                 mitm::applet::SmUse sm;
