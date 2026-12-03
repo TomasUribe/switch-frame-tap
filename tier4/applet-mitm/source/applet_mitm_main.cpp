@@ -431,7 +431,7 @@ namespace ams {
          * it. Edge-only lblSwitchBacklightOff then never fires again (want
          * still true, dark still true). Re-assert Off while we want dark. */
         void ScreenFollowStream() {
-            static bool dark = false, tried = false, lbl_ok = false;
+            static bool dark = false, lbl_ok = false;
             static u32 reassert = 0;
             /* and the game is drawing: HOME with detach_on_home = 0 keeps the
              * session, but the screen should come back for the HOME menu.
@@ -453,14 +453,24 @@ namespace ams {
             const bool handoff = dark && !streaming && s_streamed_ns != 0 && now_ns - s_streamed_ns < UINT64_C(4000000000) &&
                                  mitm::applet::g_stream_enabled.load(std::memory_order_relaxed);
             const bool want = g_screen_off.load(std::memory_order_relaxed) && ((drawing && streaming) || handoff);
-            if (!tried) {
-                tried = true;
+            /* v0.7.26 (#113): lbl only once the screen should go dark, and again
+             * every 5 s while it is unavailable. It was opened at boot, once:
+             * with screen off unused it held one of lbl's few sessions for good,
+             * and when they were all taken then (rc 0x615, sm OutOfSessions - a
+             * clock tool or SwitchU holding them) the screen never went dark */
+            static u64 s_lbl_retry_ns = 0;
+            static u32 s_lbl_fails = 0;
+            if (!lbl_ok) {
+                if (!want || now_ns < s_lbl_retry_ns) { return; }
                 mitm::applet::SmUse sm;
                 const Result r = lblInitialize();
                 lbl_ok = R_SUCCEEDED(r);
-                mitm::applet::LogLine("screen: lbl %s (rc=0x%x)", lbl_ok ? "ready" : "unavailable", r.GetValue());
+                if (lbl_ok || s_lbl_fails < 3) {
+                    mitm::applet::LogLine("screen: lbl %s (rc=0x%x)%s", lbl_ok ? "ready" : "unavailable", r.GetValue(),
+                                          lbl_ok ? "" : " - again in 5 s while the screen should be off");
+                }
+                if (!lbl_ok) { ++s_lbl_fails; s_lbl_retry_ns = now_ns + UINT64_C(5000000000); return; }
             }
-            if (!lbl_ok) { return; }
             if (want) {
                 /* Heartbeat calls us every 250 ms — re-assert ~1 s. */
                 const bool first = !dark;
