@@ -69,15 +69,16 @@ namespace ams::mitm::applet {
 
     }
 
-    /* v0.7.20 (#57): a game's audio out goes through here only while a viewer
-     * is connected - every buffer it appends is one more IPC hop through this
-     * process, and with no viewer nothing is taken from it (a real game's
-     * sound comes from grc:d anyway). Homebrew always: its sound may have no
-     * other source. A viewer that connects later gets grc:d's sound. */
+    /* Late viewer attach: a game can start before the receiver connects, including
+     * titles whose audout PCM is the only working recording-free source.
+     * A forwarded session cannot be intercepted retroactively. Keep the
+     * proxy available while Stream + Game audio are enabled; Take() still
+     * performs no PCM/debug reads without an active capture session.
+     * This deliberately adds forwarding hops before a viewer connects;
+     * it adds no PCM queue or fixed audio delay. */
     bool AudOutMgrMitm::ShouldMitm(const sm::MitmProcessInfo &client_info) {
         if (!g_audio_enabled.load(std::memory_order_relaxed) || !ncm::IsApplicationId(client_info.program_id)) { return false; }
-        const u32 st = g_live_state.load(std::memory_order_relaxed);
-        return client_info.override_status.IsHbl() || st == LiveState_WaitGame || st == LiveState_Streaming;
+        return client_info.override_status.IsHbl() || g_stream_enabled.load(std::memory_order_relaxed);
     }
 
     Result AudOutMgrMitm::Open(u32 cmd, sf::Out<AudOutInfo> &out_info, sf::Out<sf::SharedPointer<IAudOutObjMitm>> &out, const void *name_in, size_t name_in_size, void *name_out, size_t name_out_size, const AudOutParam &param, u64 aruid, sf::CopyHandle &process) {
