@@ -443,8 +443,8 @@ static float ui_chrome_left_extent_px(SDL_Renderer *ren)
 {
     int ow = 0, oh = 0;
     SDL_GetRendererOutputSize(ren, &ow, &oh);
-    const float dens = ui_chrome_dens(ow > 0 ? ow : 1280);
-    return (10.f + 42.f + 8.f) * dens;
+    (void)ow; (void)oh;
+    return 0.f;   /* v0.7.26: no button in the top-left corner any more - overlays start there */
 }
 
 /* the same, in 720p units over the picture (the picture may not reach the window's edge) */
