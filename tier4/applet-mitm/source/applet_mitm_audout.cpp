@@ -1,6 +1,7 @@
 #include "applet_mitm_audout.hpp"
 #include "audout_buffer.hpp"
 #include "audout_frames.hpp"
+#include "audout_policy.hpp"
 #include "applet_mitm_audio.hpp"
 #include "applet_mitm_dmdbg.hpp"
 #include "applet_mitm_log.hpp"
@@ -67,17 +68,71 @@ namespace ams::mitm::applet {
         /* one buffer is read at a time (one server thread) */
         alignas(0x1000) constinit u8 g_audout_scratch[0x1000];
 
+        // NS needs the complete NACP+icon buffer (144 KiB), not just the NACP.
+        // Keep it out of the 8-KiB server stack and the 96-KiB general heap.
+        // Serialized, metadata-only; no per-frame allocation or icon processing.
+        alignas(0x1000) constinit ::NsApplicationControlData g_control_data{};
+        static_assert(offsetof(::NacpStruct, video_capture)==0x3035);
+        constinit os::SdkMutex g_recording_lock;
+        sft::audout::RecordingCache g_recording_cache;
+        constinit ::Service g_control_service{};
+        bool g_control_available=false; // initialized before RegisterMitmServer
+
+        void InitRecordingMetadata() {
+            // Acquire the read-only session before registering the query hook:
+            // ShouldMitm never opens an SM connection or another NS interface.
+            ::Result rc;
+            {
+                SmUse sm;
+                rc=::nsInitialize();
+            }
+            if (R_FAILED(rc)) {
+                LogLine("audout: NACP service unavailable rc=0x%x - retaining viewer gate",rc);
+                return;
+            }
+            rc=::nsGetReadOnlyApplicationControlDataInterface(&g_control_service);
+            ::nsExit();
+            g_control_available=R_SUCCEEDED(rc);
+            if (!g_control_available) {
+                LogLine("audout: read-only NACP interface unavailable rc=0x%x - retaining viewer gate",rc);
+            }
+        }
+
+        sft::audout::Recording RecordingFor(const sm::MitmProcessInfo &client) {
+            std::scoped_lock lk(g_recording_lock);
+            return g_recording_cache.Get(client.process_id.value,client.program_id.value,[&] {
+                if (!g_control_available) { return sft::audout::Recording::Unknown; }
+                std::memset(&g_control_data,0,sizeof(g_control_data));
+                const struct { u8 source; u8 pad[7]; u64 title; } in =
+                    {NsApplicationControlSource_Storage,{},client.program_id.value};
+                u32 size=0;
+                const ::Result rc=serviceDispatchInOut(&g_control_service,0,in,size,
+                    .buffer_attrs={SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
+                    .buffers={{&g_control_data,sizeof(g_control_data)}},
+                );
+                auto policy=sft::audout::Recording::Unknown;
+                if (R_SUCCEEDED(rc) && size<=sizeof(g_control_data)) {
+                    policy=sft::audout::RecordingFromNacp(reinterpret_cast<const u8 *>(&g_control_data),size);
+                }
+                LogLine("audout: NACP %016llx pid %llu rc=0x%x bytes=%u policy=%u (0 unknown, 1 disabled, 2 enabled)",
+                    static_cast<unsigned long long>(client.program_id.value),
+                    static_cast<unsigned long long>(client.process_id.value),rc,size,static_cast<unsigned>(policy));
+                return policy;
+            });
+        }
+
     }
 
-    /* v0.7.20 (#57): a game's audio out goes through here only while a viewer
-     * is connected - every buffer it appends is one more IPC hop through this
-     * process, and with no viewer nothing is taken from it (a real game's
-     * sound comes from grc:d anyway). Homebrew always: its sound may have no
-     * other source. A viewer that connects later gets grc:d's sound. */
+    /* Preserve the upstream viewer gate for recordable/unknown retail games.
+     * Only NACP VideoCapture=Disabled permits pre-viewer interception: an
+     * existing forwarded audout manager cannot be wrapped on late attach.
+     * PCM reads remain gated separately by AudioOutWanted(). */
     bool AudOutMgrMitm::ShouldMitm(const sm::MitmProcessInfo &client_info) {
-        if (!g_audio_enabled.load(std::memory_order_relaxed) || !ncm::IsApplicationId(client_info.program_id)) { return false; }
-        const u32 st = g_live_state.load(std::memory_order_relaxed);
-        return client_info.override_status.IsHbl() || st == LiveState_WaitGame || st == LiveState_Streaming;
+        const u32 state=g_live_state.load(std::memory_order_relaxed);
+        return sft::audout::ShouldProxy(ncm::IsApplicationId(client_info.program_id),
+            g_audio_enabled.load(std::memory_order_relaxed),client_info.override_status.IsHbl(),
+            state==LiveState_WaitGame || state==LiveState_Streaming,
+            g_stream_enabled.load(std::memory_order_relaxed),[&] {return RecordingFor(client_info);});
     }
 
     Result AudOutMgrMitm::Open(u32 cmd, sf::Out<AudOutInfo> &out_info, sf::Out<sf::SharedPointer<IAudOutObjMitm>> &out, const void *name_in, size_t name_in_size, void *name_out, size_t name_out_size, const AudOutParam &param, u64 aruid, sf::CopyHandle &process) {
@@ -149,6 +204,7 @@ namespace ams::mitm::applet {
     }
 
     void StartAudOutMitm() {
+        InitRecordingMetadata();
         /* the audio sysmodule's pointer buffer must fit in ours, or accepting a session aborts */
         {
             os::NativeHandle h = os::InvalidNativeHandle;
