@@ -1173,6 +1173,90 @@ static void ui_pointer_active(void)
 }
 
 /* Hover chrome (Settings + borderless window buttons) and the drawer, over the picture */
+/* v0.7.26: the dock over the game - round buttons on a charcoal capsule at
+ * the bottom, shown with the corner buttons while the pointer moves: Record,
+ * Sound, Controller, Fullscreen, Settings; the one under the pointer gets the
+ * focus ring and its name above it */
+static void ui_dock(SDL_Renderer *ren)
+{
+    int ow = 0, oh = 0, lw = 0, lh = 0;
+    float sx = 1, sy = 1;
+    SDL_GetRendererOutputSize(ren, &ow, &oh);
+    if (ow < 200 || oh < 200) return;
+    SDL_RenderGetLogicalSize(ren, &lw, &lh);
+    SDL_RenderGetScale(ren, &sx, &sy);
+    SDL_RenderSetLogicalSize(ren, 0, 0);
+    SDL_RenderSetScale(ren, 1, 1);
+    float k = (float)oh / 720.f;
+    if (k > 1.4f) k = 1.4f;
+    if (k < 0.7f) k = 0.7f;
+    const int n = 5;
+    const float b = 56 * k, gap = 14 * k, padx = 16 * k, pady = 12 * k;
+    const float w = n * b + (n - 1) * gap + 2 * padx, h = b + 2 * pady;
+    const float x0 = ((float)ow - w) * 0.5f, y0 = (float)oh - h - 24 * k;
+    ui_rrect(ren, x0, y0, w, h, h / 2, (SDL_Color){ 45, 45, 45, 235 });
+    const int rec = rec_active();
+    struct { int id, arg; const char *name; } it[5] = {
+        { H_REC, 0, rec ? "Stop recording" : "Record" },
+        { H_SOUND, g_mute, g_mute ? "Sound on" : "Mute" },
+        { H_PADMENU, 0, "Controller" },
+        { H_FULL, 0, "Fullscreen" },
+        { H_SETTINGS, 0, "Settings" },
+    };
+    const SDL_Color ink = UI_INK, btn = { 60, 60, 60, 255 }, cut = { 60, 60, 60, 255 };
+    g_ui_hit_window = 1;
+    for (int i = 0; i < n; i++) {
+        const float bx = x0 + padx + i * (b + gap), by = y0 + pady, cx = bx + b / 2, cy = by + b / 2, u = b / 56;
+        const int hov = g_ui_wx >= bx && g_ui_wx < bx + b && g_ui_wy >= by && g_ui_wy < by + b;
+        if (hov) ui_rrect(ren, bx - 7 * u, by - 7 * u, b + 14 * u, b + 14 * u, (b + 14 * u) / 2, UI_ACC);
+        if (hov) ui_rrect(ren, bx - 3 * u, by - 3 * u, b + 6 * u, b + 6 * u, (b + 6 * u) / 2, (SDL_Color){ 45, 45, 45, 255 });
+        ui_rrect(ren, bx, by, b, b, b / 2, btn);
+        switch (it[i].id) {
+        case H_REC:                                    /* a dot, red while recording */
+            ui_rrect(ren, cx - 9 * u, cy - 9 * u, 18 * u, 18 * u, 9 * u, rec ? UI_BAD : ink);
+            if (!rec) ui_rrect(ren, cx - 6 * u, cy - 6 * u, 12 * u, 12 * u, 6 * u, btn);
+            break;
+        case H_SOUND:                                  /* a speaker; a bar across when muted */
+            ui_rrect(ren, cx - 11 * u, cy - 5 * u, 7 * u, 10 * u, 2 * u, ink);
+            ui_rrect(ren, cx - 6 * u, cy - 10 * u, 8 * u, 20 * u, 3 * u, ink);
+            if (g_mute) ui_rrect(ren, cx + 5 * u, cy - 1.5f * u, 10 * u, 3 * u, 1.5f * u, UI_BAD);
+            else { ui_rrect(ren, cx + 5 * u, cy - 5 * u, 3 * u, 10 * u, 1.5f * u, ink); ui_rrect(ren, cx + 10 * u, cy - 8 * u, 3 * u, 16 * u, 1.5f * u, ink); }
+            break;
+        case H_PADMENU:                                /* a controller */
+            ui_rrect(ren, cx - 14 * u, cy - 8 * u, 28 * u, 16 * u, 8 * u, ink);
+            ui_rrect(ren, cx - 9 * u, cy - 1.25f * u, 7 * u, 2.5f * u, 1 * u, cut);
+            ui_rrect(ren, cx - 6.75f * u, cy - 3.5f * u, 2.5f * u, 7 * u, 1 * u, cut);
+            ui_rrect(ren, cx + 3 * u, cy - 4 * u, 4 * u, 4 * u, 2 * u, cut);
+            ui_rrect(ren, cx + 7 * u, cy, 4 * u, 4 * u, 2 * u, cut);
+            break;
+        case H_FULL: {                                 /* four corners */
+            const float e = 11 * u, t = 3 * u, l = 8 * u;
+            const float px[4] = { -e, e - l, -e, e - l }, py[4] = { -e, -e, e - t, e - t };
+            for (int c = 0; c < 4; c++) ui_rrect(ren, cx + px[c], cy + py[c], l, t, t / 2, ink);
+            const float qx[4] = { -e, e - t, -e, e - t }, qy[4] = { -e, -e, e - l, e - l };
+            for (int c = 0; c < 4; c++) ui_rrect(ren, cx + qx[c], cy + qy[c], t, l, t / 2, ink);
+            break;
+        }
+        default:                                       /* a cog */
+            ui_rrect(ren, cx - 2.5f * u, cy - 12 * u, 5 * u, 24 * u, 1.5f * u, ink);
+            ui_rrect(ren, cx - 12 * u, cy - 2.5f * u, 24 * u, 5 * u, 1.5f * u, ink);
+            ui_rrect(ren, cx - 9 * u, cy - 9 * u, 18 * u, 18 * u, 9 * u, ink);
+            ui_rrect(ren, cx - 4 * u, cy - 4 * u, 8 * u, 8 * u, 4 * u, btn);
+            break;
+        }
+        ui_hit(bx, by, b, b, it[i].id, it[i].arg);
+        if (hov) {
+            const int tp = (int)(15 * k + 0.5f);
+            const float tw = text_width(it[i].name, tp, 1) + 24 * k, th = 30 * k;
+            ui_rrect(ren, cx - tw / 2, y0 - th - 10 * k, tw, th, 6 * k, (SDL_Color){ 45, 45, 45, 245 });
+            text_draw(ren, it[i].name, (int)cx, (int)(y0 - th - 10 * k + (th - tp * 1.25f) / 2), tp, 1, UI_INK, 1);
+        }
+    }
+    g_ui_hit_window = 0;
+    if (lw > 0 && lh > 0) SDL_RenderSetLogicalSize(ren, lw, lh);
+    SDL_RenderSetScale(ren, sx, sy);
+}
+
 static void ui_overlay(SDL_Renderer *ren, int W, int H)
 {
     g_ui_nhits = 0;
@@ -1202,7 +1286,8 @@ static void ui_overlay(SDL_Renderer *ren, int W, int H)
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
     /* Re-register while painting so hit pads match the drawn buttons. */
     g_ui_nhits = 0;
-    ui_top_chrome_fixed(ren, (SDL_Color){ 21, 24, 30, 200 }, 1);
+    ui_top_chrome_fixed(ren, (SDL_Color){ 45, 45, 45, 220 }, 1);
+    ui_dock(ren);
     SDL_SetRenderDrawBlendMode(ren, old);
 }
 
