@@ -7,6 +7,11 @@
 namespace ams::mitm::applet {
 
     namespace { constinit std::atomic<u64> g_dock_focus_snapshot{0}; }
+    void SetDockSourceEnabled(bool enabled) {
+        const bool previous = g_viewer_dock_source.exchange(enabled, std::memory_order_acq_rel);
+        if (!enabled || !previous) { g_dock_focus_snapshot.store(0, std::memory_order_relaxed); }
+    }
+
     bool DockGameBackground(u64 pid) {
         if (!pid || !g_viewer_dock_source.load(std::memory_order_relaxed)) { return false; }
         const u64 snapshot = g_dock_focus_snapshot.load(std::memory_order_relaxed);
@@ -124,7 +129,9 @@ namespace ams::mitm::applet {
     /* Observe retail focus queries. Only opted-in homebrew gets synthetic
      * docked answers; retail operation/performance/resolution calls forward. */
     Result AmProxyMitm::GetCommonStateGetter(sf::Out<sf::SharedPointer<IAmStateMitm>> out) {
-        if (IsHomebrewApp(m_client_info) && !g_hb_docked.load(std::memory_order_relaxed)) {
+        const bool homebrew = IsHomebrewApp(m_client_info);
+        if ((homebrew && !g_hb_docked.load(std::memory_order_relaxed)) ||
+            (!homebrew && !g_viewer_dock_source.load(std::memory_order_relaxed))) {
             R_THROW(sm::mitm::ResultShouldForwardToSession());
         }
         ::Service getter = {};
@@ -156,6 +163,9 @@ namespace ams::mitm::applet {
 
     /* Observe the game's own query; never consume messages or change focus. */
     Result AmStateMitm::GetCurrentFocusState(sf::Out<u8> out) {
+        if (!g_viewer_dock_source.load(std::memory_order_relaxed)) {
+            R_THROW(sm::mitm::ResultShouldForwardToSession());
+        }
         u8 state = 0;
         R_TRY(serviceDispatchOut(m_forward_service.get(), 9, state));
         out.SetValue(state);

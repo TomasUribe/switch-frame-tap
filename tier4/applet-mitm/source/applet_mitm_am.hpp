@@ -54,6 +54,7 @@ namespace ams::mitm::applet {
 
     /* Explicit LibraryApplet (2) or HOME/sleep (3), exact PID and SFTM viewer. */
     bool DockGameBackground(u64 pid);
+    void SetDockSourceEnabled(bool enabled);
     void RetryAmMitmWhenIdle();
 
     /* v0.7.18: homebrew is told the console is docked (config homebrew_docked) */
