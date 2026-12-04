@@ -571,11 +571,12 @@ static int g_hwdec = 1;
  * The console sends the sound since the last frame as its own packet before
  * each frame (~16 ms, 3 KB). The reader thread queues it on the sound device
  * directly: playback starts once ~40 ms are buffered (and waits for that again
- * after running dry), and if more than ~120 ms pile up the queue is cleared,
- * so the sound cannot drift behind the picture. M mutes. */
+ * after running dry), and sound that arrives with too much already queued is
+ * dropped, so it cannot drift behind the picture. M mutes. */
 static SDL_AudioDeviceID g_adev = 0;
 static int g_a_paused = 1, g_mute = 0;
 static SDL_atomic_t g_volume = { 100 };   /* playback only; UI writes, reader thread reads */
+static SDL_atomic_t g_a_reset = { 0 };    /* v0.7.27 (#129): a new stream session starts the cushion over */
 static volatile long g_a_bytes = 0, g_a_resyncs = 0, g_a_underruns = 0;
 
 static void audio_packet(const uint8_t *d, uint32_t n, uint32_t rate, uint32_t ch)
@@ -586,32 +587,50 @@ static void audio_packet(const uint8_t *d, uint32_t n, uint32_t rate, uint32_t c
     /* v0.7.24 (#95): the cushion grows when the sound keeps running dry - a
      * console whose stream loop takes 90 ms now and then (1080p docked) sends
      * the sound in bursts, and 40 ms ran out about once a second, then the
-     * burst went over 120 ms and was thrown away. Each run-dry adds 20 ms (up
-     * to 160), a minute without one takes 10 back; "too far behind" moves
-     * with it. Steady sound keeps the 40 ms it had. */
-    static Uint32 cushion_ms = 40;
-    static Uint64 last_dry = 0;
+     * burst went over 120 ms and was thrown away. Steady sound keeps the
+     * 40 ms it had.
+     * v0.7.27 (#129): it grew too easily and stayed too long - the first
+     * run-dry counted as a second one, the hitches of a stream's first
+     * seconds added 20 ms each, 150 + 20 went past the cap, and a game's
+     * cushion carried over to every game after it. Now: the first 5 s of a
+     * session never grow it, a run-dry grows it only when the previous one
+     * was 1-30 s before (and at most once in 10 s), it stops at 120, 30 s
+     * without one takes 10 back, a new session starts at 40, and sound more
+     * than 40 ms over the cushion is dropped as it arrives instead of
+     * letting the queue sit up to 80 ms over it. */
+    enum { CUSHION_MIN = 40, CUSHION_MAX = 120, CUSHION_OVER = 40 };
+    static Uint32 cushion_ms = CUSHION_MIN;
+    static Uint64 last_dry = 0, last_grow = 0, session_start = 0;
     const Uint64 now_ms = SDL_GetTicks64();
-    if (cushion_ms > 40 && now_ms - last_dry > 60000) {
+    if (SDL_AtomicSet(&g_a_reset, 0) || !session_start) {
+        if (cushion_ms != CUSHION_MIN)
+            fprintf(stderr, "\naudio: cushion %u ms (new stream session)\n", (unsigned)CUSHION_MIN);
+        cushion_ms = CUSHION_MIN;
+        last_dry = last_grow = 0;
+        session_start = now_ms;
+    }
+    if (cushion_ms > CUSHION_MIN && now_ms - SDL_max(last_dry, last_grow) > 30000) {
         cushion_ms -= 10;
-        last_dry = now_ms;
-        fprintf(stderr, "\naudio: cushion %u ms (a minute without running dry)\n", (unsigned)cushion_ms);
+        last_grow = now_ms;                      /* the next step back is 30 s later */
+        fprintf(stderr, "\naudio: cushion %u ms (30 s without running dry)\n", (unsigned)cushion_ms);
     }
     Uint32 q = SDL_GetQueuedAudioSize(g_adev);
     if (!g_a_paused && q == 0) {               /* ran dry: build the cushion again */
         SDL_PauseAudioDevice(g_adev, 1);
         g_a_paused = 1;
         g_a_underruns++;
-        if (cushion_ms < 160 && now_ms - last_dry < 30000) {
-            cushion_ms += 20;
+        if (now_ms - session_start > 5000 && last_dry && now_ms - last_dry >= 1000 && now_ms - last_dry < 30000
+            && now_ms - last_grow >= 10000 && cushion_ms < CUSHION_MAX) {
+            cushion_ms = SDL_min(cushion_ms + 20, (Uint32)CUSHION_MAX);
+            last_grow = now_ms;
             fprintf(stderr, "\naudio: cushion %u ms (the sound ran dry twice in 30 s)\n", (unsigned)cushion_ms);
         }
         last_dry = now_ms;
     }
-    if (q > bps * (cushion_ms + 80) / 1000) {  /* too far behind the picture: start over */
-        SDL_ClearQueuedAudio(g_adev);
-        q = 0;
+    if (q > bps * (cushion_ms + CUSHION_OVER) / 1000) {   /* too far behind the picture: skip this piece */
         g_a_resyncs++;
+        g_a_bytes += n;
+        return;
     }
     if (volume == 100) {
         SDL_QueueAudio(g_adev, d, n);
@@ -3010,7 +3029,7 @@ static int decoder_main(void *arg)
         if (a->rec) { fwrite(&hdr, 1, sizeof(hdr), a->rec); fwrite(payload, 1, hdr.length, a->rec); }
         if (!(hdr.flags & SFT_FLAG_H264)) { s_undecoded++; continue; }   /* the old raw formats: file replay only */
         if (have_kind && hdr.kind > last_kind + 1) s_lost += hdr.kind - last_kind - 1;
-        if (have_kind && hdr.kind < last_kind) { s_sessions++; fprintf(stderr, "\nnew stream session %ld (the console reattached)\n", (long)s_sessions); }
+        if (have_kind && hdr.kind < last_kind) { s_sessions++; SDL_AtomicSet(&g_a_reset, 1); fprintf(stderr, "\nnew stream session %ld (the console reattached)\n", (long)s_sessions); }
         last_kind = hdr.kind; have_kind = 1;
         if (a->es) fwrite(payload, 1, hdr.length, a->es);
         rec_video(&hdr, payload, t_hdr);
@@ -3920,6 +3939,7 @@ int main(int argc, char **argv)
             /* M86 live mode: a new console session restarts at frame 0 */
             if (have_kind && hdr.kind < last_kind) {
                 sessions++;
+                SDL_AtomicSet(&g_a_reset, 1);
                 fprintf(stderr, "\nnew stream session %ld (the console reattached)\n", sessions);
             }
             last_kind = hdr.kind; have_kind = 1;
