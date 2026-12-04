@@ -1,3 +1,4 @@
+#include "applet_mitm_am.hpp"
 /*
  * applet-mitm - hand-rolled nvdrv access + VIC hardware blit.
  *
@@ -3860,6 +3861,7 @@ namespace ams::mitm::applet {
                     os::SleepThread(TimeSpan::FromMilliSeconds(200));
                 }
                 bool presenting = g_queue_count.load(std::memory_order_relaxed) != q_before;
+                if (have_app && GameIsBackground(pid.value)) { presenting = false; }
                 /* v0.7.14: whose frames they were - the Album in front of a
                  * suspended game presents, the game does not */
                 bool applet_target = false;
@@ -8336,6 +8338,10 @@ namespace ams::mitm::applet {
                 if (g_app_excluded.load(std::memory_order_relaxed)) { why = "this app was excluded"; end = StreamEnd::Disabled; break; }
                 if (g_ui_session_active.load(std::memory_order_relaxed) && g_game_presented_in_ui.load(std::memory_order_relaxed)) { why = "a game is on screen"; end = StreamEnd::GameGone; break; }   /* v0.7.14 */
                 if (g_detach_on_home && !g_ui_session_active.load(std::memory_order_relaxed)) {
+                    if (g_ui_stream_armed && GameIsBackground(g_live_pid.load(std::memory_order_relaxed))) {
+                        LogLine("home: AM background - switching to UI capture");
+                        why = "AM background"; end = StreamEnd::GameGone; break;
+                    }
                     const u64 qt = g_queue_tick.load(std::memory_order_relaxed);
                     if (qt != 0) {
                         const u64 age_ms = armTicksToNs(armGetSystemTick() - qt) / UINT64_C(1000000);
@@ -8892,6 +8898,10 @@ namespace ams::mitm::applet {
                     why = "a game is on screen"; end = StreamEnd::GameGone; break;
                 }
                 if (live && g_detach_on_home && !g_ui_session_active.load(std::memory_order_relaxed)) {
+                    if (g_ui_stream_armed && GameIsBackground(g_live_pid.load(std::memory_order_relaxed))) {
+                        LogLine("home: AM background - switching to UI capture");
+                        why = "AM background"; end = StreamEnd::GameGone; break;
+                    }
                     const u64 qt = g_queue_tick.load(std::memory_order_relaxed);
                     if (qt != 0) {
                         const u64 age_ms = armTicksToNs(armGetSystemTick() - qt) / UINT64_C(1000000);
@@ -9232,7 +9242,7 @@ namespace ams::mitm::applet {
              * until the next stream's first frame is out. */
             if (end == StreamEnd::GameGone || end == StreamEnd::Reconfigure) { LogDefer(true); }
             LogLine("   nvstream: stopped: %s", why);
-            if (end == StreamEnd::ViewerGone) { g_viewer_crop.store(false, std::memory_order_relaxed); g_size_lock.store(0, std::memory_order_relaxed); }   /* v0.7.16: the next viewer says again */
+            if (end == StreamEnd::ViewerGone) { ViewerUsbDisconnected(); g_viewer_crop.store(false, std::memory_order_relaxed); g_size_lock.store(0, std::memory_order_relaxed); }   /* v0.7.16: the next viewer says again */
             if (s.center_frames != 0) {   /* v0.7.16 */
                 LogLine("   nvstream: a centred crop in %u frames (the viewer showed only the middle)", s.center_frames);
             }
