@@ -1,4 +1,3 @@
-#include "applet_mitm_am.hpp"
 /*
  * applet-mitm - hand-rolled nvdrv access + VIC hardware blit.
  *
@@ -30,6 +29,7 @@
  * request = _NV_IOWR(0, 0x01, sizeof) -> 0xC0??0001 with ?? = total size.
  */
 #include "applet_mitm_nv.hpp"
+#include "applet_mitm_am.hpp"
 #include "slot_candidates.hpp"
 #include "applet_mitm_sm.hpp"
 #include "applet_mitm_log.hpp"
