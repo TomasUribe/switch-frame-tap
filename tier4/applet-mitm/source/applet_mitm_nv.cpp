@@ -6762,8 +6762,14 @@ namespace ams::mitm::applet {
                  * Emblem: Three Houses has an unrelated region mapped for 3
                  * and its swapchain's for 2; keeping only the 3 left nothing
                  * to match (black menus, garbage). The matcher picks among
-                 * the rest. */
-                if (!sep_layout && ncand > nslots) {
+                 * the rest.
+                 * v0.7.27 (#130): one object per slot too while dmnt's cheat
+                 * engine reads for us - every candidate is sampled each frame
+                 * until the match (32 reads of 64 B each), and through dmnt:cht
+                 * Stardew Valley's 14-19 candidates took 28-43 ms a frame
+                 * (17-23 fps) and never matched. Its slots were among those the
+                 * display maps. Direct reads keep every candidate as before. */
+                if ((!sep_layout || DbgIsDmnt(dbg)) && ncand > nslots) {
                     u32 kept = 0;
                     for (u32 c = 0; c < ncand; ++c) { if (devc[c] >= 2) { ++kept; } }
                     if (kept >= nslots && kept < ncand) {
