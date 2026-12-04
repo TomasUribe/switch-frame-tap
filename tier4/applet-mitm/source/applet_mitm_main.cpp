@@ -584,9 +584,11 @@ namespace ams {
                     if (g_ballast_mb != 0 && armTicksToNs(armGetSystemTick()) >= static_cast<u64>(g_ballast_delay_s) * UINT64_C(1000000000)) { BallastTake(); }
                     /* v0.7.13: the stacks' high-water marks, 2 and 10 minutes in, then hourly */
                     if (t == 0 && (i == 40 || i == 200 || (i > 200 && i % 1200 == 0))) { mitm::applet::LogStackUse(); }
+                    mitm::applet::RetryAmMitmWhenIdle();
                     LogAppletLimits();
                     mitm::applet::UiProbeStep();   /* v0.7.14 research: off without probe-ui.txt */
                     ScreenFollowStream();
+                    mitm::applet::RefreshViewerFocus();
                 }
                 /* v0.7.15 (#33): no breadcrumb while a stream runs - its SD
                  * writes every 3 s showed as a latency spike in the viewer
@@ -1478,6 +1480,12 @@ namespace ams {
  * usb_session.cpp:250,256-258): PostBufferAsync -> wait CompletionEvent ->
  * eventClear -> GetReportData -> ParseReportData. */
 namespace ams::mitm::applet {
+    namespace { constinit std::atomic<bool> g_usb_viewer_active{false}; }
+    void ViewerUsbDisconnected() { g_usb_viewer_active.store(false, std::memory_order_release); }
+    bool ViewerSessionActive() {
+        return g_stream_enabled.load(std::memory_order_relaxed) &&
+               (NetClientPresent() || (g_usb_viewer_active.load(std::memory_order_acquire) && UsbReady()));
+    }
 
     /* M98: sftap ReloadConfig. A release install only: a test install's arm
      * file is read once at boot, as it always was. The stream thread reads
@@ -1640,6 +1648,7 @@ namespace ams::mitm::applet {
     bool UsbViewerPresent(u32 timeout_ms) {
         /* v0.7: a viewer connected over the network counts, and goes first */
         if (NetClientPresent()) {
+            ViewerUsbDisconnected();
             /* v0.7.17: the status goes over the network too, about once a
              * second - the viewer says why there is no picture, and the silence
              * after a game stops drawing no longer looks like a dead connection
@@ -1658,11 +1667,11 @@ namespace ams::mitm::applet {
             static_cast<void>(ViewerReportPump(ReportLink::Net, 64));   /* v0.7.24: Report a problem */
             return true;
         }
-        if (!UsbReady()) { return false; }
+        if (!UsbReady()) { ViewerUsbDisconnected(); return false; }
         /* v0.4: a webcam's "viewer" is a host that committed a stream */
         if (g_uvc_mode) {
             for (u32 t = 0; !g_uvc_streaming.load(std::memory_order_relaxed); t += 50) {
-                if (t >= timeout_ms) { return false; }
+                if (t >= timeout_ms) { ViewerUsbDisconnected(); return false; }
                 os::SleepThread(TimeSpan::FromMilliSeconds(50));
             }
             /* committed - but after a stall, only once the host reads again */
@@ -1672,17 +1681,17 @@ namespace ams::mitm::applet {
         const u32 h[8] = { 0x52544653u, 2u | (static_cast<u32>(VPadHdrFlag()) << 16), 0, 0, 0, 0, 0, 0 };   /* "SFTR", v2, all else 0: length 0 (v0.7.20: flag 128 - send the controller) */
         std::memcpy(hello, h, sizeof(h));
         u32 urb = 0;
-        if (R_FAILED(usbDsEndpoint_PostBufferAsync(::ams::g_usb_ep_in, hello, sizeof(h), std::addressof(urb)))) { return false; }
+        if (R_FAILED(usbDsEndpoint_PostBufferAsync(::ams::g_usb_ep_in, hello, sizeof(h), std::addressof(urb)))) { ViewerUsbDisconnected(); return false; }
         if (R_FAILED(eventWait(std::addressof(::ams::g_usb_ep_in->CompletionEvent), static_cast<u64>(timeout_ms) * 1000000))) {
             UsbCancelIn();
-            return false;
+            ViewerUsbDisconnected(); return false;
         }
         eventClear(std::addressof(::ams::g_usb_ep_in->CompletionEvent));
         UsbDsReportData report = {};
         u32 transferred = 0;
-        if (R_FAILED(usbDsEndpoint_GetReportData(::ams::g_usb_ep_in, std::addressof(report)))) { return false; }
-        if (R_FAILED(usbDsParseReportData(std::addressof(report), urb, nullptr, std::addressof(transferred)))) { return false; }
-        if (transferred != sizeof(h)) { return false; }
+        if (R_FAILED(usbDsEndpoint_GetReportData(::ams::g_usb_ep_in, std::addressof(report)))) { ViewerUsbDisconnected(); return false; }
+        if (R_FAILED(usbDsParseReportData(std::addressof(report), urb, nullptr, std::addressof(transferred)))) { ViewerUsbDisconnected(); return false; }
+        if (transferred != sizeof(h)) { ViewerUsbDisconnected(); return false; }
         /* v0.7.20 (#46): at Full Speed a stream's first send timed out and the
          * viewer reconnected forever - it is told why instead, and no stream
          * starts (this runs only while waiting for a viewer, not per frame) */
@@ -1690,10 +1699,11 @@ namespace ams::mitm::applet {
             static bool said = false;
             if (!said) { said = true; LogLine("usb: the viewer is on a Full Speed link (USB 1.1, 12 Mbps) - too slow to stream; it is told so"); }
             UsbSendStatus(ViewerReason_UsbSlow);
-            return false;
+            ViewerUsbDisconnected(); return false;
         }
         if (const u32 r = g_viewer_reason.load(std::memory_order_relaxed); r != ViewerReason_None) { UsbSendStatus(r); }
         static_cast<void>(ViewerReportPump(ReportLink::UsbIdle, 64));   /* v0.7.24: Report a problem */
+        g_usb_viewer_active.store(true, std::memory_order_release);
         return true;
     }
 
@@ -1754,27 +1764,28 @@ namespace ams::mitm::applet {
         if (g_tx_net.load(std::memory_order_relaxed)) {
             if (NetWaitAsync(out_sent)) { return true; }
             NetDropClient("the connection dropped");
-            return false;
+            ViewerUsbDisconnected(); return false;
         }
-        if (::ams::g_usb_ep_in == nullptr) { return false; }
+        if (::ams::g_usb_ep_in == nullptr) { ViewerUsbDisconnected(); return false; }
 
         ::Result rc = eventWait(std::addressof(::ams::g_usb_ep_in->CompletionEvent), ::ams::UsbTimeoutNs);
         if (R_FAILED(rc)) {
             LogLine("   usb: async completion timed out rc=0x%x (host not draining?) - cancelled", rc);
             UsbCancelIn();
-            return false;
+            ViewerUsbDisconnected(); return false;
         }
         eventClear(std::addressof(::ams::g_usb_ep_in->CompletionEvent));
 
         UsbDsReportData report = {};
         rc = usbDsEndpoint_GetReportData(::ams::g_usb_ep_in, std::addressof(report));
-        if (R_FAILED(rc)) { LogLine("   usb: async GetReportData rc=0x%x", rc); return false; }
+        if (R_FAILED(rc)) { LogLine("   usb: async GetReportData rc=0x%x", rc); ViewerUsbDisconnected(); return false; }
 
         u32 transferred = 0;
         rc = usbDsParseReportData(std::addressof(report), urb, nullptr, std::addressof(transferred));
-        if (R_FAILED(rc)) { LogLine("   usb: async ParseReportData rc=0x%x", rc); return false; }
+        if (R_FAILED(rc)) { LogLine("   usb: async ParseReportData rc=0x%x", rc); ViewerUsbDisconnected(); return false; }
 
         if (out_sent != nullptr) { *out_sent = transferred; }
+        g_usb_viewer_active.store(transferred > 0, std::memory_order_release);
         return transferred > 0;
     }
 
@@ -1813,6 +1824,7 @@ namespace ams::mitm::applet {
                     case vm::Kind::Lock:   ViewerLockSize(true); break;
                     case vm::Kind::Unlock: ViewerLockSize(false); break;
                     case vm::Kind::Bye:
+                        ViewerUsbDisconnected();
                         g_viewer_crop.store(false, std::memory_order_relaxed);
                         ViewerLockSize(false);
                         VPadRelease("the viewer closed");
