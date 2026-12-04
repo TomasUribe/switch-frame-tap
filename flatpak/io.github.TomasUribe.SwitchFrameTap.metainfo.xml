@@ -45,6 +45,13 @@
   <content_rating type="oars-1.1"/>
   
   <releases>
+    <release version="0.7.26" date="2026-12-03">
+      <description>
+        <ul>
+          <li>A redesigned viewer: a new look and font, a home screen that shows the Switch and the next step (with its network address), Settings in categories, a dock over the game, a see-through stats overlay, and clearer notices.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.7.25" date="2026-12-03">
       <description>
         <ul>
