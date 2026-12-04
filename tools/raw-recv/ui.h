@@ -98,8 +98,10 @@ static void ui_row(int id, int arg, float y, float h)
     }
 }
 
+static int g_set_side;                     /* v0.7.26: defined with the Settings categories */
 static int ui_focused(int id, int arg)
 {
+    if (g_set_side && g_ui_open && g_ui_page != 1) return 0;   /* the keys are on the category list */
     return g_ui_kbd && g_ui_focus < g_ui_nrows && g_ui_rows[g_ui_focus].id == id && g_ui_rows[g_ui_focus].arg == arg;
 }
 
@@ -428,8 +430,9 @@ static int ui_chrome_layout(int ow, float *xs, int *ids, float *out_d, float *ou
     if (g_orient_btn) {
         ids[n] = H_ORIENT; xs[n] = right - d; n++; right -= d + gap;
     }
-    ids[n] = H_SETTINGS; xs[n] = right - d; n++;
-    ids[n] = H_PADMENU;  xs[n] = margin; n++;       /* top left, the mirror of the gear */
+    /* v0.7.26: no settings or controller buttons here - the home screen and
+     * the dock over the game have them */
+    (void)right;
     *out_d = d; *out_y = y;
     return n;
 }
@@ -590,6 +593,7 @@ static const char *const ui_hud_names[HUD_MODES] = { "Off", "FPS", "Graphs", "Fu
 /* v0.7.26: Settings in categories - a list on the left, one category's
  * rows on the right (PgUp / PgDn move between them) */
 static int g_set_cat = 0;
+static int g_set_side = 1;                 /* the keys are on the category list (not the rows) */
 static const char *const g_set_cats[] = { "Connection", "Display", "Picture", "Sound", "Controller", "Dock and recording", "Help and updates" };
 #define SET_NCATS 7
 static int ui_cat_on(int c) { return g_set_cat == c; }
@@ -607,6 +611,11 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
             const float h = ui_d(48);
             const int sel = c == g_set_cat, hov = ui_in(x0 + ui_d(12), cy, sbw - ui_d(24), h);
             if (sel || hov) ui_rrect(ren, x0 + ui_d(12), cy, sbw - ui_d(24), h, ui_d(6), sel ? UI_SURF : (SDL_Color){ 52, 52, 52, 255 });
+            if (sel && g_set_side && g_ui_kbd) {   /* the keys are here */
+                ui_rrect(ren, x0 + ui_d(8), cy - ui_d(4), sbw - ui_d(16), h + ui_d(8), ui_d(9), UI_ACC);
+                ui_rrect(ren, x0 + ui_d(11), cy - ui_d(1), sbw - ui_d(22), h + ui_d(2), ui_d(7), UI_BG);
+                ui_rrect(ren, x0 + ui_d(12), cy, sbw - ui_d(24), h, ui_d(6), UI_SURF);
+            }
             if (sel) ui_rrect(ren, x0 + ui_d(16), cy + ui_d(10), ui_d(5), h - ui_d(20), ui_d(2.5f), UI_ACC);
             text_draw(ren, g_set_cats[c], (int)(x0 + ui_d(32)), (int)(cy + (h - ui_px(17) * 1.25f) / 2), ui_px(17), 1, sel ? UI_ACC : UI_INK, 0);
             ui_hit(x0 + ui_d(12), cy, sbw - ui_d(24), h, H_SETCAT, c);
@@ -1173,6 +1182,8 @@ static void ui_pointer_active(void)
 }
 
 /* Hover chrome (Settings + borderless window buttons) and the drawer, over the picture */
+static void ui_cog(SDL_Renderer *ren, float cx, float cy, float r, SDL_Color c, SDL_Color hole);   /* v0.7.26, below */
+
 /* v0.7.26: the dock over the game - round buttons on a charcoal capsule at
  * the bottom, shown with the corner buttons while the pointer moves: Record,
  * Sound, Controller, Fullscreen, Settings; the one under the pointer gets the
@@ -1194,7 +1205,7 @@ static void ui_dock(SDL_Renderer *ren)
     const float b = 56 * k, gap = 14 * k, padx = 16 * k, pady = 12 * k;
     const float w = n * b + (n - 1) * gap + 2 * padx, h = b + 2 * pady;
     const float x0 = ((float)ow - w) * 0.5f, y0 = (float)oh - h - 24 * k;
-    ui_rrect(ren, x0, y0, w, h, h / 2, (SDL_Color){ 45, 45, 45, 235 });
+    ui_rrect(ren, x0, y0, w, h, h / 2, (SDL_Color){ 45, 45, 45, 170 });
     const int rec = rec_active();
     struct { int id, arg; const char *name; } it[5] = {
         { H_REC, 0, rec ? "Stop recording" : "Record" },
@@ -1203,7 +1214,7 @@ static void ui_dock(SDL_Renderer *ren)
         { H_FULL, 0, "Fullscreen" },
         { H_SETTINGS, 0, "Settings" },
     };
-    const SDL_Color ink = UI_INK, btn = { 60, 60, 60, 255 }, cut = { 60, 60, 60, 255 };
+    const SDL_Color ink = UI_INK, btn = { 70, 70, 70, 200 }, cut = { 70, 70, 70, 255 };
     g_ui_hit_window = 1;
     for (int i = 0; i < n; i++) {
         const float bx = x0 + padx + i * (b + gap), by = y0 + pady, cx = bx + b / 2, cy = by + b / 2, u = b / 56;
@@ -1238,10 +1249,7 @@ static void ui_dock(SDL_Renderer *ren)
             break;
         }
         default:                                       /* a cog */
-            ui_rrect(ren, cx - 2.5f * u, cy - 12 * u, 5 * u, 24 * u, 1.5f * u, ink);
-            ui_rrect(ren, cx - 12 * u, cy - 2.5f * u, 24 * u, 5 * u, 1.5f * u, ink);
-            ui_rrect(ren, cx - 9 * u, cy - 9 * u, 18 * u, 18 * u, 9 * u, ink);
-            ui_rrect(ren, cx - 4 * u, cy - 4 * u, 8 * u, 8 * u, 4 * u, btn);
+            ui_cog(ren, cx, cy, 13 * u, ink, btn);
             break;
         }
         ui_hit(bx, by, b, b, it[i].id, it[i].arg);
@@ -1302,6 +1310,30 @@ static void ui_overlay(SDL_Renderer *ren, int W, int H)
  * PC's), quick actions on the right, keyboard hints in the footer. Laid out
  * on a 1280x720 design, scaled to the window. */
 static int g_home_help = 0;                /* "How to connect" unfolded */
+
+/* v0.7.26: a cog - eight teeth around a ring, a hole in the middle - as one
+ * filled outline (r: the teeth's outer radius) */
+static void ui_cog(SDL_Renderer *ren, float cx, float cy, float r, SDL_Color c, SDL_Color hole)
+{
+    SDL_Vertex v[1 + 32];
+    int idx[32 * 3];
+    const float ri = r * 0.74f, pi = 3.14159265f;
+    v[0].position.x = cx; v[0].position.y = cy;
+    for (int t = 0; t < 8; t++) {
+        const float a = 2 * pi * t / 8, half = 0.20f, halfi = 0.30f;
+        const float ang[4] = { a - halfi, a - half, a + half, a + halfi };
+        const float rad[4] = { ri, r, r, ri };
+        for (int j = 0; j < 4; j++) {
+            SDL_Vertex *p = &v[1 + t * 4 + j];
+            p->position.x = cx + rad[j] * sinf(ang[j]);
+            p->position.y = cy - rad[j] * cosf(ang[j]);
+        }
+    }
+    for (int i = 0; i < 33; i++) { v[i].color = c; v[i].tex_coord.x = v[i].tex_coord.y = 0; }
+    for (int i = 0; i < 32; i++) { idx[i * 3] = 0; idx[i * 3 + 1] = 1 + i; idx[i * 3 + 2] = 1 + (i + 1) % 32; }
+    SDL_RenderGeometry(ren, NULL, v, 33, idx, 32 * 3);
+    ui_rrect(ren, cx - r * 0.36f, cy - r * 0.36f, r * 0.72f, r * 0.72f, r * 0.36f, hole);
+}
 
 /* a handheld console with two side controllers, drawn from rounded shapes
  * (no artwork): w wide, w * 0.44 tall */
@@ -1584,13 +1616,8 @@ static void menu_draw(SDL_Renderer *ren)
                     ui_rrect(ren, X(gx + 13.75f), Y(gy + 17.25f), L(2.5f), L(6), L(1), t);
                     ui_rrect(ren, X(gx + 24), Y(gy + 17), L(3.5f), L(3.5f), L(1.75f), t);
                     ui_rrect(ren, X(gx + 27), Y(gy + 20.5f), L(3.5f), L(3.5f), L(1.75f), t);
-                } else if (qa[i].id == H_SETTINGS) {       /* a cog: teeth, ring, hole */
-                    for (int k2 = 0; k2 < 2; k2++) {
-                        ui_rrect(ren, X(gx + 17.5f), Y(gy + 8), L(5), L(24), L(1.5f), UI_INK);
-                        ui_rrect(ren, X(gx + 8), Y(gy + 17.5f), L(24), L(5), L(1.5f), UI_INK);
-                    }
-                    ui_rrect(ren, X(gx + 11), Y(gy + 11), L(18), L(18), L(9), UI_INK);
-                    ui_rrect(ren, X(gx + 16), Y(gy + 16), L(8), L(8), L(4), t);
+                } else if (qa[i].id == H_SETTINGS) {       /* a cog */
+                    ui_cog(ren, X(gx + 20), Y(gy + 20), L(12), UI_INK, t);
                 } else {                                   /* a page with lines */
                     ui_rrect(ren, X(gx + 11), Y(gy + 8), L(18), L(24), L(3), UI_INK);
                     for (int b = 0; b < 3; b++) ui_rrect(ren, X(gx + 14), Y(gy + 14 + b * 5), L(b == 2 ? 8 : 12), L(2), L(1), t);
@@ -1690,6 +1717,7 @@ static void ui_page(int page)
 
 static void ui_open(int open)
 {
+    if (open && !g_ui_open) g_set_side = 1;   /* v0.7.26: Settings opens on its category list */
     g_ui_open = open;
     g_ui_drag = 0;
     g_pcap_dev = 0;
@@ -1912,15 +1940,16 @@ static int ui_event(SDL_Window *win, SDL_Renderer *ren, const SDL_Event *e)
             case H_SUPPORT: SDL_OpenURL("https://buymeacoffee.com/papux200"); break;
 #ifdef _WIN32
             case H_DRIVER: drv_start(); break;
-            case H_HELP: g_home_help = !g_home_help; break;
-            case H_SETCAT: g_set_cat = h->arg; g_ui_scroll = 0; g_ui_focus = 0; break;   /* v0.7.26 */   /* v0.7.26: the home screen's steps */
-            case H_RECDIR: {                                    /* v0.7.26: open the recordings folder */
+#endif
+            /* v0.7.26 (outside the _WIN32 block above - on Linux they did nothing) */
+            case H_HELP: g_home_help = !g_home_help; break;                                  /* the home screen's steps */
+            case H_SETCAT: g_set_cat = h->arg; g_ui_scroll = 0; g_ui_focus = 0; g_set_side = 0; break;   /* a Settings category */
+            case H_RECDIR: {                                                                  /* the recordings folder */
                 char url[1200];
                 snprintf(url, sizeof(url), "file://%s", rec_dir_for_menu());
                 if (rec_dir_for_menu()[0]) SDL_OpenURL(url);
                 break;
             }
-#endif
             case H_UPD: act_update(); break;
             case H_REPORT: report_start(); break;
             case H_UPD_BETA: g_upd_betas = !g_upd_betas; prefs_save(); if (upd_state() == UPD_LATEST || upd_state() == UPD_FOUND) upd_check(); break;
@@ -1947,6 +1976,22 @@ static int ui_event(SDL_Window *win, SDL_Renderer *ren, const SDL_Event *e)
         return 1;
     }
     if (!g_ui_open) return 0;
+    /* v0.7.26: Settings - the keys start on the category list: Up/Down pick a
+     * category, Right / Enter / Tab go to its rows; Tab, or Up past the first
+     * row, comes back */
+    if (g_ui_page != 1) {
+        if (g_set_side) {
+            switch (k) {
+            case SDLK_UP: g_set_cat = (g_set_cat + SET_NCATS - 1) % SET_NCATS; g_ui_focus = 0; g_ui_scroll = 0; g_ui_kbd = 1; return 1;
+            case SDLK_DOWN: g_set_cat = (g_set_cat + 1) % SET_NCATS; g_ui_focus = 0; g_ui_scroll = 0; g_ui_kbd = 1; return 1;
+            case SDLK_RIGHT: case SDLK_RETURN: case SDLK_KP_ENTER: case SDLK_TAB: case SDLK_SPACE:
+                g_set_side = 0; g_ui_focus = 0; g_ui_kbd = 1; g_ui_scroll_to = 0; return 1;
+            default: break;
+            }
+        } else if (k == SDLK_TAB || (k == SDLK_UP && g_ui_kbd && g_ui_focus == 0)) {
+            g_set_side = 1; g_ui_kbd = 1; return 1;
+        }
+    }
     if (g_ui_nrows == 0) return 1;
     if (g_ui_focus >= g_ui_nrows) g_ui_focus = g_ui_nrows - 1;
     switch (k) {

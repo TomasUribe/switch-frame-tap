@@ -110,8 +110,8 @@ static const SDL_Color hud_warn  = { 255, 194, 61, 255 };
 static const SDL_Color hud_bad   = { 229, 72, 61, 255 };
 static const SDL_Color hud_blue  = { 58, 210, 230, 255 };
 static const SDL_Color hud_blue2 = { 155, 235, 245, 255 };
-static const SDL_Color hud_panel = { 45, 45, 45, 240 };
-static const SDL_Color hud_card  = { 56, 56, 56, 255 };
+static const SDL_Color hud_panel = { 45, 45, 45, 165 };
+static const SDL_Color hud_card  = { 70, 70, 70, 120 };
 
 static void hud_text(SDL_Renderer *ren, const char *s, int x, int y, int px, int bold, SDL_Color c, int align)
 {
@@ -281,7 +281,7 @@ static void hud_draw(SDL_Renderer *ren, int W, int H, const char *conn, const ch
     const float k = (float)H / 720.0f;
     SDL_RenderSetScale(ren, sx * k, sy * k);
     const int w720 = (int)(W / k);
-    const int ix = 10 + (int)(ui_left_inset720(ren, W, H) + 0.5f);       /* right of the top-left button */
+    const int ix = 8 + (int)(ui_left_inset720(ren, W, H) + 0.5f);        /* v0.7.26: in the corner (no button there now) */
 
     const Uint64 now = SDL_GetPerformanceCounter();
     const double since_toast = (double)(now - g_hud_toast) / (double)SDL_GetPerformanceFrequency();
@@ -293,13 +293,13 @@ static void hud_draw(SDL_Renderer *ren, int W, int H, const char *conn, const ch
     if (g_hud == HUD_FPS) {
         snprintf(t, sizeof(t), "%.1f", g_hs.have ? g_hs.fps : 0.0);
         const int tw = text_width(t, 20, 1), uw = text_width("fps", 14, 1);
-        ui_rrect(ren, ix, 12, tw + uw + 48, 40, 20, hud_panel);
-        ui_rrect(ren, ix + 14, 27, 10, 10, 5, fc);
-        text_draw(ren, t, ix + 32, 20, 20, 1, hud_ink, 0);
-        text_draw(ren, "fps", ix + 36 + tw, 25, 14, 1, (SDL_Color){ 207, 207, 207, 255 }, 0);
+        ui_rrect(ren, ix, 8, tw + uw + 48, 40, 20, hud_panel);
+        ui_rrect(ren, ix + 14, 23, 10, 10, 5, fc);
+        text_draw(ren, t, ix + 32, 16, 20, 1, hud_ink, 0);
+        text_draw(ren, "fps", ix + 36 + tw, 21, 14, 1, (SDL_Color){ 207, 207, 207, 255 }, 0);
     } else if (g_hud == HUD_GRAPHS || g_hud == HUD_FULL) {
         const int full = g_hud == HUD_FULL;
-        const int px = ix, py = 12, pw = full ? 452 : 392;
+        const int px = ix, py = 8, pw = full ? 452 : 392;
         const int ph = full ? 600 : 314;
         ui_rrect(ren, px, py, pw, ph, 14, hud_panel);
         /* three numbers: frames, delay, bitrate */
