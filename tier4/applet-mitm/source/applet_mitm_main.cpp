@@ -433,26 +433,23 @@ namespace ams {
         void ScreenFollowStream() {
             static bool dark = false, lbl_ok = false;
             static u32 reassert = 0;
-            /* and the game is drawing: HOME with detach_on_home = 0 keeps the
-             * session, but the screen should come back for the HOME menu.
-             * v0.7.17: 2.5 s without a frame, not 1 - since v0.7.16 a session
-             * outlives a game's short pauses, and Final Fantasy Resonance's
-             * battle transitions (just over 1 s) flashed the screen on and off
-             * (#20) */
-            const u64 qt = mitm::applet::g_queue_tick.load(std::memory_order_relaxed);
-            const bool drawing = qt != 0 && armTicksToNs(armGetSystemTick() - qt) < UINT64_C(2500000000);
-            /* v0.7.25 (PR #126, VLPLAY-Games): and dark between two sessions -
-             * a game -> HOME handoff or a restart for a new picture size ended
-             * one session and lit the screen before the next one started.
-             * Only for 4 s: a viewer closed with the cable still in leaves USB
-             * configured, and the screen must come back then. */
-            static u64 s_streamed_ns = 0;
+            /* A receiver session survives a HOME/game capture handoff.
+             * Confirmed USB reads establish it; goodbye, read failure or
+             * cable loss ends it. TCP uses its existing connection lifecycle.
+             * Legacy/UVC behavior retains the original bounded grace. */
             const u64 now_ns = armTicksToNs(armGetSystemTick());
             const bool streaming = mitm::applet::g_streaming_now.load(std::memory_order_relaxed);
+            const u64 qt = mitm::applet::g_queue_tick.load(std::memory_order_relaxed);
+            const bool drawing = qt != 0 && armTicksToNs(armGetSystemTick() - qt) < UINT64_C(2500000000);
+            static u64 s_streamed_ns = 0;
             if (streaming) { s_streamed_ns = now_ns; }
             const bool handoff = dark && !streaming && s_streamed_ns != 0 && now_ns - s_streamed_ns < UINT64_C(4000000000) &&
                                  mitm::applet::g_stream_enabled.load(std::memory_order_relaxed);
-            const bool want = g_screen_off.load(std::memory_order_relaxed) && ((drawing && streaming) || handoff);
+            const bool active = mitm::applet::ViewerSessionActive();
+            const bool session_policy = mitm::applet::g_ui_stream_armed && !mitm::applet::g_uvc_mode;
+            const bool keep_dark = session_policy && active ? (dark || streaming) : ((drawing && streaming) || handoff);
+            const bool want = g_screen_off.load(std::memory_order_relaxed) &&
+                              (session_policy && !active ? false : keep_dark);
             /* v0.7.26 (#113): lbl only once the screen should go dark, and again
              * every 5 s while it is unavailable. It was opened at boot, once:
              * with screen off unused it held one of lbl's few sessions for good,
