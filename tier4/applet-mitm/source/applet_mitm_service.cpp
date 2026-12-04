@@ -5,6 +5,7 @@
 #include "applet_mitm_log.hpp"
 #include "applet_mitm_gbuf.hpp"
 #include "applet_mitm_nv.hpp"
+#include "applet_mitm_am.hpp"
 #include "applet_mitm_control.hpp"
 #include "applet_mitm_uibinder.hpp"
 #include <atomic>
@@ -331,7 +332,7 @@ namespace ams::mitm::applet {
             if (album) { g_applet_target_pid.store(ci.process_id.value, std::memory_order_relaxed); }
             else if (ci.process_id.value == g_app_pid.load(std::memory_order_relaxed)) { g_app_present_tick.store(armGetSystemTick(), std::memory_order_relaxed); }
             if (g_ui_session_active.load(std::memory_order_relaxed)) {
-                g_game_presented_in_ui.store(true, std::memory_order_relaxed);
+                if (!DockGameBackground(ci.process_id.value)) { g_game_presented_in_ui.store(true, std::memory_order_relaxed); }
             } else {
                 g_present_pid.store(ci.process_id.value, std::memory_order_relaxed);
                 RecordPresent(qs, have_fence, fn, fv, xf, crop);
