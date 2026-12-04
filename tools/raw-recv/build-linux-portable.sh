@@ -127,6 +127,7 @@ cp "$OUT/switch-frame-tap-viewer" "$HERE/70-switch-frame-tap.rules" "$HERE/switc
 cp "$REPO/LICENSE" "$P/licenses/switch-frame-tap-GPL-2.0.txt"
 cp "$REPO/third_party/fsr1/license.txt" "$P/licenses/AMD-FidelityFX-FSR1-MIT.txt"; cp "$REPO/third_party/nis/licence.txt" "$P/licenses/NVIDIA-Image-Scaling-MIT.txt"   # v0.7.11: the upscalers' shaders
 cp "$FF/COPYING.LGPLv2.1" "$P/licenses/FFmpeg-LGPL-2.1.txt"
+cp "$REPO/third_party/nunito/OFL.txt" "$P/licenses/Nunito-OFL-1.1.txt"   # v0.7.26: the menus' font
 cp "$SDL/LICENSE.txt" "$P/licenses/SDL2-zlib.txt"
 cp /usr/share/doc/libusb-1.0-0/copyright "$P/licenses/libusb-LGPL-2.1.txt" 2>/dev/null || true
 cat > "$P/install.sh" <<'SH'

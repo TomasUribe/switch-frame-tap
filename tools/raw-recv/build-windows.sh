@@ -91,7 +91,7 @@ cp "$REPO/LICENSE" "$PKG/licenses/switch-frame-tap-GPL-2.0.txt"
 cp "$REPO/third_party/fsr1/license.txt" "$PKG/licenses/AMD-FidelityFX-FSR1-MIT.txt"; cp "$REPO/third_party/nis/licence.txt" "$PKG/licenses/NVIDIA-Image-Scaling-MIT.txt"   # v0.7.11: the upscalers' shaders
 cp "$W/sdl2/LICENSE.txt" "$PKG/licenses/SDL2-zlib.txt"
 if [ ${#FF_DLLS[@]} -gt 0 ]; then cp "$W/ffmpeg/LICENSE.txt" "$PKG/licenses/FFmpeg-LGPL.txt"; else cp "$MIN/COPYING.LGPLv2.1" "$PKG/licenses/FFmpeg-LGPL-2.1.txt"; fi
-cp /usr/share/doc/fonts-dejavu-core/copyright "$PKG/licenses/DejaVu-fonts.txt"
+cp "$REPO/third_party/nunito/OFL.txt" "$PKG/licenses/Nunito-OFL-1.1.txt"   # v0.7.26: the menus' font
 cp /usr/share/common-licenses/LGPL-2.1 "$PKG/licenses/libusb-LGPL-2.1.txt"
 if [ ${#FF_DLLS[@]} -gt 0 ]; then
 FF_NOTE="  avcodec-62.dll,
@@ -118,9 +118,8 @@ It ships these libraries, unmodified, as DLLs:
 
 $FF_NOTE
 
-The menu's text is drawn from DejaVu Sans and DejaVu Sans Bold glyphs built
-into SwitchFrameTap.exe (Bitstream Vera licence, DejaVu changes public domain;
-DejaVu-fonts.txt).
+The menus' text is drawn from Nunito glyphs built into SwitchFrameTap.exe
+(SIL Open Font License 1.1; Nunito-OFL-1.1.txt).
 TXT
 cat > "$PKG/README-WINDOWS.txt" <<'TXT'
 Switch Frame Tap - Windows viewer
