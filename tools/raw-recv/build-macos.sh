@@ -112,9 +112,14 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>LSMinimumSystemVersion</key><string>${MINOS:-11.0}</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>Switch Frame Tap connects to your Nintendo Switch on the local network.</string>
 </dict>
 </plist>
 PLIST
+# macOS 15+: the Local Network grant is tied to the app's signature. Ad-hoc
+# signing (not notarization) makes the permission prompt appear and keeps the
+# grant across launches; unsigned, the viewer's scans never leave the machine.
+codesign --force --deep -s - "$APP"
 mkdir -p "$OUT/licenses"
 cp "$REPO/LICENSE" "$OUT/licenses/switch-frame-tap-GPL-2.0.txt"
 cp "$REPO/third_party/fsr1/license.txt" "$OUT/licenses/AMD-FidelityFX-FSR1-MIT.txt"; cp "$REPO/third_party/nis/licence.txt" "$OUT/licenses/NVIDIA-Image-Scaling-MIT.txt"   # v0.7.11: the upscalers' shaders
