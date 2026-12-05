@@ -86,6 +86,9 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <iphlpapi.h>
+#include <wchar.h>
+#include <wctype.h>
 #include <shellapi.h>          /* dock mode: the notification-area icon */
 #include <libusb.h>
 #define SDL_MAIN_HANDLED
@@ -101,6 +104,8 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #endif
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_syswm.h>
@@ -1070,9 +1075,104 @@ static sock_t connect_any(const uint32_t *ips, int n, int port, int ms, uint32_t
     return won;
 }
 
-/* this PC's address on the LAN (the interface a packet to the internet
- * would leave by - nothing is sent) */
-static uint32_t local_ip(void)
+/* A VPN's TUN device is often the default route (Clash, Surge, Tailscale),
+ * so the kernel picks the tunnel's address for 8.8.8.8 and the finder scans
+ * the wrong subnet. Enumerate the real interfaces first; the old trick is
+ * still the last resort. */
+#ifndef _WIN32
+static int iface_skipped(const char *name)
+{
+    static const char *const skip[] = { "utun", "tun", "tap", "ppp", "ipsec",
+                                        "gif", "stf", "awdl", "llw", "anpi" };
+    for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++)
+        if (!strncmp(name, skip[i], strlen(skip[i]))) return 1;
+    return 0;
+}
+#else
+static int wcontains_ci(const WCHAR *s, const WCHAR *word)
+{
+    if (!s) return 0;
+    const size_t wl = wcslen(word);
+    for (; *s; s++) {
+        size_t i = 0;
+        while (i < wl && s[i] && towlower(s[i]) == towlower(word[i])) i++;
+        if (i == wl) return 1;
+    }
+    return 0;
+}
+
+/* Wintun reports itself as Ethernet, so the description is what tells a
+ * VPN's adapter from the LAN's */
+static int adapter_skipped(const IP_ADAPTER_ADDRESSES *a)
+{
+    if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->IfType == IF_TYPE_TUNNEL) return 1;
+    static const WCHAR *const bad[] = { L"tunnel", L"wintun", L"tap-", L"wireguard",
+                                        L"tailscale", L"vpn", L"clash", L"mihomo",
+                                        L"sing-box" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        if (wcontains_ci(a->Description, bad[i]) || wcontains_ci(a->FriendlyName, bad[i])) return 1;
+    return 0;
+}
+#endif
+
+/* a real LAN address, not link-local or a benchmark/TUN range */
+static int ip_is_lan(uint32_t ip)
+{
+    const uint32_t h = ntohl(ip);
+    return (h & 0xFFFF0000u) != 0xA9FE0000u &&   /* 169.254.0.0/16 */
+           (h & 0xFFFF0000u) != 0xC6120000u;     /* 198.18.0.0/15 */
+}
+
+/* this PC's IPv4 addresses. lan_only skips loopback, point-to-point and VPN
+ * tunnels, and the 169.254/16 and 198.18.0.0/15 ranges. */
+static int enum_ips(uint32_t *out, int cap, int lan_only)
+{
+    int n = 0;
+#ifndef _WIN32
+    struct ifaddrs *ifs = NULL;
+    if (getifaddrs(&ifs) != 0) return 0;
+    for (struct ifaddrs *p = ifs; p && n < cap; p = p->ifa_next) {
+        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+        if (lan_only) {
+            if (!(p->ifa_flags & IFF_UP) || (p->ifa_flags & IFF_LOOPBACK)) continue;
+            if (p->ifa_flags & IFF_POINTOPOINT) continue;
+            if (iface_skipped(p->ifa_name)) continue;
+        }
+        const uint32_t ip = ((struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr;
+        if (lan_only && !ip_is_lan(ip)) continue;
+        out[n++] = ip;
+    }
+    freeifaddrs(ifs);
+#else
+    ULONG size = 16 * 1024;
+    IP_ADAPTER_ADDRESSES *buf = NULL;
+    for (int i = 0; i < 3; i++) {
+        buf = malloc(size);
+        if (!buf) return 0;
+        const ULONG r = GetAdaptersAddresses(AF_INET,
+            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+            NULL, buf, &size);
+        if (r == NO_ERROR) break;
+        free(buf); buf = NULL;
+        if (r != ERROR_BUFFER_OVERFLOW) return 0;
+    }
+    if (!buf) return 0;
+    for (IP_ADAPTER_ADDRESSES *a = buf; a && n < cap; a = a->Next) {
+        if (lan_only && (a->OperStatus != IfOperStatusUp || adapter_skipped(a))) continue;
+        for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u && n < cap; u = u->Next) {
+            if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
+            const uint32_t ip = ((struct sockaddr_in *)u->Address.lpSockaddr)->sin_addr.s_addr;
+            if (lan_only && !ip_is_lan(ip)) continue;
+            out[n++] = ip;
+        }
+    }
+    free(buf);
+#endif
+    return n;
+}
+
+/* the address a packet to the internet would leave by - nothing is sent */
+static uint32_t route_ip(void)
 {
     sock_t s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s == SOCK_BAD) return 0;
@@ -1088,6 +1188,27 @@ static uint32_t local_ip(void)
     }
     sock_close(s);
     return ip;
+}
+
+/* this PC's address on the LAN: the default route's when that is a real
+ * interface, otherwise the first real one */
+static uint32_t local_ip(void)
+{
+    uint32_t ips[16];
+    const int n = enum_ips(ips, 16, 1);
+    const uint32_t route = route_ip();
+    for (int i = 0; i < n; i++) if (ips[i] == route) return route;
+    return n ? ips[0] : route;
+}
+
+/* is this address one of this PC's own? A TUN's gateway must never be used
+ * as "the Switch": connecting to it succeeds locally and hangs the viewer. */
+static int ip_is_local(uint32_t ip)
+{
+    uint32_t ips[16];
+    const int n = enum_ips(ips, 16, 0);
+    for (int i = 0; i < n; i++) if (ips[i] == ip) return 1;
+    return 0;
 }
 
 /* the finder thread: the last address, then the subnet; a connection it
@@ -1162,7 +1283,7 @@ static int finder_main(void *arg)
         }
         if (g_last_ip[0]) {
             struct in_addr ia;
-            if (inet_pton(AF_INET, g_last_ip, &ia) == 1) {
+            if (inet_pton(AF_INET, g_last_ip, &ia) == 1 && !ip_is_local(ia.s_addr)) {
                 uint32_t ip = ia.s_addr, w = 0;
                 snprintf(g_net_status, sizeof(g_net_status), "Trying %s (the last address)...", g_last_ip);
                 sock_t s = connect_any(&ip, 1, NET_PORT, 700, &w);
