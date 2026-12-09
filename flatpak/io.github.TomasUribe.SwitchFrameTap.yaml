@@ -13,6 +13,7 @@ finish-args:
   - --device=usb
   - --device=input   # v0.7.20: gamepads that play the Switch (evdev / hidraw)
   - --filesystem=xdg-videos
+  - --filesystem=xdg-config/autostart:create   # v0.7.27 (#143): dock mode starts the viewer at login
   - --share=network
 modules:
   - name: nv-codec-headers

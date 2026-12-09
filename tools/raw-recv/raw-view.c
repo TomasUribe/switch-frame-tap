@@ -1966,6 +1966,49 @@ static void dock_autostart(int on)
     RegCloseKey(k);
 }
 
+#endif
+
+#ifdef __linux__
+/* v0.7.27 (#143): start when the user logs in - an XDG autostart entry
+ * (~/.config/autostart, read by GNOME, KDE, Xfce, Cinnamon...). It starts
+ * what is running now: the AppImage ($APPIMAGE), the Flatpak (flatpak run;
+ * the manifest grants xdg-config/autostart) or the viewer's own path.
+ * Rewritten at every start while on, like the Windows Run key. No tray icon
+ * here: closing the window quits, and the next login starts it again. */
+static void dock_autostart(int on)
+{
+    const char *home = getenv("HOME");
+    const char *cfg = getenv("XDG_CONFIG_HOME");
+    const char *fp = getenv("FLATPAK_ID");
+    char dir[1024], path[1100];
+    /* inside the Flatpak XDG_CONFIG_HOME is the sandbox's own: the session reads ~/.config */
+    if (cfg && cfg[0] && !(fp && fp[0])) snprintf(dir, sizeof(dir), "%s/autostart", cfg);
+    else if (home && home[0]) snprintf(dir, sizeof(dir), "%s/.config/autostart", home);
+    else return;
+    snprintf(path, sizeof(path), "%s/switch-frame-tap.desktop", dir);
+    if (!on) { unlink(path); return; }
+    char exec[1200];
+    const char *appimage = getenv("APPIMAGE");
+    if (fp && fp[0]) snprintf(exec, sizeof(exec), "flatpak run %s", fp);
+    else if (appimage && appimage[0]) snprintf(exec, sizeof(exec), "\"%s\"", appimage);
+    else {
+        char self[1024];
+        const ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+        if (n <= 0) { fprintf(stderr, "dock: no path to start from\n"); return; }
+        self[n] = 0;
+        snprintf(exec, sizeof(exec), "\"%s\"", self);
+    }
+    log_mkdir(dir);
+    FILE *f = fopen(path, "w");
+    if (!f) { fprintf(stderr, "dock: cannot write %s\n", path); return; }
+    fprintf(f, "[Desktop Entry]\nType=Application\nName=Switch Frame Tap\n"
+               "Comment=Dock mode: opens fullscreen when the Switch is plugged in\n"
+               "Exec=%s\nTerminal=false\nX-GNOME-Autostart-enabled=true\n", exec);
+    fclose(f);
+}
+#endif
+
+#ifdef _WIN32
 /* the notification-area icon: a hidden window of ours gets its clicks; the
  * menu's choice is picked up by dock_tray_poll() from the event loop */
 #define WM_SFT_TRAY (WM_APP + 77)
@@ -2095,14 +2138,21 @@ static void act_dock(SDL_Window *win, int on)
     g_dock = on != 0;
     g_dock_cli = -1;                 /* the switch in Settings is what counts from now on */
     prefs_save();
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     dock_autostart(g_dock);
+#endif
+#ifdef _WIN32
     if (g_dock) tray_add(); else tray_remove();
 #endif
     if (g_dock) g_dock_hold_open = 1;   /* stay open now; hide once the Switch has come and gone */
     else if (!g_dock_shown && win) { SDL_ShowWindow(win); g_dock_shown = 1; }
+#ifdef _WIN32
     hud_toast(g_dock ? "Dock mode on - starts with Windows, opens when the Switch is plugged in"
                      : "Dock mode off");
+#else
+    hud_toast(g_dock ? "Dock mode on - starts when you log in, opens when the Switch is plugged in"
+                     : "Dock mode off");
+#endif
     fprintf(stderr, "\ndock mode %s\n", g_dock ? "on" : "off");
 }
 
@@ -3793,8 +3843,10 @@ int main(int argc, char **argv)
                 g_dock_shown = 0;
                 fprintf(stderr, "dock: hidden, waiting for the Switch on USB\n");
             }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
             if (g_dock && g_dock_cli != 0) dock_autostart(1);   /* keeps the path current after an update */
+#endif
+#ifdef _WIN32
             if (dock_active()) tray_add();
 #endif
         }

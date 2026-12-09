@@ -897,8 +897,8 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
             y += h + ui_d(4);
         }
 
-#ifdef _WIN32
-        /* dock mode: hidden until the Switch is plugged in, then fullscreen */
+#if defined(_WIN32) || defined(__linux__)
+        /* dock mode: hidden until the Switch is plugged in, then fullscreen (v0.7.27: Linux too, #143) */
         }
         if (ui_cat_on(5)) {   /* v0.7.26: dock */
         ui_section(ren, cxi, &y, "DOCK");
@@ -906,7 +906,11 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
             const float h = ui_d(48);
             ui_row(H_DOCK, 0, y, h);
             ui_label(ren, cxi, y, h, "Dock mode",
+#ifdef _WIN32
                      g_dock ? "Starts with Windows; plugging the Switch in opens it fullscreen"
+#else
+                     g_dock ? "Starts when you log in; plugging the Switch in opens it fullscreen"
+#endif
                             : "Open fullscreen by itself when the Switch is plugged in (USB)",
                      ui_focused(H_DOCK, 0), cwi);
             ui_toggle(ren, xri, y + ui_d(12), g_dock, H_DOCK, 1);
