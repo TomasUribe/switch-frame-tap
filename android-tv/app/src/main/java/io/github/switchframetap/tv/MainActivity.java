@@ -127,7 +127,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         immersive();
 
-        root = new FrameLayout(this); root.setBackgroundColor(Ui.BG); setContentView(root);
+        // v0.7.27 (#138): pure black around the game (the bars beside a 16:9 picture) - an OLED
+        // screen keeps those pixels off; the home screen covers it with its own colour
+        root = new FrameLayout(this); root.setBackgroundColor(0xFF000000); setContentView(root);
+        getWindow().getDecorView().setBackgroundColor(0xFF000000);
         picture = new SurfaceView(this);
         root.addView(picture, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         picture.getHolder().addCallback(this);
