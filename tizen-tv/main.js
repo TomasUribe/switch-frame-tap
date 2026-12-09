@@ -9,7 +9,10 @@
     var WS_PORT = 9952;
     var MAGIC = 0x52544653;          /* "SFTR" */
     var F_H264 = 2, F_KEY = 4, F_AUDIO = 8, F_STATUS = 16, F_REPORT = 256;
-    var LAG_MAX = 0.12;              /* seconds of video queued before jumping to the newest */
+    /* the queue is kept short by playing a little faster, never by seeking
+     * while it is near: a seek makes the TV's decoder start over from a
+     * keyframe (measured on a 2018 TV: 46 seeks in 4 s, playback stalled) */
+    var tune = window.sftTune = { ok: 0.30, fast: 0.60, jump: 2.0, k1: 0.9, k2: 0.75 };   /* below ~0.2 s queued a 2018 TV stalls */
     var AUDIO_CUSHION = 0.06, AUDIO_MAX = 0.18;
 
     var video = document.getElementById('video');
@@ -19,6 +22,8 @@
     var ipEl = document.getElementById('ip');
     var statsEl = document.getElementById('stats');
 
+    /* counters for the stats line and for a debugger (window.sftDebug) */
+    var dbg = window.sftDebug = { jsMs: 0, msgs: 0, frames: 0, appends: 0, appendMs: 0, appendBytes: 0 };
     var typed = '';
     try { typed = localStorage.getItem('sft_ip') || ''; } catch (e) { }
     ipEl.textContent = typed;
@@ -75,7 +80,13 @@
             ws.send(new Uint8Array([83, 70, 84, 75]));   /* "SFTK": a keyframe, please */
             lastData = Date.now();
         };
-        ws.onmessage = function (ev) { lastData = Date.now(); onBytes(new Uint8Array(ev.data)); };
+        ws.onmessage = function (ev) {
+            var t = performance.now();
+            lastData = Date.now();
+            onBytes(new Uint8Array(ev.data));
+            dbg.jsMs += performance.now() - t;
+            dbg.msgs++;
+        };
         ws.onclose = function () {
             if (sock !== ws) { return; }
             sock = null;
@@ -168,11 +179,11 @@
     }
 
     /* ---- video: Media Source Extensions ---- */
-    var mux = null, ms = null, sb = null, pending = [], t0 = 0, lastDts = -1, lastFrame = 0, waitKey = true;
+    var mux = null, ms = null, sb = null, pending = [], t0 = 0, tPrev = 0, vClock = 0, lastDts = -1, lastFrame = 0, waitKey = true;
     var frames = 0, shownFrames = 0, statsOn = false, statT = Date.now(), lastBytes = 0, bytes = 0;
 
     function resetPlayback() {
-        mux = null; sb = null; pending = []; waitKey = true; lastDts = -1;
+        mux = null; sb = null; pending = []; waitKey = true; lastDts = -1; t0 = 0; vClock = 0;
         chunks = []; chunkBytes = 0;
         if (ms) { try { video.removeAttribute('src'); video.load(); } catch (e) { } ms = null; }
         audioReset();
@@ -189,14 +200,25 @@
             pending.push(s.init);
         }
         waitKey = false;
+        /* stamped by arrival, on a clock that runs slower than real time
+         * while frames are queued: the TV then plays them a little faster by
+         * itself and the queue drains (its playbackRate and seeks stall it) */
         var now = performance.now();
-        if (!t0) { t0 = now; }
-        var dts = Math.round((now - t0) * 90);       /* arrival time, 90 kHz */
+        if (!t0) { t0 = now; tPrev = now; }
+        var gap = Math.min(250, Math.max(0, now - tPrev)), lag = queued();
+        tPrev = now;
+        vClock += gap * (lag > tune.fast ? tune.k2 : lag > tune.ok ? tune.k1 : 1);
+        var dts = Math.round(vClock * 90);           /* 90 kHz */
         if (dts <= lastDts) { dts = lastDts + 1; }
-        var dur = lastDts < 0 ? 1500 : Math.max(750, Math.min(9000, dts - lastDts));
+        /* a long duration on purpose: frames are stamped with their arrival
+         * time, and a player that sees a gap of more than twice the last
+         * frame's duration drops everything up to the next keyframe (a 2018
+         * TV kept one frame in thirty). The next frame's time ends it anyway. */
+        var dur = 4500;
         lastDts = dts;
         pending.push(mux.fragment(s, dts, dur));
         frames++;
+        dbg.frames++;
         lastFrame = Date.now();
         feed();
         if (home.className !== 'hidden') { showHome(false); }
@@ -210,12 +232,12 @@
             if (!MediaSource.isTypeSupported(type)) { type = 'video/mp4; codecs="avc1.640028"'; }
             try { sb = ms.addSourceBuffer(type); } catch (e) { setStatus('This TV cannot play the stream', String(e)); return; }
             try { sb.mode = 'segments'; } catch (e) { }
-            sb.addEventListener('updateend', feed);
+            sb.addEventListener('updateend', function () { dbg.appendMs += performance.now() - appendT0; feed(); });
             feed();
         });
     }
 
-    var lastTrim = 0;
+    var lastTrim = 0, appendT0 = 0;
     function feed() {
         if (!sb || sb.updating || pending.length === 0) { return; }
         /* everything waiting in one append: a slow append never builds a queue */
@@ -224,6 +246,7 @@
         all = new Uint8Array(total);
         for (i = 0; i < pending.length; i++) { all.set(pending[i], off); off += pending[i].length; }
         pending = [];
+        dbg.appends++; dbg.appendBytes += total; appendT0 = performance.now();
         try { sb.appendBuffer(all); } catch (e) {
             if (e.name === 'QuotaExceededError') { trim(true); }
             return;
@@ -241,15 +264,29 @@
             try { sb.remove(start, Math.max(start, video.currentTime - 2)); } catch (e) { }
         }
     }
+    var lastJump = 0;
+    /* seconds of video queued ahead of what is on screen */
+    function queued() {
+        if (!video.buffered.length) { return 0; }
+        return video.buffered.end(video.buffered.length - 1) - 0.05 - video.currentTime;   /* the last frame's 50 ms is not a queue */
+    }
     setInterval(function () {
         if (!sb || !video.buffered.length) { return; }
         var end = video.buffered.end(video.buffered.length - 1);
-        if (end - video.currentTime > LAG_MAX) { video.currentTime = end - 0.02; }
+        /* stuck at a hole (frames that came too late or were lost): over it */
+        for (var i = 0; i + 1 < video.buffered.length; i++) {
+            if (video.currentTime >= video.buffered.end(i) - 0.06 && video.currentTime < video.buffered.start(i + 1)) {
+                video.currentTime = video.buffered.start(i + 1) + 0.01;
+                return;
+            }
+        }
+        var lag = end - 0.05 - video.currentTime;   /* the last frame's 50 ms is not a queue */
+        if (lag > tune.jump && Date.now() - lastJump > 3000) {
+            lastJump = Date.now();
+            video.currentTime = end - 0.05;          /* far behind (a stall): once, then let it settle */
+        }
         if (Date.now() - lastTrim > 5000) { lastTrim = Date.now(); trim(false); }
-    }, 100);
-    video.addEventListener('waiting', function () {
-        if (video.buffered.length) { var end = video.buffered.end(video.buffered.length - 1); if (end - video.currentTime > 0.03) { video.currentTime = end - 0.02; } }
-    });
+    }, 200);
 
     /* ---- audio: Web Audio, a short cushion ---- */
     var actx = null, aNext = 0;
