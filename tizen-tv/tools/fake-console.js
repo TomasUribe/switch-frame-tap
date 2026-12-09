@@ -34,7 +34,15 @@ net.createServer(c => {
         c.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acc}\r\n\r\n`);
         console.log('viewer connected', c.remoteAddress);
         let i = firstKey;
+        let skipped = 0;
         const t = setInterval(() => {
+            /* the network is full (the real console waits for each send and
+             * lowers the bitrate): skip ahead to the next keyframe */
+            if (c.writableLength > 256 * 1024) {
+                do { i = i + 1 < pkts.length ? i + 1 : firstKey; } while ((pkts[i].flags & 6) !== 6);
+                if (++skipped % 30 === 1) { console.log(`network full (${c.writableLength} B queued) - skipping to a keyframe (${skipped})`); }
+                return;
+            }
             /* everything up to and including the next picture (its sound goes first) */
             for (;;) {
                 const p = pkts[i];
