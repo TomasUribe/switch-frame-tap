@@ -675,7 +675,10 @@ namespace ams::mitm::applet {
                         what != nullptr ? what : "in place", handle, is_compr, req, rc, nverr, a.phys_addr_out);
             }
             if (R_FAILED(rc) || nverr != 0) { return false; }
-            if (a.phys_addr_out == 0 && AbsorbDeviceZero(chan_fd, req)) {
+            /* v0.7.27: in place, the game's object may really sit at 0 (it was
+             * pinned there first - Super Mario Odyssey); the caller skips the
+             * slot at 0 and keeps the others. No guard page per frame. */
+            if (a.phys_addr_out == 0 && what != nullptr && AbsorbDeviceZero(chan_fd, req)) {
                 /* ours was at 0: move it off */
                 MapCmdBufArgs u = {};
                 u.num_handles  = 1;
@@ -6600,6 +6603,8 @@ namespace ams::mitm::applet {
             bool ip_hold = false;          /* this frame copied anyway (a screenshot wants it) */
             s32 ip_slot = -1;              /* the frame to convert: this slot, in place */
             u32 ip_frames = 0, ip_fails = 0;
+            u32 ip_zero_id = 0;            /* v0.7.27: this object sits at device address 0 - its slot at offset 0 is copied */
+            u32 ip_checked_id = 0;         /* v0.7.27: the object whose address was looked at (once a session) */
             u32 ip_logged = 0;
             NvfCtx x = {};
             bool efd_open = false, keep_open = false;
@@ -7544,6 +7549,23 @@ namespace ams::mitm::applet {
             bool InPlace(::ams::svc::Handle dbg, u64 slot_base, s32 slot, u32 count, u64 *read_ns, u32 *sig) {
                 ip_slot = -1;
                 if (!ip_ready || ip_hold || InPlaceId(slot) == 0) { return false; }
+                /* v0.7.27 (#57): the VIC cannot read at 0 - look once where the
+                 * object of a slot at its start sits, before its first frame */
+                if (slot_off[slot] == 0 && InPlaceId(slot) != ip_checked_id && InPlaceId(slot) != ip_zero_id) {
+                    const u32 id = InPlaceId(slot);
+                    ip_checked_id = id;
+                    struct { u32 id; u32 handle; } a = { id, 0 };
+                    u32 nverr = 0, iova = 1;
+                    if (R_SUCCEEDED(NvIoctl(nvfd, NvmapIocFromId, std::addressof(a), sizeof(a), std::addressof(nverr))) && nverr == 0 && a.handle != 0) {
+                        if (MapCmdBuffer(vfd, a.handle, std::addressof(iova), nullptr, 0)) { UnmapCmdBuffer(vfd, a.handle); }
+                        NvmapDropRef(nvfd, a.handle);
+                    }
+                    if (iova == 0) {
+                        ip_zero_id = id;
+                        LogLine("   in place: nvmap id %u sits at device address 0 - its first slot is copied, the others read in place", id);
+                    }
+                }
+                if (ip_zero_id != 0 && InPlaceId(slot) == ip_zero_id && slot_off[slot] == 0) { return false; }
                 const u64 t0 = armTicksToNs(armGetSystemTick());
                 alignas(64) u8 probe[64];
                 if (!DbgRead(dbg, probe, slot_base, sizeof(probe))) { return false; }   /* the copy path says why */
@@ -7818,6 +7840,7 @@ namespace ams::mitm::applet {
                 vc.out_is_dst_buf = false;
                 /* v0.7.25 test: the game's buffer itself, pinned for this job */
                 u32 ip_h = 0, ip_iova = 0;
+                bool mapped = false;
                 if (ip_slot >= 0) {
                     const u32 id = InPlaceId(ip_slot);
                     struct { u32 id; u32 handle; } a = { id, 0 };
@@ -7825,23 +7848,33 @@ namespace ams::mitm::applet {
                     const ::Result rc = NvIoctl(nvfd, NvmapIocFromId, std::addressof(a), sizeof(a), std::addressof(nverr));
                     if (R_SUCCEEDED(rc) && nverr == 0 && a.handle != 0) {
                         ip_h = a.handle;
-                        MapCmdBuffer(vfd, ip_h, std::addressof(ip_iova), nullptr, 0);
+                        mapped = MapCmdBuffer(vfd, ip_h, std::addressof(ip_iova), nullptr, 0);
                     }
                     const u64 at = static_cast<u64>(ip_iova) + slot_off[ip_slot];
-                    if (ip_iova != 0 && at + buf_bytes <= UINT64_C(0x100000000)) {
+                    /* v0.7.27 (#57): an object at device address 0 is fine for
+                     * the slots after the first - SMO keeps its three in one
+                     * object there, and v0.7.25-26 copied every frame of it */
+                    if (mapped && at != 0 && at + buf_bytes <= UINT64_C(0x100000000)) {
                         vc.src_addr = static_cast<u32>(at);
                         ++ip_frames;
                         if (ip_logged < 3) {
                             ++ip_logged;
                             LogLine("   in place: slot %d, nvmap id %u -> VIC address %#x (+%#x)", ip_slot, id, ip_iova, slot_off[ip_slot]);
                         }
+                    } else if (mapped && at == 0) {
+                        /* this slot only: copied from the next frame on (the VIC
+                         * gets our last copy for this one frame) */
+                        ip_zero_id = id;
+                        LogLine("   in place: slot %d, nvmap id %u sits at device address 0 - that slot is copied, the others read in place", ip_slot, id);
+                        UnmapCmdBuffer(vfd, ip_h); mapped = false;
+                        NvmapDropRef(nvfd, ip_h); ip_h = 0;
                     } else {
                         /* not this time, and not again this session: the copy path
                          * (the VIC gets our last copy for this one frame) */
                         ++ip_fails;
                         ip_ready = false;
                         LogLine("   in place: slot %d, nvmap id %u: FROM_ID rc=0x%x nverr=%u, VIC address %#x - copying again", ip_slot, id, rc, nverr, ip_iova);
-                        if (ip_iova != 0) { UnmapCmdBuffer(vfd, ip_h); ip_iova = 0; }
+                        if (mapped) { UnmapCmdBuffer(vfd, ip_h); ip_iova = 0; mapped = false; }
                         if (ip_h != 0) { NvmapDropRef(nvfd, ip_h); ip_h = 0; }
                     }
                 }
@@ -7851,7 +7884,7 @@ namespace ams::mitm::applet {
                 /* the job is done (RunOneJob waited for it) - let go. A job that
                  * never finished keeps it: the buffer must not go away under it */
                 if (ip_h != 0 && ok) {
-                    if (ip_iova != 0) { UnmapCmdBuffer(vfd, ip_h); }
+                    if (mapped) { UnmapCmdBuffer(vfd, ip_h); }
                     NvmapDropRef(nvfd, ip_h);
                 }
                 ip_slot = -1;
