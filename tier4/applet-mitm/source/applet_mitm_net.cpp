@@ -11,6 +11,7 @@
 extern "C" {
 #include <switch/services/bsd.h>
 #include <switch/services/nifm.h>
+#include <switch/crypto/sha1.h>
 }
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -29,6 +30,10 @@ namespace ams::mitm::applet {
 
         constexpr u16 NetPort = 9950;            /* the stream (TCP) */
         constexpr u16 BeaconPort = 9951;         /* "here I am" (UDP broadcast) */
+        /* v0.7.27: the same stream as WebSocket binary messages, for viewers
+         * that can only open those (the Samsung TV app: Tizen web apps have no
+         * plain TCP). The plain port is unchanged. */
+        constexpr u16 WsPort = 9952;
 
         /* SysDVR's sizes: a 16 KB TCP send buffer that may grow to 200 KB.
          * Kept at 200: a larger max grows the static socket tmem for every
@@ -39,6 +44,7 @@ namespace ams::mitm::applet {
         alignas(0x1000) constinit u8 g_tmem[TmemSize] = {};
 
         constinit std::atomic<int> g_client{-1};
+        constinit std::atomic<bool> g_client_ws{false};   /* v0.7.27: the client speaks WebSocket */
         constinit std::atomic<u32> g_ip{0};
         constinit u32 g_client_ip = 0;
 
@@ -63,8 +69,7 @@ namespace ams::mitm::applet {
             std::snprintf(out, cap, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
         }
 
-        /* all of len, or false (the client is gone) */
-        bool SendAll(int s, const u8 *p, size_t len) {
+        bool SendRaw(int s, const u8 *p, size_t len) {
             while (len > 0) {
                 const size_t chunk = len > 0x40000 ? 0x40000 : len;
                 const ssize_t n = bsdSend(s, p, chunk, 0);
@@ -73,6 +78,97 @@ namespace ams::mitm::applet {
                 s_bytes += static_cast<u64>(n);
             }
             return true;
+        }
+
+        /* all of len, or false (the client is gone). v0.7.27: to a WebSocket
+         * client each send is one binary message (the receiver joins them
+         * back into the byte stream). */
+        bool SendAll(int s, const u8 *p, size_t len) {
+            if (g_client_ws.load(std::memory_order_relaxed)) {
+                u8 h[10];
+                size_t hn = 2;
+                h[0] = 0x82;                                   /* FIN, binary */
+                if (len < 126) { h[1] = static_cast<u8>(len); }
+                else if (len < 65536) { h[1] = 126; h[2] = static_cast<u8>(len >> 8); h[3] = static_cast<u8>(len); hn = 4; }
+                else { h[1] = 127; for (int k = 0; k < 8; ++k) { h[2 + k] = static_cast<u8>(static_cast<u64>(len) >> (56 - 8 * k)); } hn = 10; }
+                if (!SendRaw(s, h, hn)) { return false; }
+            }
+            return SendRaw(s, p, len);
+        }
+
+        int Listen(u16 port);
+
+        /* v0.7.27: the WebSocket handshake (RFC 6455) - read the request for
+         * up to 2 s, answer 101 with Sec-WebSocket-Accept. false: not one */
+        bool WsHandshake(int c) {
+            char req[1024];
+            size_t have = 0;
+            for (u32 waited = 0; waited < 2000 && have < sizeof(req) - 1; ) {
+                pollfd pf = { c, POLLIN, 0 };
+                const int pr = bsdPoll(&pf, 1, 100);
+                if (pr < 0) { return false; }
+                if (pr == 0) { waited += 100; continue; }
+                const ssize_t n = bsdRecv(c, req + have, sizeof(req) - 1 - have, 0);
+                if (n <= 0) { return false; }
+                have += static_cast<size_t>(n);
+                req[have] = 0;
+                if (std::strstr(req, "\r\n\r\n") != nullptr) { break; }
+            }
+            req[have] = 0;
+            const char *k = std::strstr(req, "Sec-WebSocket-Key:");
+            if (k == nullptr) { k = std::strstr(req, "sec-websocket-key:"); }
+            if (k == nullptr || std::strstr(req, "\r\n\r\n") == nullptr) { return false; }
+            k += 18;
+            while (*k == ' ') { ++k; }
+            char key[100];
+            size_t kn = 0;
+            while (k[kn] != 0 && k[kn] != '\r' && kn < 60) { key[kn] = k[kn]; ++kn; }
+            static constexpr char Guid[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+            std::memcpy(key + kn, Guid, sizeof(Guid) - 1);
+            u8 dig[20];
+            sha1CalculateHash(dig, key, kn + sizeof(Guid) - 1);
+            static constexpr char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            char acc[32];
+            size_t an = 0;
+            for (size_t i = 0; i < 20; i += 3) {
+                const u32 v = static_cast<u32>(dig[i]) << 16 | (i + 1 < 20 ? static_cast<u32>(dig[i + 1]) << 8 : 0) | (i + 2 < 20 ? dig[i + 2] : 0);
+                acc[an++] = B64[(v >> 18) & 63];
+                acc[an++] = B64[(v >> 12) & 63];
+                acc[an++] = i + 1 < 20 ? B64[(v >> 6) & 63] : '=';
+                acc[an++] = i + 2 < 20 ? B64[v & 63] : '=';
+            }
+            acc[an] = 0;
+            char resp[200];
+            const int rn = std::snprintf(resp, sizeof(resp),
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", acc);
+            return SendRaw(c, reinterpret_cast<const u8 *>(resp), static_cast<size_t>(rn));
+        }
+
+        /* v0.7.27: a WebSocket client's frames (masked, RFC 6455) to the
+         * viewer bytes they carry, appended to out. Returns the bytes of in
+         * used; *closed when it sent a close. */
+        size_t WsUnframe(u8 *in, size_t n, u8 *out, size_t *out_n, size_t out_cap, bool *closed) {
+            size_t used = 0;
+            while (n - used >= 2) {
+                const u8 *f = in + used;
+                const u8 op = f[0] & 0x0F;
+                const bool masked = (f[1] & 0x80) != 0;
+                u64 len = f[1] & 0x7F;
+                size_t hn = 2;
+                if (len == 126) { if (n - used < 4) { break; } len = static_cast<u64>(f[2]) << 8 | f[3]; hn = 4; }
+                else if (len == 127) { if (n - used < 10) { break; } len = 0; for (int k = 0; k < 8; ++k) { len = len << 8 | f[2 + k]; } hn = 10; }
+                const size_t mn = masked ? 4 : 0;
+                if (len > 4096) { *closed = true; return n; }   /* a viewer sends small messages */
+                if (n - used < hn + mn + len) { break; }
+                const u8 *mask = f + hn;
+                const u8 *pl = f + hn + mn;
+                if (op == 8) { *closed = true; return n; }
+                if (op == 0 || op == 1 || op == 2) {
+                    for (u64 i = 0; i < len && *out_n < out_cap; ++i) { out[(*out_n)++] = masked ? static_cast<u8>(pl[i] ^ mask[i & 3]) : pl[i]; }
+                }
+                used += hn + mn + static_cast<size_t>(len);
+            }
+            return used;
         }
 
         void SendThread(void *) {
@@ -98,7 +194,7 @@ namespace ams::mitm::applet {
             }
         }
 
-        int Listen() {
+        int Listen(u16 port) {
             const int s = bsdSocket(AF_INET, SOCK_STREAM, 0);
             if (s < 0) { return -1; }
             const int one = 1;
@@ -106,9 +202,9 @@ namespace ams::mitm::applet {
             sockaddr_in a = {};
             a.sin_family = AF_INET;
             a.sin_addr.s_addr = INADDR_ANY;
-            a.sin_port = htons(NetPort);
+            a.sin_port = htons(port);
             if (bsdBind(s, reinterpret_cast<sockaddr *>(&a), sizeof(a)) < 0 || bsdListen(s, 1) < 0) {
-                LogLine("net: cannot listen on %u (errno %d)", NetPort, g_bsdErrno);
+                LogLine("net: cannot listen on %u (errno %d)", port, g_bsdErrno);
                 bsdClose(s);
                 return -1;
             }
@@ -161,12 +257,14 @@ namespace ams::mitm::applet {
             LogLine("net: bsd:u with %zu KB of transfer memory rc=0x%x", TmemSize / 1024, rc);
             if (R_FAILED(rc)) { return; }
 
-            int ls = -1, us = -1;
+            int ls = -1, us = -1, ws = -1;
             u32 last_ip = 0;
             u32 tick = 0;
             /* v0.7.20: what the viewer sent, a message possibly cut in two */
             u8 got[96];
             size_t have = 0;
+            u8 wraw[256];                  /* v0.7.27: WebSocket frames not unpacked yet */
+            size_t wraw_n = 0;
             for (;; ++tick) {
                 VPadTick();
                 u32 ip = 0, mask = 0, gw = 0, dns1 = 0, dns2 = 0;
@@ -195,14 +293,19 @@ namespace ams::mitm::applet {
                     LogLine("net: %s%s", ip ? "online at " : "offline", ip ? s : "");
                     /* a new address (or a wake from sleep): new sockets */
                     if (ls >= 0) { bsdClose(ls); ls = -1; }
+                    if (ws >= 0) { bsdClose(ws); ws = -1; }
                     if (us >= 0) { bsdClose(us); us = -1; }
                     last_ip = ip;
                 }
                 if (ip == 0) { os::SleepThread(TimeSpan::FromMilliSeconds(1000)); continue; }
                 if (ls < 0) {
-                    ls = Listen();
+                    ls = Listen(NetPort);
                     if (ls < 0) { os::SleepThread(TimeSpan::FromMilliSeconds(1000)); continue; }
                     LogLine("net: listening on TCP %u, beacon on UDP %u", NetPort, BeaconPort);
+                }
+                if (ws < 0) {
+                    ws = Listen(WsPort);
+                    if (ws >= 0) { LogLine("net: WebSocket viewers on TCP %u", WsPort); }
                 }
                 if (us < 0) {
                     us = bsdSocket(AF_INET, SOCK_DGRAM, 0);
@@ -214,9 +317,20 @@ namespace ams::mitm::applet {
                      * stream means it closed */
                     pollfd cp = { c, POLLIN, 0 };
                     if (bsdPoll(&cp, 1, 250) > 0 && (cp.revents & (POLLIN | POLLHUP | POLLERR))) {
+                        if (g_client_ws.load(std::memory_order_relaxed)) {
+                            const ssize_t n = bsdRecv(c, wraw + wraw_n, sizeof(wraw) - wraw_n, 0);
+                            if (n <= 0) { NetDropClient("the viewer closed the connection"); have = 0; wraw_n = 0; continue; }
+                            wraw_n += static_cast<size_t>(n);
+                            bool closed = false;
+                            const size_t used = WsUnframe(wraw, wraw_n, got, &have, sizeof(got), &closed);
+                            if (closed || (used == 0 && wraw_n == sizeof(wraw))) { NetDropClient("the viewer closed the connection"); have = 0; wraw_n = 0; continue; }
+                            std::memmove(wraw, wraw + used, wraw_n - used);
+                            wraw_n -= used;
+                        } else {
                         const ssize_t n = bsdRecv(c, got + have, sizeof(got) - have, 0);
                         if (n <= 0) { NetDropClient("the viewer closed the connection"); have = 0; continue; }
                         have += static_cast<size_t>(n);
+                        }
                         namespace vm = sft::viewermsg;
                         size_t k = 0;
                         while (k < have) {
@@ -249,20 +363,29 @@ namespace ams::mitm::applet {
                     continue;
                 }
                 have = 0;
+                wraw_n = 0;
                 if (us >= 0 && tick % 4 == 0) { Beacon(us, ip, mask); }
-                pollfd pf = { ls, POLLIN, 0 };
-                const int pr = bsdPoll(&pf, 1, 250);
-                if (pr < 0) { bsdClose(ls); ls = -1; continue; }
+                pollfd pf[2] = { { ls, POLLIN, 0 }, { ws, POLLIN, 0 } };
+                const int pr = bsdPoll(pf, ws >= 0 ? 2 : 1, 250);
+                if (pr < 0) { bsdClose(ls); ls = -1; if (ws >= 0) { bsdClose(ws); ws = -1; } continue; }
                 if (pr == 0) { continue; }
+                const bool is_ws = !(pf[0].revents & POLLIN) && ws >= 0 && (pf[1].revents & POLLIN);
+                int &lsock = is_ws ? ws : ls;
                 sockaddr_in from = {};
                 socklen_t fl = sizeof(from);
-                const int c = bsdAccept(ls, reinterpret_cast<sockaddr *>(&from), &fl);
+                const int c = bsdAccept(lsock, reinterpret_cast<sockaddr *>(&from), &fl);
                 if (c < 0) {
                     /* after sleep, accept fails while poll says ready: start over */
                     LogLine("net: accept failed (errno %d) - new listener", g_bsdErrno);
-                    bsdClose(ls); ls = -1;
+                    bsdClose(lsock); lsock = -1;
                     continue;
                 }
+                if (is_ws && !WsHandshake(c)) {
+                    LogLine("net: a WebSocket connection without a valid handshake - closed");
+                    bsdClose(c);
+                    continue;
+                }
+                g_client_ws.store(is_ws, std::memory_order_relaxed);
                 const int one = 1, sndbuf = static_cast<int>(TcpTxMax);
                 bsdSetSockOpt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
                 bsdSetSockOpt(c, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
@@ -278,8 +401,8 @@ namespace ams::mitm::applet {
                 char s[20];
                 IpString(g_client_ip, s, sizeof(s));
                 ++s_clients;
-                LogLine("net: viewer connected from %s (%s)", s,
-                        g_net_wired.load(std::memory_order_relaxed) ? "wired" : "wifi");
+                LogLine("net: viewer connected from %s (%s%s)", s,
+                        g_net_wired.load(std::memory_order_relaxed) ? "wired" : "wifi", is_ws ? ", WebSocket" : "");
                 /* Mid-join: one IDR now so the viewer is not stuck on P-frame
                  * garbage. Leave can_ask false until this viewer sends SFTK -
                  * otherwise Android / older PC viewers would only get keyframes
