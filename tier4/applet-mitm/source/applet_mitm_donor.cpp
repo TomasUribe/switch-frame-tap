@@ -139,7 +139,7 @@ namespace ams::mitm::applet {
             return Album100DIsHbl(std::addressof(hbl)) && !hbl;
         }
 
-        /* PR #56: SwitchU - a HOME menu (its daemon replaces qlaunch) whose menu
+        /* PR #56: SwitchU (v0.7.27: or CardsNX, #142) - a HOME menu (its daemon replaces qlaunch) whose menu
          * takes over the Album's program id 100D through the loader's external
          * code (ldr 65000), not hbl. Active when its folder and its qlaunch
          * replacement are both there (a SwitchU switched off leaves the folder
@@ -153,7 +153,9 @@ namespace ams::mitm::applet {
             if (s_checked_ns == 0 || now - s_checked_ns >= UINT64_C(10000000000)) {
                 s_checked_ns = now;
                 fs::DirectoryEntryType t, q;
-                s_installed = R_SUCCEEDED(fs::GetEntryType(std::addressof(t), "sdmc:/config/SwitchU")) && t == fs::DirectoryEntryType_Directory &&
+                /* v0.7.27 (#142): CardsNX, a SwitchU fork, keeps its settings in config/CardsNX */
+                const auto dir = [&](const char *path) { return R_SUCCEEDED(fs::GetEntryType(std::addressof(t), path)) && t == fs::DirectoryEntryType_Directory; };
+                s_installed = (dir("sdmc:/config/SwitchU") || dir("sdmc:/config/CardsNX")) &&
                               R_SUCCEEDED(fs::GetEntryType(std::addressof(q), "sdmc:/atmosphere/contents/0100000000001000/exefs.nsp")) && q == fs::DirectoryEntryType_File;
             }
             return s_installed;
