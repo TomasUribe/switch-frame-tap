@@ -1,0 +1,16 @@
+html, body { margin: 0; width: 1920px; height: 1080px; background: #000; overflow: hidden;
+    font-family: "SamsungOne", "Tizen Sans", sans-serif; color: #eee; }
+#video { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; background: #000; object-fit: contain; }
+#home { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; background: #2d2d2d;
+    display: flex; align-items: center; justify-content: center; }
+#home.hidden { display: none; }
+.card { width: 1200px; padding: 64px 80px; background: #383838; border-radius: 28px; }
+.title { font-size: 64px; font-weight: bold; margin-bottom: 36px; }
+.status { font-size: 40px; color: #3ad2e6; margin-bottom: 12px; }
+.detail { font-size: 30px; color: #bbb; min-height: 40px; margin-bottom: 40px; }
+.ip { font-size: 44px; margin-bottom: 36px; }
+.ip span { color: #fff; }
+.cursor { color: #3ad2e6 !important; }
+.hint { font-size: 26px; color: #999; margin-top: 10px; }
+#stats { position: absolute; left: 24px; top: 20px; padding: 8px 16px; border-radius: 18px;
+    background: rgba(45,45,45,0.65); font-size: 24px; display: none; }

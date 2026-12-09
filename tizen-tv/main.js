@@ -1,0 +1,295 @@
+/* Switch Frame Tap TV receiver (Samsung Tizen). The console's stream over a
+ * WebSocket (port 9952): SFTR headers (32 bytes) and their payloads, as on
+ * USB - H.264 access units into Media Source Extensions, 48 kHz stereo PCM
+ * into Web Audio, status packets on the home screen. ES5: the 2018 TVs'
+ * web engine is old. */
+(function () {
+    'use strict';
+
+    var WS_PORT = 9952;
+    var MAGIC = 0x52544653;          /* "SFTR" */
+    var F_H264 = 2, F_KEY = 4, F_AUDIO = 8, F_STATUS = 16, F_REPORT = 256;
+    var LAG_MAX = 0.12;              /* seconds of video queued before jumping to the newest */
+    var AUDIO_CUSHION = 0.06, AUDIO_MAX = 0.18;
+
+    var video = document.getElementById('video');
+    var home = document.getElementById('home');
+    var statusEl = document.getElementById('status');
+    var detailEl = document.getElementById('detail');
+    var ipEl = document.getElementById('ip');
+    var statsEl = document.getElementById('stats');
+
+    var typed = '';
+    try { typed = localStorage.getItem('sft_ip') || ''; } catch (e) { }
+    ipEl.textContent = typed;
+
+    function setStatus(head, detail) {
+        statusEl.textContent = head;
+        detailEl.textContent = detail || '';
+    }
+    function showHome(on) { home.className = on ? '' : 'hidden'; }
+
+    /* ---- remote keys ---- */
+    try {
+        var keys = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'ColorF0Red', 'ColorF1Green', 'ColorF2Yellow', 'ColorF3Blue', 'Info'];
+        for (var k = 0; k < keys.length; k++) { tizen.tvinputdevice.registerKey(keys[k]); }
+    } catch (e) { }
+    document.addEventListener('keydown', function (e) {
+        var c = e.keyCode;
+        if (c === 10009) {                       /* Back */
+            if (sock) { disconnect('Disconnected'); return; }
+            try { tizen.application.getCurrentApplication().exit(); } catch (x) { }
+            return;
+        }
+        if (c >= 48 && c <= 57) { typeChar(String.fromCharCode(c)); return; }
+        if (c === 190 || c === 110 || c === 39 || c === 403 /* red: dot */) { typeChar('.'); return; }
+        if (c === 37 || c === 8 || c === 46) { typed = typed.slice(0, -1); ipEl.textContent = typed; return; }
+        if (c === 13) { if (!sock) { connect(typed); } return; }
+        if (c === 457 || c === 406) { statsOn = !statsOn; statsEl.style.display = statsOn ? 'block' : 'none'; return; }   /* Info / blue: stats */
+    });
+    function typeChar(ch) {
+        if (sock) { return; }
+        if (typed.length < 15) { typed += ch; ipEl.textContent = typed; }
+        /* after a full address, a pause connects by itself */
+        clearTimeout(typeChar.t);
+        if (/^\d+\.\d+\.\d+\.\d+$/.test(typed)) { typeChar.t = setTimeout(function () { if (!sock) { connect(typed); } }, 1500); }
+    }
+
+    /* ---- the connection ---- */
+    var sock = null, retryTimer = null, lastData = 0;
+    var chunks = [], chunkBytes = 0;
+
+    function connect(ip) {
+        if (!/^\d+\.\d+\.\d+\.\d+$/.test(ip)) { setStatus('Type the Switch\'s address', 'Number keys; the red button or the arrow types a dot.'); return; }
+        clearTimeout(retryTimer);
+        setStatus('Connecting to ' + ip + '...', '');
+        var ws;
+        try { ws = new WebSocket('ws://' + ip + ':' + WS_PORT + '/'); } catch (e) { setStatus('Cannot connect', String(e)); return; }
+        ws.binaryType = 'arraybuffer';
+        sock = ws;
+        var opened = false;
+        ws.onopen = function () {
+            opened = true;
+            try { localStorage.setItem('sft_ip', ip); } catch (e) { }
+            setStatus('Connected - waiting for a game', 'Start a game on the Switch.');
+            ws.send(new Uint8Array([83, 70, 84, 75]));   /* "SFTK": a keyframe, please */
+            lastData = Date.now();
+        };
+        ws.onmessage = function (ev) { lastData = Date.now(); onBytes(new Uint8Array(ev.data)); };
+        ws.onclose = function () {
+            if (sock !== ws) { return; }
+            sock = null;
+            resetPlayback();
+            showHome(true);
+            setStatus(opened ? 'The Switch went away - trying again' : 'No Switch at ' + ip + ' - trying again',
+                      opened ? '' : 'Is Connection set to network in the Switch Frame Tap app (and the console restarted once)?');
+            retryTimer = setTimeout(function () { connect(ip); }, 3000);
+        };
+        ws.onerror = function () { };
+    }
+    function disconnect(msg) {
+        clearTimeout(retryTimer);
+        var ws = sock;
+        sock = null;
+        if (ws) { try { ws.close(); } catch (e) { } }
+        resetPlayback();
+        showHome(true);
+        setStatus(msg, 'Enter connects again.');
+    }
+    /* nothing for 6 s on an open connection: start over (the console drops
+     * a viewer that does not read after 4 s) */
+    setInterval(function () {
+        if (sock && sock.readyState === 1 && Date.now() - lastData > 6000) { var w = sock; sock = null; try { w.close(); } catch (e) { } connect(typed || ipEl.textContent); }
+    }, 1000);
+
+    /* ---- the byte stream: SFTR headers and payloads ---- */
+    function onBytes(b) {
+        chunks.push(b);
+        chunkBytes += b.length;
+        for (;;) {
+            if (chunkBytes < 32) { return; }
+            var hdr = peek(32);
+            var dv = new DataView(hdr.buffer, hdr.byteOffset, 32);
+            if (dv.getUint32(0, true) !== MAGIC) { take(1); continue; }   /* resync a byte at a time */
+            var len = dv.getUint32(20, true);
+            if (len > 16 * 1024 * 1024) { take(1); continue; }
+            if (chunkBytes < 32 + len) { return; }
+            var h = {
+                flags: dv.getUint16(6, true), width: dv.getUint32(8, true), height: dv.getUint32(12, true),
+                crop: dv.getUint32(24, true), kind: dv.getUint32(28, true)
+            };
+            take(32);
+            packet(h, take(len));
+        }
+    }
+    function peek(n) {
+        if (chunks[0].length >= n) { return chunks[0].subarray(0, n); }
+        var out = new Uint8Array(n), off = 0, i = 0;
+        while (off < n) { var c = chunks[i++], m = Math.min(c.length, n - off); out.set(c.subarray(0, m), off); off += m; }
+        return out;
+    }
+    function take(n) {
+        var out = (chunks[0].length >= n) ? chunks[0].subarray(0, n) : new Uint8Array(n), off = 0;
+        if (chunks[0].length >= n) {
+            chunks[0] = chunks[0].subarray(n);
+            if (chunks[0].length === 0) { chunks.shift(); }
+        } else {
+            while (off < n) {
+                var c = chunks[0], m = Math.min(c.length, n - off);
+                out.set(c.subarray(0, m), off);
+                off += m;
+                if (m === c.length) { chunks.shift(); } else { chunks[0] = c.subarray(m); }
+            }
+        }
+        chunkBytes -= n;
+        return out;
+    }
+
+    function packet(h, p) {
+        if (h.flags & F_REPORT) { return; }
+        if (h.flags & F_AUDIO) {
+            if (h.flags & F_STATUS) { statusPacket(p); return; }
+            if (h.width === 48000 && h.height === 2) { audio(p); }
+            return;
+        }
+        if (h.flags & F_H264) { videoFrame(h, p); }
+    }
+
+    /* why the console sends no picture: { version, reason, head[64], detail[120] } */
+    function statusPacket(p) {
+        if (p.length < 8 + 64) { return; }
+        var head = cstr(p.subarray(8, 72)), detail = p.length >= 192 ? cstr(p.subarray(72, 192)) : '';
+        if (Date.now() - lastFrame > 1500) { showHome(true); setStatus(head || 'Connected - waiting for a game', detail); }
+    }
+    function cstr(b) {
+        var s = '';
+        for (var i = 0; i < b.length && b[i] !== 0; i++) { s += String.fromCharCode(b[i]); }
+        try { return decodeURIComponent(escape(s)); } catch (e) { return s; }
+    }
+
+    /* ---- video: Media Source Extensions ---- */
+    var mux = null, ms = null, sb = null, pending = [], t0 = 0, lastDts = -1, lastFrame = 0, waitKey = true;
+    var frames = 0, shownFrames = 0, statsOn = false, statT = Date.now(), lastBytes = 0, bytes = 0;
+
+    function resetPlayback() {
+        mux = null; sb = null; pending = []; waitKey = true; lastDts = -1;
+        chunks = []; chunkBytes = 0;
+        if (ms) { try { video.removeAttribute('src'); video.load(); } catch (e) { } ms = null; }
+        audioReset();
+    }
+
+    function videoFrame(h, p) {
+        bytes += p.length;
+        if (waitKey && !(h.flags & F_KEY)) { return; }
+        if (!mux) { mux = new Mp4Mux.Muxer(); }
+        var s = mux.sample(p, h.width, h.height);
+        if (!s) { return; }
+        if (s.init) {
+            if (!ms) { openSource(mux.codec()); }
+            pending.push(s.init);
+        }
+        waitKey = false;
+        var now = performance.now();
+        if (!t0) { t0 = now; }
+        var dts = Math.round((now - t0) * 90);       /* arrival time, 90 kHz */
+        if (dts <= lastDts) { dts = lastDts + 1; }
+        var dur = lastDts < 0 ? 1500 : Math.max(750, Math.min(9000, dts - lastDts));
+        lastDts = dts;
+        pending.push(mux.fragment(s, dts, dur));
+        frames++;
+        lastFrame = Date.now();
+        feed();
+        if (home.className !== 'hidden') { showHome(false); }
+    }
+
+    function openSource(codec) {
+        ms = new MediaSource();
+        video.src = URL.createObjectURL(ms);
+        ms.addEventListener('sourceopen', function () {
+            var type = 'video/mp4; codecs="' + codec + '"';
+            if (!MediaSource.isTypeSupported(type)) { type = 'video/mp4; codecs="avc1.640028"'; }
+            try { sb = ms.addSourceBuffer(type); } catch (e) { setStatus('This TV cannot play the stream', String(e)); return; }
+            try { sb.mode = 'segments'; } catch (e) { }
+            sb.addEventListener('updateend', feed);
+            feed();
+        });
+    }
+
+    var lastTrim = 0;
+    function feed() {
+        if (!sb || sb.updating || pending.length === 0) { return; }
+        /* everything waiting in one append: a slow append never builds a queue */
+        var total = 0, i, all, off = 0;
+        for (i = 0; i < pending.length; i++) { total += pending[i].length; }
+        all = new Uint8Array(total);
+        for (i = 0; i < pending.length; i++) { all.set(pending[i], off); off += pending[i].length; }
+        pending = [];
+        try { sb.appendBuffer(all); } catch (e) {
+            if (e.name === 'QuotaExceededError') { trim(true); }
+            return;
+        }
+        if (video.paused) { var pr = video.play(); if (pr && pr.catch) { pr.catch(function () { }); } }
+    }
+
+    /* keep the queue short: jump to the newest picture when it lags, and
+     * drop played video from the buffer */
+    function trim(force) {
+        if (!sb || sb.updating || !video.buffered.length) { return; }
+        var end = video.buffered.end(video.buffered.length - 1);
+        var start = video.buffered.start(0);
+        if (force || video.currentTime - start > 10) {
+            try { sb.remove(start, Math.max(start, video.currentTime - 2)); } catch (e) { }
+        }
+    }
+    setInterval(function () {
+        if (!sb || !video.buffered.length) { return; }
+        var end = video.buffered.end(video.buffered.length - 1);
+        if (end - video.currentTime > LAG_MAX) { video.currentTime = end - 0.02; }
+        if (Date.now() - lastTrim > 5000) { lastTrim = Date.now(); trim(false); }
+    }, 100);
+    video.addEventListener('waiting', function () {
+        if (video.buffered.length) { var end = video.buffered.end(video.buffered.length - 1); if (end - video.currentTime > 0.03) { video.currentTime = end - 0.02; } }
+    });
+
+    /* ---- audio: Web Audio, a short cushion ---- */
+    var actx = null, aNext = 0;
+    function audioReset() { aNext = 0; }
+    function audio(p) {
+        if (!actx) {
+            var AC = window.AudioContext || window.webkitAudioContext;
+            if (!AC) { return; }
+            try { actx = new AC(); } catch (e) { return; }
+        }
+        var n = p.length >> 2;
+        if (n === 0) { return; }
+        var buf = actx.createBuffer(2, n, 48000);
+        var l = buf.getChannelData(0), r = buf.getChannelData(1);
+        var dv = new DataView(p.buffer, p.byteOffset, n * 4);
+        for (var i = 0; i < n; i++) { l[i] = dv.getInt16(i * 4, true) / 32768; r[i] = dv.getInt16(i * 4 + 2, true) / 32768; }
+        var now = actx.currentTime;
+        if (aNext < now) { aNext = now + AUDIO_CUSHION; }            /* ran dry: build the cushion again */
+        if (aNext - now > AUDIO_MAX) { return; }                       /* too far behind the picture: skip */
+        var src = actx.createBufferSource();
+        src.buffer = buf;
+        src.connect(actx.destination);
+        src.start(aNext);
+        aNext += n / 48000;
+    }
+
+    /* ---- stats (Info or the blue button) ---- */
+    setInterval(function () {
+        var dt = (Date.now() - statT) / 1000;
+        statT = Date.now();
+        var fps = frames / dt, mbps = (bytes - lastBytes) * 8 / dt / 1e6;
+        frames = 0; lastBytes = bytes;
+        if (statsOn) {
+            var lag = video.buffered.length ? video.buffered.end(video.buffered.length - 1) - video.currentTime : 0;
+            statsEl.textContent = fps.toFixed(1) + ' fps  ' + mbps.toFixed(1) + ' Mbps  queue ' + Math.round(lag * 1000) + ' ms' +
+                (mux ? '  ' + mux.width + 'x' + mux.height : '');
+        }
+    }, 1000);
+
+    /* ---- start ---- */
+    if (typed) { connect(typed); }
+    else { setStatus('Type the Switch\'s address', 'Number keys; the red button or the arrow types a dot.'); }
+})();

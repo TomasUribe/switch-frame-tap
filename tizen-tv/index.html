@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=1920, height=1080">
+<title>Switch Frame Tap</title>
+<link rel="stylesheet" href="style.css">
+<script src="$WEBAPIS/webapis/webapis.js"></script>
+</head>
+<body>
+<video id="video" autoplay muted></video>
+<div id="home">
+    <div class="card">
+        <div class="title">Switch Frame Tap</div>
+        <div id="status" class="status">Starting...</div>
+        <div id="detail" class="detail"></div>
+        <div class="ip">Switch address: <span id="ip"></span><span class="cursor">_</span></div>
+        <div class="hint">Number keys type the Switch's address (the Switch Frame Tap app on the Switch shows it) &middot;
+            &#9664; deletes &middot; Enter connects &middot; Back quits</div>
+        <div class="hint">On the Switch: Connection = network in the Switch Frame Tap app, then restart it once.</div>
+    </div>
+</div>
+<div id="stats"></div>
+<script src="mp4mux.js"></script>
+<script src="main.js"></script>
+</body>
+</html>
