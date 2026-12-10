@@ -12,7 +12,7 @@
     /* the queue is kept short by playing a little faster, never by seeking
      * while it is near: a seek makes the TV's decoder start over from a
      * keyframe (measured on a 2018 TV: 46 seeks in 4 s, playback stalled) */
-    var tune = window.sftTune = { ok: 0.30, fast: 0.60, jump: 2.0, k1: 0.9, k2: 0.75 };   /* below ~0.2 s queued a 2018 TV stalls */
+    var tune = window.sftTune = { ok: 0.30, fast: 0.50, jump: 0.8, k1: 0.85, k2: 0.6 };   /* below ~0.2 s queued a 2018 TV stalls */
     var AUDIO_CUSHION = 0.06, AUDIO_MAX = 0.18;
 
     var video = document.getElementById('video');
@@ -232,6 +232,7 @@
             if (!MediaSource.isTypeSupported(type)) { type = 'video/mp4; codecs="avc1.640028"'; }
             try { sb = ms.addSourceBuffer(type); } catch (e) { setStatus('This TV cannot play the stream', String(e)); return; }
             try { sb.mode = 'segments'; } catch (e) { }
+            try { ms.duration = Infinity; } catch (e) { }   /* live: some engines buffer less */
             sb.addEventListener('updateend', function () { dbg.appendMs += performance.now() - appendT0; feed(); });
             feed();
         });
@@ -283,7 +284,7 @@
         var lag = end - 0.05 - video.currentTime;   /* the last frame's 50 ms is not a queue */
         if (lag > tune.jump && Date.now() - lastJump > 3000) {
             lastJump = Date.now();
-            video.currentTime = end - 0.05;          /* far behind (a stall): once, then let it settle */
+            video.currentTime = end - 0.05 - tune.ok;   /* far behind (a stall): once, then let it settle */
         }
         if (Date.now() - lastTrim > 5000) { lastTrim = Date.now(); trim(false); }
     }, 200);
