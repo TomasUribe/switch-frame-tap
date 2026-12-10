@@ -146,6 +146,7 @@ namespace ams::mitm::applet {
          * and renames exefs.nsp); looked at every 10 s. Everyone else keeps
          * v0.7.20's Album handling: no NeedHeadroom waits, no tight margin
          * beside hbmenu, no boot seeding. */
+        constinit bool g_cardsnx = false;   /* v0.7.27 (#142, #144): the SwitchU stand-in is CardsNX */
         bool SwitchUInstalled() {
             static u64 s_checked_ns = 0;
             static bool s_installed = false;
@@ -155,7 +156,8 @@ namespace ams::mitm::applet {
                 fs::DirectoryEntryType t, q;
                 /* v0.7.27 (#142): CardsNX, a SwitchU fork, keeps its settings in config/CardsNX */
                 const auto dir = [&](const char *path) { return R_SUCCEEDED(fs::GetEntryType(std::addressof(t), path)) && t == fs::DirectoryEntryType_Directory; };
-                s_installed = (dir("sdmc:/config/SwitchU") || dir("sdmc:/config/CardsNX")) &&
+                g_cardsnx = dir("sdmc:/config/CardsNX");
+                s_installed = (dir("sdmc:/config/SwitchU") || g_cardsnx) &&
                               R_SUCCEEDED(fs::GetEntryType(std::addressof(q), "sdmc:/atmosphere/contents/0100000000001000/exefs.nsp")) && q == fs::DirectoryEntryType_File;
             }
             return s_installed;
@@ -193,10 +195,13 @@ namespace ams::mitm::applet {
             }
             os::CloseNativeHandle(h);
             if (modules == 0) { return true; }   /* not looked at: as before, and again next time */
-            const bool menu = st.IsHbl() && modules <= 2 && biggest >= (1ull << 20);
+            /* v0.7.27 (#142, #144): CardsNX starts its menu in 100D without
+             * the hbl flag (one 23 MB module); the real Album is also one
+             * module without it (13 MB) - with CardsNX installed, 100D is its menu */
+            const bool menu = (st.IsHbl() || (SwitchUInstalled() && g_cardsnx)) && modules <= 2 && biggest >= (1ull << 20);
             s_known.store(pid.value << 1 | (menu ? 1 : 0), std::memory_order_relaxed);
             LogLine("donor: 100D (pid %llu) is %s - %u code module(s), the biggest %llu KB, hbl flag %u", static_cast<unsigned long long>(pid.value),
-                    menu ? "SwitchU's menu" : st.IsHbl() ? "hbmenu" : "the Album", modules, static_cast<unsigned long long>(biggest >> 10), st.IsHbl() ? 1u : 0u);
+                    menu ? (g_cardsnx ? "CardsNX's menu" : "SwitchU's menu") : st.IsHbl() ? "hbmenu" : "the Album", modules, static_cast<unsigned long long>(biggest >> 10), st.IsHbl() ? 1u : 0u);
             return menu;
         }
         bool SwitchURunning() {
