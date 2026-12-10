@@ -6751,6 +6751,7 @@ namespace ams::mitm::applet {
                         const u32 nsep = FindSlotCandidates(dbg, buf_bytes, slot_off, nslots, true, all, MaxScan, all_devc);
                         if (nsep >= nslots) {
                             nall = nsep;
+                            sep_layout = true;   /* the first guess and the pruning below as for one object per slot */
                             LogLine("   %s: split swapchain pool - switched to per-slot candidate search (%u buffers)", who, nall);
                         }
                     }
