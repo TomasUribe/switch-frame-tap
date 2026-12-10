@@ -360,6 +360,14 @@ viewer on the Pi and starts it at boot on the HDMI display - the Lite plugs in
 over USB, with a 3D-printed case (#96). A separate project, not made or checked
 here.
 
+**Small-board USB-to-HDMI docks:** VLPLAY-Games' [sysdvr-lite](https://github.com/VLPLAY-Games/sysdvr-lite)
+runs without a desktop or a PC during use. **Orange Pi Zero 2W** (Allwinner H618,
+Armbian / Debian 13 arm64) is its primary platform; **Raspberry Pi Zero 2 W**
+support is [experimental, in a separate branch](https://github.com/VLPLAY-Games/sysdvr-lite/tree/feature/rpi-zero-2w/platforms/rpi-zero-2w).
+It provides a project-specific USB-only Switch package. A third-party project,
+maintained separately; installation, compatibility and limitations are documented
+there.
+
 On all of them, the viewer opens a window that says what it is waiting for (the
 Switch, its USB driver, or a game) and lists its keys; the same screen comes
 back whenever the game is closed or not on screen (the HOME menu) instead of
