@@ -27,7 +27,7 @@ the viewer on your PC, start a game.
 - **USB or network**: a USB-C cable in handheld mode, Wi-Fi or LAN when docked.
 - **Game sound** included, also in games that block recording (optional).
 - **Low latency**: about 45 ms (720p) to 60 ms (1080p) from the game to your PC.
-- **Viewers for Windows, Linux, macOS and Android / Android TV**, with one Settings panel for everything.
+- **Viewers for Windows, Linux, macOS and Android / Android TV**, with one Settings panel for everything - and a Samsung TV app (beta).
 - **The HOME menu and the console's overlays** can stream too (opt-in): the
   volume bar, the quick settings, the power menu and Tesla / Ultrahand menus
   on top of the game.
@@ -345,6 +345,22 @@ Google TV, phones, tablets). Install `switch-frame-tap-<version>-android.apk`
 with a file manager that can install apps (Android asks once to allow it). It
 plays the stream over the network (set the Switch's Connection to Network) or
 USB, with sound. Made by didix16.
+
+**2e. Samsung TV** (v0.7.27, beta; Tizen TVs from 2017 on). Install
+`switch-frame-tap-<version>-samsung-tv.wgt` - a Samsung TV takes apps from a
+PC in developer mode: on the TV, Apps, type 1 2 3 4 5 on the remote, turn
+Developer mode on with this PC's address and restart the TV; on the PC, with
+[Tizen Studio](https://developer.tizen.org/development/tizen-studio/download)'s
+command-line tools, `sdb connect <TV address>` and
+`tizen install -n switch-frame-tap-<version>-samsung-tv.wgt -t <TV model>`
+(the model is what `sdb devices` lists). If the TV refuses it, sign the app
+from `tizen-tv/` with your own certificate (`tizen package -t wgt -s <your
+profile> -- tizen-tv`). Set the Switch's Connection to Network; in the app
+type the Switch's address with the number keys (the red button types a dot).
+It plays through the TV's own video player, which buffers: on a 2018 TV the
+picture is a few tenths of a second behind - fine for watching and slow
+games, too much for fast ones. For playing on a TV, an Android TV stick with
+the Android app is quicker. Uses port 9952 on the Switch (WebSocket).
 
 **HarmonyOS** (phones, tablets, PCs and 2-in-1s on HarmonyOS 5.0 or later):
 [NSSFT](https://appgallery.huawei.com/app/detail?id=wilk.sft.next) on
