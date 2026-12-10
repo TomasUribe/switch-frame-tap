@@ -3285,7 +3285,7 @@ namespace ams::mitm::applet {
                 if (run_parts > 1 && run_size > want && run_size < run_best_size) { run_best = run_base; run_best_size = run_size; }
                 run_size = 0; run_parts = 0;
             };
-            for (u32 steps = 0; steps < 4000; ++steps) {
+            for (u32 steps = 0; steps < 16384; ++steps) {
                 ::ams::svc::MemoryInfo mi = {};
                 ::ams::svc::PageInfo   pi = {};
                 if (!DbgQuery(dbg, std::addressof(mi), std::addressof(pi), addr) || mi.size == 0) { break; }
@@ -3365,7 +3365,7 @@ namespace ams::mitm::applet {
             for (u32 k = 0; k < nslots; ++k) { if (slot_off[k] + buf > span) { span = slot_off[k] + buf; } }
             u64 addr = 0;
             u32 n = 0;
-            for (u32 steps = 0; steps < 4000 && n < max; ++steps) {
+            for (u32 steps = 0; steps < 16384 && n < max; ++steps) {
                 ::ams::svc::MemoryInfo mi = {};
                 ::ams::svc::PageInfo   pi = {};
                 if (!DbgQuery(dbg, std::addressof(mi), std::addressof(pi), addr) || mi.size == 0) { break; }
@@ -3413,7 +3413,7 @@ namespace ams::mitm::applet {
                     run_base = run_end = 0;
                 };
                 addr = 0;
-                for (u32 steps = 0; steps < 4000 && n < max; ++steps) {
+                for (u32 steps = 0; steps < 16384 && n < max; ++steps) {
                     ::ams::svc::MemoryInfo mi = {};
                     ::ams::svc::PageInfo pi = {};
                     if (!DbgQuery(dbg, std::addressof(mi), std::addressof(pi), addr) || mi.size == 0) { break; }
@@ -3470,6 +3470,15 @@ namespace ams::mitm::applet {
                     *base = s_base;
                     return true;
                 }
+            }
+            /* Split large pools (e.g. Pokemon Scarlet/Violet's 280 MB object with holes):
+             * fall back to locating a single slot buffer size so PrepareSlots can match
+             * the per-slot buffers individually. */
+            if (geo.num_slots > 0 && geo.buf_size > 0 && want > geo.buf_size &&
+                FindSwapchainBySize(dbg, geo.buf_size, base)) {
+                LogLine("   %s: swapchain (%llu B) split/not contiguous; falling back to per-slot search (%u B) at 0x%010llx",
+                        who, static_cast<unsigned long long>(want), geo.buf_size, static_cast<unsigned long long>(*base));
+                return true;
             }
             return false;
         }
@@ -6737,7 +6746,14 @@ namespace ams::mitm::applet {
                     static constexpr u32 MaxScan = 192;
                     static u64 all[MaxScan];
                     static u32 all_devc[MaxScan];
-                    const u32 nall = FindSlotCandidates(dbg, buf_bytes, slot_off, nslots, sep_layout, all, MaxScan, all_devc);
+                    u32 nall = FindSlotCandidates(dbg, buf_bytes, slot_off, nslots, sep_layout, all, MaxScan, all_devc);
+                    if (nall < nslots && !sep_layout) {
+                        const u32 nsep = FindSlotCandidates(dbg, buf_bytes, slot_off, nslots, true, all, MaxScan, all_devc);
+                        if (nsep >= nslots) {
+                            nall = nsep;
+                            LogLine("   %s: split swapchain pool - switched to per-slot candidate search (%u buffers)", who, nall);
+                        }
+                    }
                     ncand = 0;
                     if (nall <= MaxSlotCand) {
                         for (u32 c = 0; c < nall; ++c) { cand[c] = all[c]; devc[c] = all_devc[c]; }
