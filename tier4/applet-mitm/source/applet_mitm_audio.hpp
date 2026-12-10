@@ -43,3 +43,5 @@ namespace ams::mitm::applet {
     void AudioOutFeed(const u8 *pcm, size_t n, u32 channels, size_t &cursor);
 
 }
+
+namespace ams::mitm::applet { bool AudioMenuSource(); }
