@@ -596,15 +596,104 @@ static int g_set_cat = 0;
 static int g_set_side = 1;                 /* the keys are on the category list (not the rows) */
 static int g_set_top_rail = 0;             /* portrait: categories across the top (SwitchU-style) */
 static const char *const g_set_cats[] = { "Connection", "Display", "Picture", "Sound", "Controller", "Dock and recording", "Help and updates" };
-/* Short labels for the portrait top rail so chips fit a tall narrow window. */
-static const char *const g_set_cats_short[] = { "Conn", "Display", "Picture", "Sound", "Pad", "Dock", "Help" };
 #define SET_NCATS 7
 static int ui_cat_on(int c) { return g_set_cat == c; }
+
+/* Compact category glyphs for the portrait top rail (page title is in the content header).
+ * hole matches the chip fill so “cutouts” stay clean. */
+static void ui_setcat_icon(SDL_Renderer *ren, float cx, float cy, float s, int cat, SDL_Color ink, SDL_Color hole)
+{
+    const float u = s / 24.f;
+    switch (cat) {
+    case 0: { /* Connection: plug */
+        ui_rrect(ren, cx - 2.6f * u, cy - 8.f * u, 2.0f * u, 5.5f * u, 0.7f * u, ink);
+        ui_rrect(ren, cx + 0.6f * u, cy - 8.f * u, 2.0f * u, 5.5f * u, 0.7f * u, ink);
+        ui_rrect(ren, cx - 5.5f * u, cy - 3.f * u, 11.f * u, 10.f * u, 2.2f * u, ink);
+        ui_rrect(ren, cx - 3.5f * u, cy - 1.2f * u, 7.f * u, 6.5f * u, 1.4f * u, hole);
+        break;
+    }
+    case 1: { /* Display: monitor */
+        ui_rrect(ren, cx - 9.5f * u, cy - 7.5f * u, 19.f * u, 13.f * u, 2.2f * u, ink);
+        ui_rrect(ren, cx - 7.5f * u, cy - 5.5f * u, 15.f * u, 9.f * u, 1.4f * u, hole);
+        ui_rrect(ren, cx - 1.4f * u, cy + 5.5f * u, 2.8f * u, 3.2f * u, 0.8f * u, ink);
+        ui_rrect(ren, cx - 5.5f * u, cy + 8.2f * u, 11.f * u, 2.2f * u, 1.0f * u, ink);
+        break;
+    }
+    case 2: { /* Picture: framed landscape */
+        ui_rrect(ren, cx - 9.f * u, cy - 7.5f * u, 18.f * u, 15.f * u, 2.0f * u, ink);
+        ui_rrect(ren, cx - 7.2f * u, cy - 5.7f * u, 14.4f * u, 11.4f * u, 1.2f * u, hole);
+        ui_rrect(ren, cx + 2.5f * u, cy - 3.8f * u, 3.6f * u, 3.6f * u, 1.8f * u, ink);
+        ui_rrect(ren, cx - 6.5f * u, cy + 1.5f * u, 7.5f * u, 4.5f * u, 1.0f * u, ink);
+        ui_rrect(ren, cx - 1.5f * u, cy - 0.5f * u, 8.5f * u, 6.5f * u, 1.0f * u, ink);
+        break;
+    }
+    case 3: { /* Sound: speaker + waves */
+        ui_rrect(ren, cx - 8.5f * u, cy - 3.2f * u, 5.5f * u, 6.4f * u, 1.2f * u, ink);
+        ui_rrect(ren, cx - 3.5f * u, cy - 5.5f * u, 5.0f * u, 11.f * u, 1.4f * u, ink);
+        ui_rrect(ren, cx + 3.0f * u, cy - 4.5f * u, 2.0f * u, 9.0f * u, 1.0f * u, ink);
+        ui_rrect(ren, cx + 6.2f * u, cy - 6.5f * u, 2.0f * u, 13.f * u, 1.0f * u, ink);
+        break;
+    }
+    case 4: { /* Controller: reuse pad glyph */
+        ui_pad_init(ren);
+        if (g_ui_pad) {
+            const float d = s * 0.92f;
+            SDL_SetTextureColorMod(g_ui_pad, ink.r, ink.g, ink.b);
+            SDL_SetTextureAlphaMod(g_ui_pad, ink.a);
+            SDL_FRect g = { cx - d * 0.5f, cy - d * 0.5f, d, d };
+            SDL_RenderCopyF(ren, g_ui_pad, NULL, &g);
+        } else {
+            ui_rrect(ren, cx - 9.f * u, cy - 4.5f * u, 18.f * u, 9.f * u, 3.5f * u, ink);
+        }
+        break;
+    }
+    case 5: { /* Dock + recording */
+        ui_rrect(ren, cx - 4.5f * u, cy - 8.f * u, 9.f * u, 12.f * u, 2.0f * u, ink);
+        ui_rrect(ren, cx - 3.0f * u, cy - 6.5f * u, 6.f * u, 8.5f * u, 1.2f * u, hole);
+        ui_rrect(ren, cx - 9.5f * u, cy + 4.5f * u, 19.f * u, 4.5f * u, 1.8f * u, ink);
+        ui_rrect(ren, cx + 4.5f * u, cy - 8.5f * u, 4.2f * u, 4.2f * u, 2.1f * u, UI_BAD);
+        break;
+    }
+    case 6: { /* Help */
+        ui_rrect(ren, cx - 9.f * u, cy - 9.f * u, 18.f * u, 18.f * u, 9.f * u, ink);
+        ui_rrect(ren, cx - 7.f * u, cy - 7.f * u, 14.f * u, 14.f * u, 7.f * u, hole);
+        text_draw(ren, "?", (int)cx, (int)(cy - ui_px(14) * 0.55f), ui_px(14), 1, ink, 1);
+        break;
+    }
+    default: break;
+    }
+}
+
+/* Keyboard legend that wraps to as many rows as needed. draw=0 measures only. */
+static float ui_hints_layout(SDL_Renderer *ren, float x0, float y0, float max_w,
+                             const char *const *keys, const char *const *labs, int n, int draw)
+{
+    const float row_h = ui_d(28), gap = ui_d(14), key_gap = ui_d(6);
+    float kx = x0, ky = y0;
+    int rows = 1;
+    for (int i = 0; i < n; i++) {
+        const float kw = (float)text_width(keys[i], ui_px(13), 1) + ui_d(14);
+        const float lw = (float)text_width(labs[i], ui_px(13), 0);
+        const float need = kw + key_gap + lw + gap;
+        if (kx > x0 + 0.5f && kx + need - gap > x0 + max_w) {
+            kx = x0;
+            ky += row_h;
+            rows++;
+        }
+        if (draw) {
+            ui_key(ren, kx, ky, keys[i]);
+            text_draw(ren, labs[i], (int)(kx + kw + key_gap), (int)(ky + ui_d(3)), ui_px(13), 0, UI_DIM, 0);
+        }
+        kx += need;
+    }
+    (void)rows;
+    return ky + row_h - y0;
+}
 
 static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
 {
     /* Landscape + wide enough: category list on the left. Portrait / tall card:
-     * put categories on a top rail so the content column keeps full width
+     * icon category rail across the top so the content column keeps full width
      * (same idea as SwitchU Settings top tabs). */
     g_set_top_rail = 0;
     const int tall_card = ph > pw * 1.05f;
@@ -612,41 +701,34 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
         g_set_top_rail = 1;
         ui_hit(x0, y0, pw, ph, H_PANEL, 0);
         ui_rrect(ren, x0, y0, pw, ph, ui_d(14), (SDL_Color){ UI_BG.r, UI_BG.g, UI_BG.b, 252 });
-        text_draw(ren, "Settings", (int)(x0 + ui_d(20)), (int)(y0 + ui_d(16)), ui_px(22), 1, UI_INK, 0);
+        text_draw(ren, "Settings", (int)(x0 + ui_d(16)), (int)(y0 + ui_d(14)), ui_px(20), 1, UI_INK, 0);
+        ui_button(ren, x0 + pw - ui_d(12), 0, y0 + ui_d(10), "Close", UI_SURF2, UI_INK, H_CLOSE, 0, 1);
 
-        const float inset = ui_d(12), gap = ui_d(6), chip_h = ui_d(34);
-        float cx = x0 + inset;
-        float cy = y0 + ui_d(50);
-        float row_bottom = cy + chip_h;
+        const float inset = ui_d(10), gap = ui_d(5);
+        float chip = (pw - 2.f * inset - gap * (SET_NCATS - 1)) / (float)SET_NCATS;
+        if (chip > ui_d(46)) chip = ui_d(46);
+        if (chip < ui_d(32)) chip = ui_d(32);
+        const float row_w = chip * SET_NCATS + gap * (SET_NCATS - 1);
+        float cx = x0 + (pw - row_w) * 0.5f;
+        const float cy = y0 + ui_d(46);
         for (int c = 0; c < SET_NCATS; c++) {
-            const char *lab = g_set_cats_short[c];
-            const float tw = (float)text_width(lab, ui_px(14), 1);
-            float chip_w = tw + ui_d(22);
-            if (chip_w < ui_d(56)) chip_w = ui_d(56);
-            if (cx + chip_w > x0 + pw - inset && cx > x0 + inset + 0.5f) {
-                cx = x0 + inset;
-                cy = row_bottom + gap;
-                row_bottom = cy + chip_h;
-            }
-            const int sel = c == g_set_cat, hov = ui_in(cx, cy, chip_w, chip_h);
-            if (sel || hov)
-                ui_rrect(ren, cx, cy, chip_w, chip_h, ui_d(8),
-                         sel ? UI_SURF : (SDL_Color){ 52, 52, 52, 255 });
+            const int sel = c == g_set_cat, hov = ui_in(cx, cy, chip, chip);
+            SDL_Color chip_bg = sel ? UI_SURF : (hov ? (SDL_Color){ 52, 52, 52, 255 }
+                                                    : (SDL_Color){ 50, 50, 50, 255 });
             if (sel && g_set_side && g_ui_kbd) {
-                ui_rrect(ren, cx - ui_d(2), cy - ui_d(2), chip_w + ui_d(4), chip_h + ui_d(4),
-                         ui_d(9), UI_ACC);
-                ui_rrect(ren, cx, cy, chip_w, chip_h, ui_d(8), UI_SURF);
+                ui_rrect(ren, cx - ui_d(2), cy - ui_d(2), chip + ui_d(4), chip + ui_d(4),
+                         ui_d(11), UI_ACC);
             }
+            ui_rrect(ren, cx, cy, chip, chip, ui_d(10), chip_bg);
             if (sel)
-                ui_rrect(ren, cx + ui_d(6), cy + chip_h - ui_d(5), chip_w - ui_d(12), ui_d(3),
+                ui_rrect(ren, cx + ui_d(8), cy + chip - ui_d(5), chip - ui_d(16), ui_d(3),
                          ui_d(1.5f), UI_ACC);
-            text_draw(ren, lab, (int)(cx + chip_w * 0.5f),
-                      (int)(cy + (chip_h - ui_px(14) * 1.25f) * 0.5f),
-                      ui_px(14), 1, sel ? UI_ACC : UI_INK, 1);
-            ui_hit(cx, cy, chip_w, chip_h, H_SETCAT, c);
-            cx += chip_w + gap;
+            ui_setcat_icon(ren, cx + chip * 0.5f, cy + chip * 0.48f, chip * 0.55f, c,
+                           sel ? UI_ACC : UI_INK, chip_bg);
+            ui_hit(cx, cy, chip, chip, H_SETCAT, c);
+            cx += chip + gap;
         }
-        const float rail_h = (row_bottom + ui_d(12)) - y0;
+        const float rail_h = (cy + chip + ui_d(12)) - y0;
         fill(ren, (int)(x0 + ui_d(16)), (int)(y0 + rail_h - ui_d(2)),
              (int)(pw - ui_d(32)), 1, (SDL_Color){ 74, 74, 74, 255 });
         y0 += rail_h;
@@ -693,15 +775,42 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
     SDL_FRect edge = { x0, y0, 1, ph };
     SDL_RenderFillRectF(ren, &edge);
 
-    /* Chrome sizes: reclaim vertical space before the scroll clip breaks. */
+    /* Chrome sizes: reclaim vertical space before the scroll clip breaks.
+     * Portrait footer wraps the key legend onto as many rows as needed. */
     const int show_footer = ph >= ui_d(360);
-    float head_h = ph >= ui_d(280) ? ui_d(76) : ui_d(52);
+    float head_h = g_set_top_rail ? ui_d(56) : (ph >= ui_d(280) ? ui_d(76) : ui_d(52));
     float foot_h = show_footer ? ui_d(44) : ui_d(6);
+    if (show_footer) {
+        const float hint_w = pw - 2.f * pad;
+        if (g_ui_page == 1) {
+            if (g_pcap_dev) {
+                const char *keys[] = { "Esc", "Delete" };
+                const char *labs[] = { "cancel", "clear" };
+                float need = ui_d(12) + ui_d(26) + ui_hints_layout(ren, 0, 0, hint_w, keys, labs, 2, 0) + ui_d(8);
+                if (need > foot_h) foot_h = need;
+            } else {
+                const char *keys[] = { "Esc", "Up/Down", "Enter", "Delete" };
+                const char *labs[] = { "close", "move", "change", "clear" };
+                float need = ui_d(12) + ui_hints_layout(ren, 0, 0, hint_w, keys, labs, 4, 0) + ui_d(8);
+                if (need > foot_h) foot_h = need;
+            }
+        } else if (g_set_top_rail) {
+            const char *keys[] = { "Esc", "Left/Right", "Up/Down", "Enter" };
+            const char *labs[] = { "close", "category", "move", "change" };
+            float need = ui_d(12) + ui_hints_layout(ren, 0, 0, hint_w, keys, labs, 4, 0) + ui_d(8);
+            if (need > foot_h) foot_h = need;
+        } else {
+            const char *keys[] = { "Esc", "Up/Down", "Left/Right", "PgUp/PgDn" };
+            const char *labs[] = { "close", "move", "change", "category" };
+            float need = ui_d(12) + ui_hints_layout(ren, 0, 0, hint_w, keys, labs, 4, 0) + ui_d(8);
+            if (need > foot_h) foot_h = need;
+        }
+    }
     float top = y0 + head_h, bottom = y0 + ph - foot_h;
     if (bottom < top + ui_d(120)) { head_h = ui_d(48); foot_h = ui_d(4); top = y0 + head_h; bottom = y0 + ph - foot_h; }
     if (bottom <= top + ui_d(48)) {
         text_draw(ren, g_ui_page == 1 ? "Controller" : "Settings", (int)cx, (int)(y0 + ui_d(16)), ui_px(20), 1, UI_INK, 0);
-        ui_button(ren, xr, 0, y0 + ui_d(14), "Close", UI_SURF2, UI_INK, H_CLOSE, 0, 1);
+        if (!g_set_top_rail) ui_button(ren, xr, 0, y0 + ui_d(14), "Close", UI_SURF2, UI_INK, H_CLOSE, 0, 1);
         text_draw(ren, "Resize the window larger to use this", (int)(x0 + pw * 0.5f), (int)(y0 + ph * 0.5f), ui_px(15), 0, UI_DIM, 1);
         return;
     }
@@ -1074,59 +1183,43 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
               head_h >= ui_d(70) ? ui_px(24) : ui_px(20), 1, UI_INK, 0);
     {
         const float by = y0 + (head_h >= ui_d(70) ? ui_d(22) : ui_d(12));
-        const float cw = ui_button(ren, xr, 0, by, "Close", UI_SURF2, UI_INK, H_CLOSE, 0, 1);
-        if (g_ui_page == 1) ui_button(ren, xr - cw - ui_d(8), 0, by, "Settings", UI_SURF2, UI_INK, H_PADBACK, 0, 1);
+        if (g_ui_page == 1) {
+            const float cw = ui_button(ren, xr, 0, by, "Close", UI_SURF2, UI_INK, H_CLOSE, 0, 1);
+            ui_button(ren, xr - cw - ui_d(8), 0, by, "Settings", UI_SURF2, UI_INK, H_PADBACK, 0, 1);
+        } else if (!g_set_top_rail) {
+            ui_button(ren, xr, 0, by, "Close", UI_SURF2, UI_INK, H_CLOSE, 0, 1);
+        }
     }
     SDL_SetRenderDrawColor(ren, UI_LINE.r, UI_LINE.g, UI_LINE.b, UI_LINE.a);
     SDL_FRect l1 = { x0 + 1, top - 1, pw - 1, 1 }, l2 = { x0 + 1, bottom, pw - 1, 1 };
     SDL_RenderFillRectF(ren, &l1);
     SDL_RenderFillRectF(ren, &l2);
     if (show_footer && g_ui_page == 1) {
-        float kx = cx;
+        const float hint_w = pw - 2.f * pad;
+        float ky = bottom + ui_d(12);
         if (g_pcap_dev) {
-            text_draw(ren, g_pcap_dev == 1 ? "Press the key you want" : "Press the button you want", (int)kx, (int)(bottom + ui_d(14)), ui_px(13), 1, UI_ACC, 0);
-            kx += text_width(g_pcap_dev == 1 ? "Press the key you want" : "Press the button you want", ui_px(13), 1) + ui_d(14);
-            kx += ui_key(ren, kx, bottom + ui_d(12), "Esc") + ui_d(6);
-            text_draw(ren, "cancel", (int)kx, (int)(bottom + ui_d(14)), ui_px(13), 0, UI_DIM, 0);
-            kx += text_width("cancel", ui_px(13), 0) + ui_d(14);
-            kx += ui_key(ren, kx, bottom + ui_d(12), "Delete") + ui_d(6);
-            text_draw(ren, "clear", (int)kx, (int)(bottom + ui_d(14)), ui_px(13), 0, UI_DIM, 0);
+            text_draw(ren, g_pcap_dev == 1 ? "Press the key you want" : "Press the button you want",
+                      (int)cx, (int)ky, ui_px(13), 1, UI_ACC, 0);
+            ky += ui_d(26);
+            const char *keys[] = { "Esc", "Delete" };
+            const char *labs[] = { "cancel", "clear" };
+            ui_hints_layout(ren, cx, ky, hint_w, keys, labs, 2, 1);
         } else {
-            kx += ui_key(ren, kx, bottom + ui_d(12), "Esc") + ui_d(6);
-            text_draw(ren, "close", (int)kx, (int)(bottom + ui_d(14)), ui_px(13), 0, UI_DIM, 0);
-            kx += text_width("close", ui_px(13), 0) + ui_d(14);
-            kx += ui_key(ren, kx, bottom + ui_d(12), "Up/Down") + ui_d(6);
-            text_draw(ren, "move", (int)kx, (int)(bottom + ui_d(14)), ui_px(13), 0, UI_DIM, 0);
-            kx += text_width("move", ui_px(13), 0) + ui_d(14);
-            kx += ui_key(ren, kx, bottom + ui_d(12), "Enter") + ui_d(6);
-            text_draw(ren, "change", (int)kx, (int)(bottom + ui_d(14)), ui_px(13), 0, UI_DIM, 0);
-            kx += text_width("change", ui_px(13), 0) + ui_d(14);
-            kx += ui_key(ren, kx, bottom + ui_d(12), "Delete") + ui_d(6);
-            text_draw(ren, "clear", (int)kx, (int)(bottom + ui_d(14)), ui_px(13), 0, UI_DIM, 0);
+            const char *keys[] = { "Esc", "Up/Down", "Enter", "Delete" };
+            const char *labs[] = { "close", "move", "change", "clear" };
+            ui_hints_layout(ren, cx, ky, hint_w, keys, labs, 4, 1);
         }
     } else if (show_footer) {
-        float kx = cx;
-        kx += ui_key(ren, kx, bottom + ui_d(12), "Esc") + ui_d(6);
-        text_draw(ren, "close", (int)kx, (int)(bottom + ui_d(14)), ui_px(13), 0, UI_DIM, 0);
-        kx += text_width("close", ui_px(13), 0) + ui_d(14);
+        const float hint_w = pw - 2.f * pad;
+        float ky = bottom + ui_d(12);
         if (g_set_top_rail) {
-            kx += ui_key(ren, kx, bottom + ui_d(12), "Left/Right") + ui_d(6);
-            text_draw(ren, "category", (int)kx, (int)(bottom + ui_d(14)), ui_px(13), 0, UI_DIM, 0);
-            kx += text_width("category", ui_px(13), 0) + ui_d(14);
-            kx += ui_key(ren, kx, bottom + ui_d(12), "Up/Down") + ui_d(6);
-            text_draw(ren, "move", (int)kx, (int)(bottom + ui_d(14)), ui_px(13), 0, UI_DIM, 0);
-            kx += text_width("move", ui_px(13), 0) + ui_d(14);
-            kx += ui_key(ren, kx, bottom + ui_d(12), "Enter") + ui_d(6);
-            text_draw(ren, "change", (int)kx, (int)(bottom + ui_d(14)), ui_px(13), 0, UI_DIM, 0);
+            const char *keys[] = { "Esc", "Left/Right", "Up/Down", "Enter" };
+            const char *labs[] = { "close", "category", "move", "change" };
+            ui_hints_layout(ren, cx, ky, hint_w, keys, labs, 4, 1);
         } else {
-            kx += ui_key(ren, kx, bottom + ui_d(12), "Up/Down") + ui_d(6);
-            text_draw(ren, "move", (int)kx, (int)(bottom + ui_d(14)), ui_px(13), 0, UI_DIM, 0);
-            kx += text_width("move", ui_px(13), 0) + ui_d(14);
-            kx += ui_key(ren, kx, bottom + ui_d(12), "Left/Right") + ui_d(6);
-            text_draw(ren, "change", (int)kx, (int)(bottom + ui_d(14)), ui_px(13), 0, UI_DIM, 0);
-            kx += text_width("change", ui_px(13), 0) + ui_d(14);
-            kx += ui_key(ren, kx, bottom + ui_d(12), "PgUp/PgDn") + ui_d(6);
-            text_draw(ren, "category", (int)kx, (int)(bottom + ui_d(14)), ui_px(13), 0, UI_DIM, 0);
+            const char *keys[] = { "Esc", "Up/Down", "Left/Right", "PgUp/PgDn" };
+            const char *labs[] = { "close", "move", "change", "category" };
+            ui_hints_layout(ren, cx, ky, hint_w, keys, labs, 4, 1);
         }
     }
     /* Scrollbar on the right of the content view (works without a mouse wheel). */
