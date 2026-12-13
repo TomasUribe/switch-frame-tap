@@ -596,6 +596,8 @@ static int g_set_cat = 0;
 static int g_set_side = 1;                 /* the keys are on the category list (not the rows) */
 static int g_set_top_rail = 0;             /* portrait: categories across the top (SwitchU-style) */
 static const char *const g_set_cats[] = { "Connection", "Display", "Picture", "Sound", "Controller", "Dock and recording", "Help and updates" };
+/* Compact names when the selected portrait tab expands to show a label. */
+static const char *const g_set_cats_chip[] = { "Connection", "Display", "Picture", "Sound", "Controller", "Dock", "Help" };
 #define SET_NCATS 7
 static int ui_cat_on(int c) { return g_set_cat == c; }
 
@@ -705,28 +707,51 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
         ui_button(ren, x0 + pw - ui_d(12), 0, y0 + ui_d(10), "Close", UI_SURF2, UI_INK, H_CLOSE, 0, 1);
 
         const float inset = ui_d(10), gap = ui_d(5);
-        float chip = (pw - 2.f * inset - gap * (SET_NCATS - 1)) / (float)SET_NCATS;
+        const float avail = pw - 2.f * inset;
+        float chip = (avail - gap * (SET_NCATS - 1)) / (float)SET_NCATS;
         if (chip > ui_d(46)) chip = ui_d(46);
         if (chip < ui_d(32)) chip = ui_d(32);
-        const float row_w = chip * SET_NCATS + gap * (SET_NCATS - 1);
+        /* If leftover width remains after equal icon chips, widen the selected
+         * tab and show its name beside the icon. */
+        float icons_w = chip * SET_NCATS + gap * (SET_NCATS - 1);
+        float spare = avail - icons_w;
+        const char *sel_lab = g_set_cats_chip[g_set_cat];
+        const int lab_px = ui_px(13);
+        float lab_w = (float)text_width(sel_lab, lab_px, 1);
+        float sel_extra = 0.f;
+        int show_sel_lab = 0;
+        const float lab_pad = ui_d(10);
+        if (spare >= lab_w + lab_pad) {
+            show_sel_lab = 1;
+            sel_extra = lab_w + lab_pad;
+        }
+        const float row_w = icons_w + sel_extra;
         float cx = x0 + (pw - row_w) * 0.5f;
         const float cy = y0 + ui_d(46);
         for (int c = 0; c < SET_NCATS; c++) {
-            const int sel = c == g_set_cat, hov = ui_in(cx, cy, chip, chip);
+            const int sel = c == g_set_cat;
+            const float cw = sel ? chip + sel_extra : chip;
+            const int hov = ui_in(cx, cy, cw, chip);
             SDL_Color chip_bg = sel ? UI_SURF : (hov ? (SDL_Color){ 52, 52, 52, 255 }
                                                     : (SDL_Color){ 50, 50, 50, 255 });
             if (sel && g_set_side && g_ui_kbd) {
-                ui_rrect(ren, cx - ui_d(2), cy - ui_d(2), chip + ui_d(4), chip + ui_d(4),
+                ui_rrect(ren, cx - ui_d(2), cy - ui_d(2), cw + ui_d(4), chip + ui_d(4),
                          ui_d(11), UI_ACC);
             }
-            ui_rrect(ren, cx, cy, chip, chip, ui_d(10), chip_bg);
+            ui_rrect(ren, cx, cy, cw, chip, ui_d(10), chip_bg);
             if (sel)
-                ui_rrect(ren, cx + ui_d(8), cy + chip - ui_d(5), chip - ui_d(16), ui_d(3),
+                ui_rrect(ren, cx + ui_d(8), cy + chip - ui_d(5), cw - ui_d(16), ui_d(3),
                          ui_d(1.5f), UI_ACC);
-            ui_setcat_icon(ren, cx + chip * 0.5f, cy + chip * 0.48f, chip * 0.55f, c,
+            const float icon_cx = (sel && show_sel_lab) ? cx + chip * 0.5f : cx + cw * 0.5f;
+            ui_setcat_icon(ren, icon_cx, cy + chip * 0.48f, chip * 0.55f, c,
                            sel ? UI_ACC : UI_INK, chip_bg);
-            ui_hit(cx, cy, chip, chip, H_SETCAT, c);
-            cx += chip + gap;
+            if (sel && show_sel_lab) {
+                text_draw(ren, sel_lab, (int)(cx + chip + ui_d(2)),
+                          (int)(cy + (chip - lab_px * 1.25f) * 0.5f),
+                          lab_px, 1, UI_ACC, 0);
+            }
+            ui_hit(cx, cy, cw, chip, H_SETCAT, c);
+            cx += cw + gap;
         }
         const float rail_h = (cy + chip + ui_d(12)) - y0;
         fill(ren, (int)(x0 + ui_d(16)), (int)(y0 + rail_h - ui_d(2)),
