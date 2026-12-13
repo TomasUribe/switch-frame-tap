@@ -2394,7 +2394,9 @@ static void view_video_copy(SDL_Renderer *ren, SDL_Texture *tex, const SDL_Rect 
     else SDL_QueryTexture(tex, NULL, NULL, &tw, &th);
     if (ow < 1 || oh < 1 || tw < 1 || th < 1) return;
 
-    const int rot = g_orient;
+    /* CW labels: 90°/270° were swapped vs common Switch homebrew — flip the
+     * CopyEx angle so Settings "90°" matches Flip-Grip / SwitchU CW 90°. */
+    const int rot = (g_orient == 90) ? 270 : (g_orient == 270) ? 90 : g_orient;
     const int cw = (rot == 90 || rot == 270) ? th : tw;
     const int ch = (rot == 90 || rot == 270) ? tw : th;
     view_clamp_pan(ow, oh, cw, ch);
