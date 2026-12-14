@@ -56,6 +56,7 @@
 #include "applet_mitm_slotmatch.hpp"
 #include "applet_mitm_idlework.hpp"
 #include "present_wait.hpp"
+#include "stream_delays.hpp"
 #include "frame_pin.hpp"
 #include "encode_poll.hpp"
 #include "applet_mitm_gop.hpp"
@@ -6625,6 +6626,7 @@ namespace ams::mitm::applet {
             u32 fence_waits = 0, fence_timeouts = 0, fence_unknown = 0;
             u32 reread = 0;            /* v0.7.1: reads thrown away - the slot may have been reused mid-read */
             u64 fence_wait_sum = 0, fence_wait_max = 0;
+            u64 capture_sleep_max = 0;   /* longest actual 250 us sleep in this capture */
             size_t arena_base = NvfArenaBase;
             u32 arena_size = NvfArenaSize;
             const NvfLayout *lay = nullptr;    /* M90: nullptr = 720p */
@@ -7269,7 +7271,10 @@ namespace ams::mitm::applet {
                         if (static_cast<s32>(r.value - want) >= 0) { break; }
                         if (armTicksToNs(armGetSystemTick()) - t0 > FenceTimeoutNs) { timed_out = true; break; }
                         if (idle_work.Poll()) { continue; }
+                        const u64 sleep_start = armGetSystemTick();
                         os::SleepThread(TimeSpan::FromMicroSeconds(250));
+                        const u64 slept = armTicksToNs(armGetSystemTick() - sleep_start);
+                        if (slept > capture_sleep_max) { capture_sleep_max = slept; }
                     }
                 }
                 const u64 w = armTicksToNs(armGetSystemTick()) - t0;
@@ -8694,10 +8699,20 @@ namespace ams::mitm::applet {
              * USB/TCP, not its arrival at the viewer. Snapshots are cumulative. */
             const bool timing = live && !uvc;
             FrameIntervals posts;
+            StreamDelays delays{};
             if (timing) { BeginPresentTiming(); }
+            auto log_spike = [&](const char *which, const StreamDelays::Spike &v) {
+                if (!v.gap) { return; }
+                LogLine("   nvstream spike %s start_ms=%llu frame=%u gap=%u selected=%u age=%u capture=%u fence=%u wake=%u"
+                        " vic=%u prepare=%u overlap=%u nvwait=%u copy=%u drain=%u audio=%u report=%u header=%u post=%u"
+                        " core=%d idle=%u ran=%u wall=%u", which, static_cast<unsigned long long>(loop_t0 / 1000000),
+                        v.frame, v.gap, v.selected, v.age, v.capture, v.fence, v.wake, v.vic, v.prepare, v.overlap,
+                        v.nvwait, v.copy, v.drain, v.audio, v.report, v.header, v.post,
+                        v.cpu.core, v.cpu.idle_us, v.cpu.ran_us, v.cpu.wall_us);
+            };
             auto log_intervals = [&](const char *phase, const FrameIntervals &game, u64 elapsed, u32 presented) {
                 const u32 samples = done ? done : 1;
-                LogLine("   nvstream cadence %s: perf1 %s %ux%u start_ms=%llu ms=%llu sent=%u presented=%u skipped=%u errors=%u direct=%u pin_fail=%u"
+                LogLine("   nvstream cadence %s: perf2 %s %ux%u start_ms=%llu ms=%llu sent=%u presented=%u skipped=%u errors=%u direct=%u pin_fail=%u"
                         " read_us=%llu age_us=%llu work50=%u gaps/p95ms/p99ms/>50ms/>100ms/maxus (p capped at 100 ms): game %u/%u/%u/%u/%u/%llu post %u/%u/%u/%u/%u/%llu",
                         phase, g_tx_net ? "TCP" : "USB", L.w, L.h,
                         static_cast<unsigned long long>(loop_t0 / 1000000), static_cast<unsigned long long>(elapsed / 1000000),
@@ -8707,6 +8722,15 @@ namespace ams::mitm::applet {
                         static_cast<unsigned long long>(game.max_gap / 1000),
                         posts.count, posts.PercentileMs(95), posts.PercentileMs(99), posts.over50, posts.over100,
                         static_cast<unsigned long long>(posts.max_gap / 1000));
+                if (phase[0] != 'p') {   /* report and end, outside the regular progress logs */
+                    LogLine("   nvstream delays start_ms=%llu late=%u interrupted=%u selected50=%u capture50=%u wake5=%u"
+                            " vic25=%u encode25=%u transfer25=%u audio_packets=%u combined=%u",
+                            static_cast<unsigned long long>(loop_t0 / 1000000), delays.late, delays.interrupted,
+                            delays.selected_late, delays.capture_late, delays.wake_late, delays.vic_late,
+                            delays.encode_late, delays.transfer_late, audio_seq, batched);
+                    log_spike("worst", delays.worst);
+                    if (delays.worst.frame != delays.latest.frame) { log_spike("latest", delays.latest); }
+                }
             };
             auto snapshot = [&](const char *phase) {
                 if (!timing) { return; }
@@ -8715,7 +8739,12 @@ namespace ams::mitm::applet {
             };
             /* One encode "in flight": submitted, not yet collected. Collecting
              * it waits for NVENC, then sends the frame exactly as before. */
-            struct InFlight { bool active; u32 i; u32 pic; u32 fence; u64 t_submit; bool is_idr; u32 pos; u64 present_ns, rn, vic_ns, t0, t1, flush_ns; u32 crop = 0; bool center = false; };
+            struct InFlight {
+                bool active; u32 i; u32 pic; u32 fence; u64 t_submit; bool is_idr; u32 pos;
+                u64 present_ns, rn, vic_ns, t0, t1, flush_ns;
+                u32 crop = 0; bool center = false;
+                u64 fence_ns = 0, sleep_ns = 0;
+            };
             u64 w_read = 0, w_flush = 0, w_vic = 0, w_enc = 0, w_fence0 = 0;
             u64 w_u_wait = 0, w_u_audio = 0, w_u_hdr = 0, w_u_post = 0;   /* v0.7.21: where the USB time of a frame goes */
             u32 w_u_audio_n = 0, w_u_n = 0;
@@ -8920,6 +8949,11 @@ namespace ams::mitm::applet {
                 u32 c_wall = 0, c_idle = 0, c_ran = 0;
                 s32 c_core = -1;
                 cpu_sample(std::addressof(c_wall), std::addressof(c_idle), std::addressof(c_ran), std::addressof(c_core));
+                if (timing) {
+                    delays.Add(f.i, { f.present_ns, f.t1, f.t1 + f.vic_ns, f.t_submit, w0, t3, t3c,
+                                      t3w, t4, t5, t5h, t6 },
+                               f.fence_ns, f.sleep_ns, { c_wall, c_idle, c_ran, c_core });
+                }
                 if (f.rn > m_read) { m_read = f.rn; }
                 if (f.vic_ns > m_vic) { m_vic = f.vic_ns; }
                 if (enc_wait > m_enc) { m_enc = enc_wait; }
@@ -9041,6 +9075,8 @@ namespace ams::mitm::applet {
                     s.idle_work = { [](void *p) -> bool { return (*static_cast<decltype(hook) *>(p))(); }, std::addressof(hook) };
                 }
                 s.ip_hold = live && ShotRequestPending();   /* a screenshot needs the copy */
+                const u64 fence_before = s.fence_wait_sum;
+                s.capture_sleep_max = 0;
                 const bool got = s.Capture(dbg, slot_base, std::addressof(rn), nullptr, std::addressof(dropped));
                 /* A send can block. Never hold the game's slot across it. */
                 if (got && early && !s.pin.handle) { s.idle_work.Poll(); }
@@ -9160,7 +9196,8 @@ namespace ams::mitm::applet {
                     j.me_in  = mes[(pos - 1) & 1];
                     j.me_out = mes[pos & 1];
                 }
-                fl = InFlight{ true, i, pic++, 0, 0, pos == 0, pos, present_ns, rn, t2 - t1, t0, t1, s.last_flush_ns, s.dyn_out, s.dyn_center };
+                fl = InFlight{ true, i, pic++, 0, 0, pos == 0, pos, present_ns, rn, t2 - t1, t0, t1, s.last_flush_ns,
+                               s.dyn_out, s.dyn_center, s.fence_wait_sum - fence_before, s.capture_sleep_max };
                 if (NvfSubmit(s.x, fl.pic, j, std::addressof(fl.fence), std::addressof(fl.t_submit)) != 0) {
                     fl.active = false; why = "NVENC submit rejected"; end = StreamEnd::Failed; break;
                 }
@@ -9384,11 +9421,7 @@ namespace ams::mitm::applet {
                     static_cast<unsigned long long>(m_read / 1000), static_cast<unsigned long long>(m_vic / 1000),
                     static_cast<unsigned long long>(m_enc / 1000), static_cast<unsigned long long>(m_usbw / 1000),
                     static_cast<unsigned long long>(m_copy / 1000), n_stalls, viewer_gaps);
-            for (u32 k = n_stalls_logged; k < (n_stalls < 8 ? n_stalls : 8); ++k) {
-                LogLine("   nvstream: STALL at frame %u (+%llu ms): read %u us, VIC %u us, NVENC %u us, waiting for the previous USB transfer %u us, copy %u us; core %d idle %u us, this thread ran %u us, of %u us",
-                        stalls[k].frame, static_cast<unsigned long long>(stalls[k].at_ms), stalls[k].read_us, stalls[k].vic_us,
-                        stalls[k].enc_us, stalls[k].usbw_us, stalls[k].copy_us, stalls[k].core, stalls[k].idle_us, stalls[k].ran_us, stalls[k].wall_us);
-            }
+            log_stalls();
             DebugPumpLogStats("nvstream");
             if (size_changes != 0) { LogLine("   nvstream: ended to restart at the game's new picture size"); }
             if (key_requests != 0) { LogLine("   nvstream: %u keyframe(s) the viewer asked for (a new decoder, a recording)", key_requests); }

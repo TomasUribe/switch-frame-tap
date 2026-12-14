@@ -54,6 +54,8 @@ run "NVENC readiness: late status, fence ordering, driver errors and timeout" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/encode_poll_test.cpp -o $tmp/encode_poll_test && $tmp/encode_poll_test"
 run "frame interval percentiles and stall counters" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/frame_intervals_test.cpp -o $tmp/frame_intervals_test && $tmp/frame_intervals_test"
+run "console stall attribution: capture, fence wakeup, encode, previous send, audio and report" \
+    bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/stream_delays_test.cpp -o $tmp/stream_delays_test && $tmp/stream_delays_test"
 run "screenshot PNG: de-swizzle + stored-deflate writer, checked with zlib" \
     bash -c "g++ -std=c++20 -O2 -Itier4/applet-mitm/source tier4/applet-mitm/test/png_test.cpp -lz -o $tmp/png_test && $tmp/png_test >/dev/null"
 run "slot candidates: reject duplicate and overlapping ranges, retain adjacent slots" \

@@ -39,6 +39,22 @@ def main():
     assert timed["memory_boost_setting"] == 0
     assert "clock_sample" not in parse([clock, snapshot("report")])[0]
     assert "clock_sample" not in parse([snapshot("progress"), clock, snapshot("report", start=888)])[1]
+    source = (ROOT / "tier4/applet-mitm/source/applet_mitm_nv.cpp").read_text(encoding="utf-8")
+    def breakdown(kind, values):
+        log = source.split('LogLine("   nvstream ' + kind + ' ', 1)[1].split('",', 1)[0]
+        fmt = "nvstream " + kind + " " + re.sub(r'"\s*"', '', log).replace("%llu", "%d")
+        line = fmt % values
+        assert len(line) < 480
+        return "[    23.457]    " + line + "\n"
+    delays = breakdown("delays", (123, 7, 1, 2, 4, 3, 1, 2, 3, 520, 411))
+    spike = breakdown("spike", ("worst", 123, 57, 84539, 33333, 81220, 66123, 62000, 54000,
+                                1800, 740, 4231, 67, 91, 31, 465, 0, 200, 91, 3, 1002, 417, 84553))
+    sample, = parse([snapshot("report"), delays, spike])
+    assert sample["delays"]["combined"] == 411 and sample["spike_worst"]["wake"] == 54000
+    assert sample["spike_worst"]["core"] == 3 and sample["spike_worst"]["ran"] == 417
+    assert "delays" not in parse([snapshot("report", start=555), delays])[0]
+    assert "spike_worst" not in parse([snapshot("report"), spike[:-18]])[0]
+    assert "delays" not in parse([snapshot("report"), delays, snapshot("report", start=555)])[-1]
     end = ("nvstream: 588 frames sent in 10000 ms -> 58.8 fps (game presented 60.0 fps, "
            "12 presents skipped), 0 encodes with errors\n" + snapshot("session")
            + "nvstream: NVENC polls: 31 fence reads, 89 skipped while waiting for the picture index\n")

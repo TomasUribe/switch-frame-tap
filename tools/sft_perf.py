@@ -14,6 +14,12 @@ CADENCE = re.compile(
     r"((?:[a-z0-9_]+=\d+ )+)gaps/.*?: game ((?:\d+/){5}\d+) post ((?:\d+/){5}\d+)\b")
 VIEW = re.compile(r"viewer cadence: smooth=([01]) gaps/.*?: ((?:\d+/){5}\d+)\b")
 CLOCK = re.compile(r"nvstream age split avg us: .*CPU (\d+) MHz, memory (\d+) MHz")
+BREAKDOWN = re.compile(r"nvstream (delays|spike (?:worst|latest)) start_ms=(\d+) "
+                       r"([a-z0-9_]+=-?\d+(?: [a-z0-9_]+=-?\d+)*)$")
+DELAY_FIELDS = ("late", "interrupted", "selected50", "capture50", "wake5", "vic25", "encode25",
+                "transfer25", "audio_packets", "combined")
+SPIKE_FIELDS = ("frame", "gap", "selected", "age", "capture", "fence", "wake", "vic", "prepare", "overlap",
+                "nvwait", "copy", "drain", "audio", "report", "header", "post", "core", "idle", "ran", "wall")
 COUNTERS = ("start_ms", "ms", "sent", "presented", "skipped", "errors", "direct",
             "pin_fail", "read_us", "age_us", "work50")
 INTERVALS = ("gaps", "p95_ms", "p99_ms", "over50", "over100", "max_us")
@@ -63,6 +69,13 @@ def parse(lines):
         if m := VIEW.match(line):
             view = dict(zip(INTERVALS, map(int, m[2].split("/"))), smooth=bool(int(m[1])))
         if "nvstream" not in line:
+            continue
+        if m := BREAKDOWN.search(line.rstrip()):
+            if rows and rows[-1].get("start_ms") == int(m[2]) and rows[-1]["phase"] in ("session", "report"):
+                fields = DELAY_FIELDS if m[1] == "delays" else SPIKE_FIELDS
+                values = dict(re.findall(r"([a-z0-9_]+)=(-?\d+)", m[3]))
+                if all(k in values for k in fields):
+                    rows[-1][m[1].replace(" ", "_")] = {k: int(values[k]) for k in fields}
             continue
         # Read existing clock samples only when preceded by the matching
         # progress snapshot. A report may start halfway through a session.
@@ -147,6 +160,19 @@ def show(rows):
     if any("view" in r for r in rows):
         print("View measures returns from SDL_RenderPresent. View+ means Smooth pacing was enabled.")
     for r in rows:
+        if d := r.get("delays"):
+            print(f"{r['run']} {d['late']} post gaps in (50, 500] ms, {d['interrupted']} longer. "
+                  f"Selected interval >50 ms in {d['selected50']}, capture age >50 in {d['capture50']}, "
+                  f"fence sleep >5 in {d['wake5']}. VIC / encode window / transport >25 ms in "
+                  f"{d['vic25']} / {d['encode25']} / {d['transfer25']}. Counts can overlap.")
+            print(f"  Combined audio packets {d['combined']} / {d['audio_packets']}")
+        for name in ("spike_worst", "spike_latest"):
+            if v := r.get(name):
+                times = " ".join(f"{k}={v[k]/1000:.2f}" for k in SPIKE_FIELDS[1:18])
+                print(f"  {name[6:]} frame {v['frame']} (ms) {times}")
+                idle = "unknown" if v["idle"] == 0xffffffff else f"{v['idle']/1000:.2f} ms"
+                ran = "unknown" if v["ran"] == 0xffffffff else f"{v['ran']/1000:.2f} ms"
+                print(f"    core {v['core']} idle {idle}, thread ran {ran}, wall {v['wall']/1000:.2f} ms")
         if c := r.get("clock_sample"):
             print(f"{r['run']} sampled at {c['ms']/1000:.1f} s, CPU {c['cpu_mhz']} MHz, memory {c['memory_mhz']} MHz")
         if r.get("memory_boost_setting"):
