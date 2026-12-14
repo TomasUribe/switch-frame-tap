@@ -1445,6 +1445,7 @@ static int reader_main(void *arg)
     Uint64 idle_since = 0, last_audio = 0;
     uint32_t last_pcm = 0;
     int batch_seen = 0;
+    sft_av_probe av_probe = {0};
     const Uint64 freq = SDL_GetPerformanceFrequency();
     while (!g_quit && !g_rd_stop && !g_lost) {
         key_send_pending();
@@ -1529,11 +1530,16 @@ static int reader_main(void *arg)
             last_audio = t;
             last_pcm = (uint32_t)pcm;
         }
-        if (g_trace_path) {
-            p->timing = (wire_timing){last_audio, body, g_a_underruns, g_a_resyncs, wire_bytes, last_pcm, batch};
-            last_audio = 0;
-            last_pcm = 0;
+        if (g_usb_batch && g_usb && g_sock == SOCK_BAD && (hdr.flags & SFT_FLAG_H264) &&
+            sft_av_retry(&av_probe, batch, last_pcm != 0, SDL_GetTicks64())) {
+            fprintf(stderr, "stream: retrying combined audio and video request\n");
+            batch_seen = 0;
+            key_request();
         }
+        if (g_trace_path)
+            p->timing = (wire_timing){last_audio, body, g_a_underruns, g_a_resyncs, wire_bytes, last_pcm, batch};
+        last_audio = 0;
+        last_pcm = 0;
         memset(p->data + hdr.length, 0, 64);
         p->hdr = hdr;
         p->t_hdr = t;

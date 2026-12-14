@@ -10,6 +10,34 @@
 #define SFT_FLAG_AV 512u
 #define SFT_AV_MAX_PCM 32768u
 
+/* Reader-local state, reset on connection. A request can land during the
+ * previous session's last, blocked transfer. If that session then revokes
+ * the capability, re-advertise it once on the new stream. Legacy consoles
+ * must not get an endless succession of expensive keyframe requests. */
+typedef struct {
+    unsigned separate;
+    uint64_t retry_after_ms;
+    int retried;
+} sft_av_probe;
+
+static inline int sft_av_retry(sft_av_probe *probe, int combined, int has_pcm, uint64_t now_ms)
+{
+    if (combined) {
+        probe->separate = 0;
+        probe->retried = 0;
+    } else if (has_pcm && !probe->retried) {
+        /* A large keyframe can legitimately carry its audio separately.
+         * Silent frames carry no information about the negotiation. */
+        if (probe->separate < 12) ++probe->separate;
+        if (probe->separate == 12 && now_ms >= probe->retry_after_ms) {
+            probe->retried = 1;
+            probe->retry_after_ms = now_ms + 5000;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static inline size_t sft_av_offset(size_t video)
 {
     /* Call only after validating video against the stage / receiver limit. */

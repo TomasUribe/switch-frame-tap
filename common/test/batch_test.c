@@ -43,5 +43,17 @@ int main(void)
     assert(!sft_av_split(stage, 0, &v, &a) && !sft_av_split(stage, 12, &v, &a));
     stage[CAP - 4] = 1;
     assert(!sft_av_split(stage, CAP, &v, &a));
-    puts("combined video and PCM framing OK");
+    sft_av_probe probe = {0};
+    for (int i = 0; i < 1000; ++i) assert(!sft_av_retry(&probe, 0, 0, 0));
+    for (int i = 0; i < 11; ++i) assert(!sft_av_retry(&probe, 0, 1, 0));
+    assert(sft_av_retry(&probe, 0, 1, 0));
+    for (int i = 0; i < 10000; ++i) assert(!sft_av_retry(&probe, 0, 1, 6000));
+    probe = (sft_av_probe){0};
+    for (int i = 0; i < 3; ++i) assert(!sft_av_retry(&probe, 1, 1, 100));
+    for (int i = 0; i < 11; ++i) assert(!sft_av_retry(&probe, 0, 1, 600));
+    assert(sft_av_retry(&probe, 0, 1, 700));
+    assert(!sft_av_retry(&probe, 1, 1, 800));
+    for (int i = 0; i < 200; ++i) assert(!sft_av_retry(&probe, 0, 1, 5699));
+    assert(sft_av_retry(&probe, 0, 1, 5700));
+    puts("combined video and PCM framing and bounded retries OK");
 }
