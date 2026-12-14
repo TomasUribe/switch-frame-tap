@@ -33,6 +33,12 @@ def main():
     assert rows[0]["sent_fps"] == 58.8 and rows[0]["game_fps"] == 60
     assert rows[0]["post"]["p99_ms"] == 100 and rows[0]["post"]["max_us"] == 111789
     assert rows[0]["game"]["over50"] == 0 and rows[0]["post"]["over100"] == 2
+    clock = "[    22.500]    nvstream age split avg us: ... CPU 1020 MHz, memory 1331 MHz"
+    timed, = parse(["memory_boost = 0", snapshot("progress", 5000), clock, snapshot("report")])
+    assert timed["clock_sample"] == dict(ms=5000, cpu_mhz=1020, memory_mhz=1331)
+    assert timed["memory_boost_setting"] == 0
+    assert "clock_sample" not in parse([clock, snapshot("report")])[0]
+    assert "clock_sample" not in parse([snapshot("progress"), clock, snapshot("report", start=888)])[1]
     end = ("nvstream: 588 frames sent in 10000 ms -> 58.8 fps (game presented 60.0 fps, "
            "12 presents skipped), 0 encodes with errors\n" + snapshot("session")
            + "nvstream: NVENC polls: 31 fence reads, 89 skipped while waiting for the picture index\n")

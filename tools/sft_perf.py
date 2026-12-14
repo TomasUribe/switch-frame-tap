@@ -7,12 +7,13 @@ import sys
 from pathlib import Path
 
 SUMMARY = re.compile(
-    r"nvstream: (\d+) frames sent in (\d+) ms -> ([\d.]+) fps "
-    r"\(game presented ([\d.]+) fps, (\d+) presents skipped\), (\d+) encodes with errors")
+    r"nvstream: (\d+) frames sent in (\d+) ms -> (\d+(?:\.\d+)?) fps "
+    r"\(game presented (\d+(?:\.\d+)?) fps, (\d+) presents skipped\), (\d+) encodes with errors")
 CADENCE = re.compile(
     r"nvstream cadence (progress|report|session): (control|perf\d+) (USB|TCP) (\d+x\d+) "
     r"((?:[a-z0-9_]+=\d+ )+)gaps/.*?: game ((?:\d+/){5}\d+) post ((?:\d+/){5}\d+)\b")
 VIEW = re.compile(r"viewer cadence: smooth=([01]) gaps/.*?: ((?:\d+/){5}\d+)\b")
+CLOCK = re.compile(r"nvstream age split avg us: .*CPU (\d+) MHz, memory (\d+) MHz")
 COUNTERS = ("start_ms", "ms", "sent", "presented", "skipped", "errors", "direct",
             "pin_fail", "read_us", "age_us", "work50")
 INTERVALS = ("gaps", "p95_ms", "p99_ms", "over50", "over100", "max_us")
@@ -48,6 +49,8 @@ def parse(lines):
     size = None
     view = None
     incomplete = False
+    progress = None
+    boost = None
     for line in lines:
         # The report appends the previous boot and the viewer's own logs.
         # Neither is another session from this boot.
@@ -55,10 +58,17 @@ def parse(lines):
             break
         if line.startswith("console: part of its log"):
             incomplete = True
+        if m := re.match(r"^memory_boost\s*=\s*([01])\s*$", line):
+            boost = int(m[1])
         if m := VIEW.match(line):
             view = dict(zip(INTERVALS, map(int, m[2].split("/"))), smooth=bool(int(m[1])))
         if "nvstream" not in line:
             continue
+        # Read existing clock samples only when preceded by the matching
+        # progress snapshot. A report may start halfway through a session.
+        if progress is not None and (m := CLOCK.search(line)):
+            progress["clock_sample"] = dict(ms=progress["ms"], cpu_mhz=int(m[1]), memory_mhz=int(m[2]))
+        progress = None
         if m := re.search(r"nvstream: encoding (\d+x\d+)", line):
             size = m[1]
             details = None
@@ -77,9 +87,12 @@ def parse(lines):
                     and (details["sent"], details["ms"]) == (row["sent"], row["ms"])):
                 rows.pop()
             if rows and rows[-1].get("start_ms") == row["start_ms"] and rows[-1]["build"] == row["build"]:
-                rows.pop()
+                earlier = rows.pop()
+                if "clock_sample" in earlier:
+                    row["clock_sample"] = earlier["clock_sample"]
             rows.append(row)
             details = row if row["phase"] == "session" else None
+            progress = row if row["phase"] == "progress" else None
         elif details is not None and "nvstream: " in line:
             for pattern, keys in DETAILS:
                 if m := re.search("nvstream: " + pattern, line):
@@ -93,6 +106,8 @@ def parse(lines):
         # The viewer can still save its own intervals without a console.
         # Keep them separate from any older summaries in the report.
         rows.append(dict(phase="report", build="viewer", view=view))
+    if rows and rows[-1]["phase"] == "report" and "game" in rows[-1] and boost is not None:
+        rows[-1]["memory_boost_setting"] = boost
     return rows
 
 
@@ -131,6 +146,11 @@ def show(rows):
     print("Post measures console submission. Percentiles use 1 ms bins. 100* includes all gaps above 99 ms.")
     if any("view" in r for r in rows):
         print("View measures returns from SDL_RenderPresent. View+ means Smooth pacing was enabled.")
+    for r in rows:
+        if c := r.get("clock_sample"):
+            print(f"{r['run']} sampled at {c['ms']/1000:.1f} s, CPU {c['cpu_mhz']} MHz, memory {c['memory_mhz']} MHz")
+        if r.get("memory_boost_setting"):
+            print(f"{r['run']} has memory_boost enabled in config.ini. Check settings for a stock comparison.")
     if len({(r.get("size"), r.get("link")) for r in rows}) > 1:
         print("Check the resolution and connection before comparing these runs.")
 
