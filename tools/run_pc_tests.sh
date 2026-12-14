@@ -56,6 +56,8 @@ run "frame interval percentiles and stall counters" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/frame_intervals_test.cpp -o $tmp/frame_intervals_test && $tmp/frame_intervals_test"
 run "console stall attribution: capture, fence wakeup, encode, previous send, audio and report" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/stream_delays_test.cpp -o $tmp/stream_delays_test && $tmp/stream_delays_test"
+run "matched game windows after a real detach and after stream startup" \
+    bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/capture_probe_test.cpp -o $tmp/capture_probe_test && $tmp/capture_probe_test"
 run "GPU event waits: overlap, deadlines, fallback and mandatory confirmation" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/present_notify_test.cpp -o $tmp/present_notify_test && $tmp/present_notify_test"
 run "screenshot PNG: de-swizzle + stored-deflate writer, checked with zlib" \

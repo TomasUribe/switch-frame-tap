@@ -61,6 +61,7 @@
  *   ./raw-view --app --fullscreen --frame-trace timings.csv --pace-ab 45 --report
  *     optional per-picture timings, off/on/on/off blocks, then normal play
  *   ./raw-view --app --usb-batch  # ask compatible consoles to send PCM with the picture
+ *   ./raw-view --app --gpu-events # experimental USB fence notifications, includes batching
  *   SwitchFrameTap.exe --install-driver DIR  # v0.7.24: what the USB driver button runs elevated (winusb.h)
  *   Fullscreen / maximized picture place:
  *     Alt+drag = pan (clamped in-window), Ctrl+wheel = zoom, Ctrl+click = reset.
@@ -1327,7 +1328,7 @@ static int read_exact(uint8_t *dst, size_t n, int ms)
 #define QN 8
 static const char *g_trace_path;
 static unsigned g_pace_block;
-static int g_start_fullscreen, g_report_after_ab, g_usb_batch;
+static int g_start_fullscreen, g_report_after_ab, g_usb_batch, g_gpu_events;
 typedef struct {
     Uint64 audio, body;
     long underflows, resyncs;
@@ -1421,11 +1422,11 @@ static void key_send_pending(void)
          * tries 150 ms apart. */
         static int tries = 0;
         int n = 0;
-        unsigned char request[16];
+        unsigned char request[20];
         memcpy(request, msg, sizeof(msg_crop));
-        memcpy(request + sizeof(msg_crop), "SFTB", 4);
+        memcpy(request + sizeof(msg_crop), "SFTBSFTE", 8);
         const int rc = libusb_bulk_transfer(g_usb, SFT_EP_OUT, request,
-                                             g_usb_batch ? sizeof(request) : sizeof(msg_crop), &n, 20);
+                                             g_gpu_events ? 20 : g_usb_batch ? 16 : 12, &n, 20);
         if (rc == LIBUSB_ERROR_TIMEOUT && n == 0 && ++tries < 14) { SDL_AtomicSet(&g_want_key, 1); s_retry_at = SDL_GetTicks64() + 150; }
         else { tries = 0; s_retry_at = 0; }
     }
@@ -3761,6 +3762,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--paced")) g_paced = 1;
         else if (!strcmp(argv[i], "--smooth-pacing")) g_pacing = 1;
         else if (!strcmp(argv[i], "--usb-batch")) g_usb_batch = 1;
+        else if (!strcmp(argv[i], "--gpu-events")) g_usb_batch = g_gpu_events = 1;
         else if (!strcmp(argv[i], "--frame-trace") && i + 1 < argc) g_trace_path = argv[++i];
         else if (!strcmp(argv[i], "--pace-ab") && i + 1 < argc) {
             char *end;

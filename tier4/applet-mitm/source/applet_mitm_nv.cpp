@@ -2026,6 +2026,7 @@ namespace ams::mitm::applet {
     constinit std::atomic<bool> g_viewer_key_request{false};
     constinit std::atomic<bool> g_viewer_can_ask{false};
     constinit std::atomic<bool> g_usb_batch_av{false};
+    constinit std::atomic<bool> g_usb_present_events{false};
     constinit std::atomic<bool> g_viewer_crop{false};
     /* v0.7.18: close the engines and set up again on the full donor (DonorCanGrow) */
     constinit std::atomic<bool> g_donor_regrow{false};
@@ -4076,6 +4077,7 @@ namespace ams::mitm::applet {
                 SetViewerReason(ViewerReason_Starting);
                 ++sessions;
                 g_live_sessions.store(sessions, std::memory_order_relaxed);
+                ProbeAttaching(applet_target ? 0 : pid.value);
                 ::ams::svc::Handle dbg = ::ams::svc::InvalidHandle;
                 if (!DmAttach(pid.value, std::addressof(dbg))) {
                     LogLine("   live[%u]: no attach to pid %llu (direct failed, dmnt not holding it) - retrying in 5 s", sessions,
@@ -4155,6 +4157,7 @@ namespace ams::mitm::applet {
                                                      "the picture size changed - restarting at the new size", "turned off from the overlay",
                                                      "a 1080p picture - setting up again on the full memory loan" };
                 LogLine("   live[%u]: session ended - %s; detached", sessions, names[static_cast<int>(end)]);
+                ProbeDetached(end == StreamEnd::ViewerGone && !applet_target && !g_uvc_mode ? pid.value : 0);
                 if (end == StreamEnd::GameGone && target_exited) { AutoSkipIfClosedAtOnce(attached); }
                 /* Viewer closed while capturing: CaptureRelease alone leaves the
                  * donor mapped. A later HOME into SwitchU Album then races that
@@ -8547,12 +8550,7 @@ namespace ams::mitm::applet {
             ON_SCOPE_EXIT { ClockWatchStop(); };
             NvfSession s;
             if (geo != nullptr && !s.SetGeometry(*geo, "nvstream")) { VicStage("ns:geometry"); return StreamEnd::Failed; }
-            const bool try_events = live && !g_uvc_mode && g_present_events;
-            ON_SCOPE_EXIT { if (try_events) { s.present_event.Close(); } };
-            if (try_events) {
-                s.notify.enabled = s.present_event.Open();
-                LogLine("   nvstream: present events %s", s.notify.enabled ? "ready" : "unavailable, using polling");
-            }
+            ON_SCOPE_EXIT { if (s.notify.requested) { s.present_event.Close(); } };
             if (geo != nullptr) { s.PrepareSlots(dbg, slot_base, "nvstream"); }
             /* M93: the first frame decides the size. A 1280x720 picture in the
              * corner of the 1920x1080 surface (handheld) streams at 720p; full
@@ -8741,16 +8739,26 @@ namespace ams::mitm::applet {
              * frame, the current core's idle ticks and this thread's run ticks */
             u64 cpu_t_prev = armGetSystemTick(), cpu_idle_prev = 0, cpu_ran_prev = 0;
             s32 cpu_core_prev = -1;
+            u64 cpu_wall_total = 0, cpu_ran_total = 0;
+            u32 cpu_samples = 0, cpu_changes = 0;
+            bool cpu_ran_valid = false;
             auto cpu_sample = [&](u32 *wall_us, u32 *idle_us, u32 *ran_us, s32 *core_out) {
                 const s32 core = svc::GetCurrentProcessorNumber();
                 u64 idle = 0, ran = 0;
                 static_cast<void>(svc::GetInfo(std::addressof(idle), svc::InfoType_IdleTickCount, svc::InvalidHandle, static_cast<u64>(core)));
-                static_cast<void>(svc::GetInfo(std::addressof(ran), svc::InfoType_ThreadTickCount, svc::PseudoHandle::CurrentThread, static_cast<u64>(-1)));
+                const bool valid = R_SUCCEEDED(svc::GetInfo(std::addressof(ran), svc::InfoType_ThreadTickCount, svc::PseudoHandle::CurrentThread, static_cast<u64>(-1)));
                 const u64 t = armGetSystemTick();
                 const bool same = core == cpu_core_prev;
                 *wall_us = static_cast<u32>(armTicksToNs(t - cpu_t_prev) / 1000);
                 *idle_us = same && idle >= cpu_idle_prev ? static_cast<u32>(armTicksToNs(idle - cpu_idle_prev) / 1000) : ~0u;
-                *ran_us = ran >= cpu_ran_prev ? static_cast<u32>(armTicksToNs(ran - cpu_ran_prev) / 1000) : ~0u;
+                *ran_us = valid && cpu_ran_valid && ran >= cpu_ran_prev ? static_cast<u32>(armTicksToNs(ran - cpu_ran_prev) / 1000) : ~0u;
+                if (*ran_us != ~0u && *wall_us) {
+                    cpu_wall_total += *wall_us;
+                    cpu_ran_total += *ran_us;
+                    ++cpu_samples;
+                    if (!same) { ++cpu_changes; }
+                }
+                cpu_ran_valid = valid;
                 *core_out = core;
                 cpu_t_prev = t; cpu_idle_prev = idle; cpu_ran_prev = ran; cpu_core_prev = core;
             };
@@ -8780,7 +8788,7 @@ namespace ams::mitm::applet {
             };
             auto log_intervals = [&](const char *phase, const FrameIntervals &game, u64 elapsed, u32 presented) {
                 const u32 samples = done ? done : 1;
-                LogLine("   nvstream cadence %s: perf2 %s %ux%u start_ms=%llu ms=%llu sent=%u presented=%u skipped=%u errors=%u direct=%u pin_fail=%u"
+                LogLine("   nvstream cadence %s: perf5 %s %ux%u start_ms=%llu ms=%llu sent=%u presented=%u skipped=%u errors=%u direct=%u pin_fail=%u"
                         " read_us=%llu age_us=%llu work50=%u gaps/p95ms/p99ms/>50ms/>100ms/maxus (p capped at 100 ms): game %u/%u/%u/%u/%u/%llu post %u/%u/%u/%u/%u/%llu",
                         phase, g_tx_net ? "TCP" : "USB", L.w, L.h,
                         static_cast<unsigned long long>(loop_t0 / 1000000), static_cast<unsigned long long>(elapsed / 1000000),
@@ -8799,8 +8807,17 @@ namespace ams::mitm::applet {
                     log_spike("worst", delays.worst);
                     if (delays.worst.frame != delays.latest.frame) { log_spike("latest", delays.latest); }
                     LogLine("   nvstream notify start_ms=%llu requested=%u active=%u polls=%u attempts=%u fallback=%u",
-                            static_cast<unsigned long long>(loop_t0 / 1000000), try_events ? 1u : 0u,
+                            static_cast<unsigned long long>(loop_t0 / 1000000), s.notify.requested ? 1u : 0u,
                             s.notify.enabled ? 1u : 0u, s.notify.polls, s.notify.attempts, s.notify.fallback);
+                    LogLine("   nvstream load start_ms=%llu ran_us=%llu wall_us=%llu samples=%u core_changes=%u",
+                            static_cast<unsigned long long>(loop_t0 / 1000000), static_cast<unsigned long long>(cpu_ran_total),
+                            static_cast<unsigned long long>(cpu_wall_total), cpu_samples, cpu_changes);
+                    const auto probe = ProbeSnapshot();
+                    if (probe.live.frames) {
+                        LogLine("   nvstream probe start_ms=%llu window_ms=%u idle_frames=%u live_frames=%u idle_p99=%u live_p99=%u idle_max_us=%u live_max_us=%u",
+                                static_cast<unsigned long long>(loop_t0 / 1000000), static_cast<u32>(CaptureProbe::Window / 1000000),
+                                probe.idle.frames, probe.live.frames, probe.idle.p99_ms, probe.live.p99_ms, probe.idle.max_us, probe.live.max_us);
+                    }
                 }
             };
             auto snapshot = [&](const char *phase) {
@@ -9003,7 +9020,10 @@ namespace ams::mitm::applet {
                 if ((t5 - t3c) > UINT64_C(500000000) || (t6 - t5) > UINT64_C(500000000)) {
                     need_idr = true;
                     ++viewer_gaps;
-                    if (!g_tx_net) { g_usb_batch_av.store(false, std::memory_order_relaxed); }
+                    if (!g_tx_net) {
+                        g_usb_batch_av.store(false, std::memory_order_relaxed);
+                        g_usb_present_events.store(false, std::memory_order_relaxed);
+                    }
                 }
 
                 ++done;
@@ -9146,6 +9166,15 @@ namespace ams::mitm::applet {
                     s.idle_work = { [](void *p) -> bool { return (*static_cast<decltype(hook) *>(p))(); }, std::addressof(hook) };
                 }
                 s.ip_hold = live && ShotRequestPending();   /* a screenshot needs the copy */
+                /* A key request can arrive after setup or be revoked at any time.
+                 * Open the private event at most once per game session. */
+                const bool event_request = timing && (g_present_events || (!g_tx_net &&
+                    !g_ui_session_active.load(std::memory_order_relaxed) && g_usb_present_events.load(std::memory_order_relaxed)));
+                s.notify.Request(event_request, [&] {
+                    const bool opened = s.present_event.Open();
+                    LogLine("   nvstream: present events %s", opened ? "ready" : "unavailable, using polling");
+                    return opened;
+                });
                 const u64 fence_before = s.fence_wait_sum;
                 s.capture_sleep_max = 0;
                 const bool got = s.Capture(dbg, slot_base, std::addressof(rn), nullptr, std::addressof(dropped));
@@ -9420,7 +9449,10 @@ namespace ams::mitm::applet {
             if (end == StreamEnd::GameGone || end == StreamEnd::Reconfigure) { LogDefer(true); }
             LogLine("   nvstream: stopped: %s", why);
             if (batched) { LogLine("   nvstream: USB combined audio/video in %u of %u audio packets", batched, audio_seq); }
-            if (end == StreamEnd::ViewerGone) { g_usb_batch_av.store(false, std::memory_order_relaxed); }
+            if (end == StreamEnd::ViewerGone) {
+                g_usb_batch_av.store(false, std::memory_order_relaxed);
+                g_usb_present_events.store(false, std::memory_order_relaxed);
+            }
             if (end == StreamEnd::ViewerGone) { g_viewer_crop.store(false, std::memory_order_relaxed); g_size_lock.store(0, std::memory_order_relaxed); }   /* v0.7.16: the next viewer says again */
             if (s.center_frames != 0) {   /* v0.7.16 */
                 LogLine("   nvstream: a centred crop in %u frames (the viewer showed only the middle)", s.center_frames);

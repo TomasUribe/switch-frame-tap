@@ -74,6 +74,16 @@ static std::vector<uint8_t> Bytes(const char *s) { return std::vector<uint8_t>(s
 static void Append(std::vector<uint8_t> &a, const std::vector<uint8_t> &b) { a.insert(a.end(), b.begin(), b.end()); }
 
 int main() {
+    for (const char *request : {"SFTKSFTCSFTUSFTBSFTE", "SFTKSFTDSFTLSFTBSFTE"}) {
+        const auto b = Bytes(request);
+        assert(vm::UsbEventRequest(b.data(), b.size()) && vm::UsbBatchRequest(b.data(), b.size()));
+        for (size_t i = 0; i < b.size(); ++i) { assert(!vm::UsbEventRequest(b.data(), i)); }
+    }
+    for (const char *request : {"SFTE", "SFTKSFTCSFTUSFTE", "SFTKSFTCSFTUSFTESFTB", "SFTKSFTCSFTUSFTBSFTQ",
+                                "SFTKSFTCSFTUSFTBSFTE1", "SFTKSFTCSFTGSFTBSFTE"}) {
+        const auto b = Bytes(request);
+        assert(!vm::UsbEventRequest(b.data(), b.size()) && !vm::UsbBatchRequest(b.data(), b.size()));
+    }
     for (const char *request : {"SFTKSFTCSFTUSFTB", "SFTKSFTDSFTLSFTB", "SFTKSFTDSFTUSFTB"}) {
         const auto b = Bytes(request);
         assert(vm::UsbBatchRequest(b.data(), b.size()));

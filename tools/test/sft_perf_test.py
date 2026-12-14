@@ -59,7 +59,13 @@ def main():
     spike = breakdown("spike", ("worst", 123, 57, 84539, 33333, 81220, 66123, 62000, 54000,
                                 1800, 740, 4231, 67, 91, 31, 465, 0, 200, 91, 3, 1002, 417, 84553))
     notify = breakdown("notify", (123, 1, 1, 8400, 600, 0))
-    sample, = parse([snapshot("report"), delays, spike, notify])
+    probe = breakdown("probe", (123, 10000, 293, 280, 41, 49, 52221, 60765))
+    load = breakdown("load", (123, 331010, 10001234, 279, 23))
+    sample, = parse([snapshot("report"), delays, spike, notify, probe, load])
+    assert sample["probe"]["idle_frames"] == 293 and sample["probe"]["live_max_us"] == 60765
+    assert sample["load"]["ran_us"] == 331010 and sample["load"]["samples"] == 279
+    assert "probe" not in parse([snapshot("session", start=222), probe])[0]
+    assert "load" not in parse([snapshot("progress"), load])[0]
     assert sample["notify"]["active"] == 1 and sample["notify"]["polls"] == 8400
     assert sample["delays"]["combined"] == 411 and sample["spike_worst"]["wake"] == 54000
     assert sample["spike_worst"]["core"] == 3 and sample["spike_worst"]["ran"] == 417

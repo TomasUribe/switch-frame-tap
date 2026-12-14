@@ -15,6 +15,7 @@
 #include <atomic>
 #include "applet_mitm_gbuf.hpp"
 #include "frame_intervals.hpp"
+#include "capture_probe.hpp"
 
 namespace ams::hos {
     /* v0.7.23: set by patch_libstrat.py's hos_version_api.cpp in place of the
@@ -149,7 +150,7 @@ namespace ams::mitm::applet {
      * thread may run on an idle core 0-2 when core 3 is busy, instead of only
      * on core 3 at the lowest priority of the system's threads there */
     extern bool g_stream_any_core;
-    extern bool g_present_events;    /* experimental, off without present-events.txt */
+    extern bool g_present_events;    /* persistent present-events.txt opt-in, separate from USB */
     extern bool g_stream_inplace;   /* v0.7.25: the VIC reads the game's buffers in place (off: stream-copy.txt) */
     extern bool g_nv1080_armed;   /* M90: 1080p encoder probe (frame 0, GOP, timed) */
     extern u32  g_nv1080_n;
@@ -185,6 +186,7 @@ namespace ams::mitm::applet {
     extern std::atomic<bool> g_viewer_key_request;
     extern std::atomic<bool> g_viewer_can_ask;
     extern std::atomic<bool> g_usb_batch_av;
+    extern std::atomic<bool> g_usb_present_events;
     /* v0.7.16: this viewer draws crops itself ("SFTC" with its SFTK) - header
      * flags 32/64. Viewers that never said so (the Android app, viewers before
      * v0.7.16) get the crop scaled on the console instead: an unknown flag
@@ -227,6 +229,9 @@ namespace ams::mitm::applet {
     extern PresentRec g_present_ring[PresentRingSize];
 
     void BeginPresentTiming();
+    void ProbeDetached(u64 game);
+    void ProbeAttaching(u64 game);
+    CaptureProbe::Pair ProbeSnapshot();
     FrameIntervals PresentTiming(bool finish);
 
     /* v0.7.14: one present into the records above - the game's queueBuffer

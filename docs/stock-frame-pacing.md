@@ -168,12 +168,40 @@ python3 tools/test/trace_pace.py combined.csv
   `VIC worker: may run on any core` in the current boot. A busy game can compete for
   those cores. Check the **game** interval tail alongside the **post** tail. Remove the
   marker and reboot to undo the test, assuming `stream_any_core` was originally off.
-- The experimental `config/switch-frame-tap/present-events.txt` marker requests GPU
-  fence notifications. It is off by default. Test it independently. A wait may run
-  after collection of the previous encode, for up to 32 ms. Completion still requires
-  a syncpoint read. An unsupported or failing wait falls back to polling. Inspect
-  `requested`, `active`, `attempts`, `fallback` and total reads per frame. Fewer reads
-  alone say little about frame times. Remove the marker and reboot to revert.
+- On perf5, compare `--usb-batch` against `--gpu-events` on the same game scene. The
+  latter requests batching and experimental GPU fence notifications over USB. It
+  sends `SFTE` after `SFTB` in a single key request. Use a matching module and viewer.
+  The older experimental module can fall back to separate PCM with this longer
+  request. A plain key request, a long USB stall or a disconnect clears the request.
+  The independent `config/switch-frame-tap/present-events.txt` marker persists until
+  removed and rebooted. Leave it absent when comparing the two modes.
+  The capture worker can wait for up to 60 ms after collecting the previous encode.
+  Completion still requires a syncpoint read. An unsupported or failing wait falls
+  back to polling for that session. Inspect `requested`, `active`, `attempts`,
+  `fallback` and reads per frame. Only the blocking present-fence loop counts reads.
+  Check the game and post tails, actual thread CPU time and console age together.
+
+### Measuring game output with capture stopped
+
+Keep the same game running in a safe, repeatable scene with fixed camera and
+settings. Close the USB viewer, leave it closed for 20 seconds, then reconnect
+with the desired options. Wait at least 15 seconds after gameplay resumes before
+requesting a report. An unresponsive USB transfer can delay actual detachment.
+
+The paired `probe` line counts game queueBuffer calls in two 10-second windows.
+One starts two seconds after detachment. The other starts two seconds into the
+next active stream. The existing present hook remains installed throughout.
+Startup and teardown are outside both windows. A missing line means no usable
+pair was observed. The probe rejects a different process, an early reattach,
+an expired baseline, a gap over 250 ms or incomplete coverage of either end.
+It cannot detect scene or clock changes. Repeat in alternating order to separate
+capture cost from variation in gameplay.
+
+The `load` line uses the capture worker's run ticks across cores and its elapsed
+time between successful samples. It excludes other threads and driver work
+elsewhere. Core changes compare consecutive sample locations and can miss
+intermediate migrations. The reader reports CPU time per sample and the fraction
+of one core used over the sampled interval.
 
 ### Interpreting the extra measurements
 

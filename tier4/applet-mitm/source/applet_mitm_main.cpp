@@ -1809,6 +1809,7 @@ namespace ams::mitm::applet {
                     /* v0.7.20: and it can ask again, so its keyframes may be far apart (usb_keyframe_interval) */
                     case vm::Kind::Key:
                         g_usb_batch_av.store(vm::UsbBatchRequest(p + k, got - k), std::memory_order_relaxed);
+                        g_usb_present_events.store(vm::UsbEventRequest(p + k, got - k), std::memory_order_relaxed);
                         g_viewer_key_request.store(true, std::memory_order_release);
                         g_viewer_can_ask.store(true, std::memory_order_relaxed);
                         break;
@@ -1821,6 +1822,7 @@ namespace ams::mitm::applet {
                     case vm::Kind::Unlock: ViewerLockSize(false); break;
                     case vm::Kind::Bye:
                         g_usb_batch_av.store(false, std::memory_order_relaxed);
+                        g_usb_present_events.store(false, std::memory_order_relaxed);
                         g_viewer_crop.store(false, std::memory_order_relaxed);
                         ViewerLockSize(false);
                         VPadRelease("the viewer closed");

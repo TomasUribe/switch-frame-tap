@@ -21,6 +21,7 @@ namespace ams::mitm::applet {
         /* the VIC blit fires exactly once, ever - never per-frame */
         constinit std::atomic<bool> g_blit_attempted{false};
         constinit FrameIntervals g_present_intervals;
+        constinit CaptureProbe g_capture_probe;
         bool g_timing_presents = false;  // protected by the present writer's mutex
         /* Serializes the vi servers and the UI feeder. Only the capture
          * worker waits, and only when it has drained the present ring. */
@@ -148,10 +149,32 @@ namespace ams::mitm::applet {
         return static_cast<u32>(cw) << 16 | static_cast<u32>(chh);
     }
 
+    static u64 ProbeGame() {
+        const u64 game = g_app_pid.load(std::memory_order_relaxed);
+        return !g_ui_session_active.load(std::memory_order_relaxed) &&
+               g_present_pid.load(std::memory_order_relaxed) == game ? game : 0;
+    }
+
+    void ProbeDetached(u64 game) {
+        std::scoped_lock lk(g_record_lock);
+        g_capture_probe.Detached(armTicksToNs(armGetSystemTick()), game == ProbeGame() ? game : 0);
+    }
+
+    void ProbeAttaching(u64 game) {
+        std::scoped_lock lk(g_record_lock);
+        g_capture_probe.Attaching(armTicksToNs(armGetSystemTick()), game == ProbeGame() ? game : 0);
+    }
+
+    CaptureProbe::Pair ProbeSnapshot() {
+        std::scoped_lock lk(g_record_lock);
+        return g_capture_probe.Snapshot(armTicksToNs(armGetSystemTick()));
+    }
+
     void BeginPresentTiming() {
         std::scoped_lock lk(g_record_lock);
         g_present_intervals = {};
         g_timing_presents = true;
+        g_capture_probe.Streaming(armTicksToNs(armGetSystemTick()), ProbeGame());
     }
 
     FrameIntervals PresentTiming(bool finish) {
@@ -199,7 +222,11 @@ namespace ams::mitm::applet {
             g_queue_fence_n.store(0, std::memory_order_relaxed);
         }
         const u64 qtick = armGetSystemTick();
-        if (g_timing_presents) { g_present_intervals.Add(armTicksToNs(qtick)); }
+        if (g_timing_presents || g_capture_probe.Sampling()) {
+            const u64 now = armTicksToNs(qtick);
+            if (g_timing_presents) { g_present_intervals.Add(now); }
+            if (g_capture_probe.Sampling()) { g_capture_probe.Present(now, ProbeGame()); }
+        }
         g_queue_tick.store(qtick, std::memory_order_relaxed);
         {
             /* M96: this present's record, complete before the count moves */

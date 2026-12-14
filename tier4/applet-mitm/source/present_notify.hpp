@@ -6,9 +6,18 @@ namespace ams::mitm::applet {
      * collected. Neither a wakeup nor a successful ioctl proves readiness.
      * The caller always reads the same syncpoint again after Try(). */
     struct PresentNotify {
-        static constexpr uint64_t LimitNs = 32'000'000;
-        bool enabled = false;
+        static constexpr uint64_t LimitNs = 60'000'000;  // allow one 20 fps frame
+        bool requested = false, enabled = false;
         uint32_t attempts = 0, fallback = 0, polls = 0;
+
+        template<class Open>
+        void Request(bool want, Open open) {
+            if (want && !requested) {
+                requested = true;
+                if (!open()) { ++fallback; }
+            }
+            enabled = want && !fallback;
+        }
 
         template<class Wait>
         bool Try(bool &tried, bool has_work, uint64_t remaining_ns, Wait wait) {

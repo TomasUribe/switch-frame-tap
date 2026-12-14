@@ -8,6 +8,7 @@
  *   "SFTI" + 28 bytes the controller on the viewer's computer (PadMsg, v0.7.20)
  *   "SFTG"            the log, please - Report a problem (v0.7.24)
  *   "SFTB"            batch PCM with video (USB only, suffix of a key request)
+ *   "SFTE"            use GPU events (USB only, after SFTB in the same request)
  *
  * Anything else is skipped a byte at a time, as the scans before did. */
 #pragma once
@@ -32,7 +33,7 @@ namespace sft::viewermsg {
      * The stick directions (bits 16-17, 20-27) come from the sticks. */
     constexpr uint64_t PadButtons = 0xFFFFull | (1ull << 18) | (1ull << 19);
 
-    enum class Kind { Skip, Partial, Key, Crop, NoCrop, Lock, Unlock, Bye, Pad, Report, Batch };
+    enum class Kind { Skip, Partial, Key, Crop, NoCrop, Lock, Unlock, Bye, Pad, Report, Batch, Events };
 
     struct Msg { Kind kind; size_t len; };
 
@@ -50,6 +51,7 @@ namespace sft::viewermsg {
             case 'Q': return { Kind::Bye, 4 };
             case 'G': return { Kind::Report, 4 };
             case 'B': return { Kind::Batch, 4 };
+            case 'E': return { Kind::Events, 4 };
             case 'I': return n < sizeof(PadMsg) ? Msg{ Kind::Partial, 0 } : Msg{ Kind::Pad, sizeof(PadMsg) };
             default:  return { Kind::Skip, 1 };
         }
@@ -58,10 +60,15 @@ namespace sft::viewermsg {
     /* A whole USB request is delivered in one transfer. A plain SFTK from
      * another viewer revokes the capability. Ignore a stray suffix. */
     inline bool UsbBatchRequest(const uint8_t *p, size_t size) {
-        return size == 16 && Next(p, size).kind == Kind::Key &&
+        return (size == 16 || (size == 20 && Next(p + 16, 4).kind == Kind::Events)) &&
+               Next(p, size).kind == Kind::Key &&
                (Next(p + 4, 12).kind == Kind::Crop || Next(p + 4, 12).kind == Kind::NoCrop) &&
                (Next(p + 8, 8).kind == Kind::Lock || Next(p + 8, 8).kind == Kind::Unlock) &&
                Next(p + 12, 4).kind == Kind::Batch;
+    }
+
+    inline bool UsbEventRequest(const uint8_t *p, size_t size) {
+        return size == 20 && UsbBatchRequest(p, size);
     }
 
     inline PadMsg ReadPad(const uint8_t *p) {

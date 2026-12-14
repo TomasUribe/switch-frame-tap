@@ -17,13 +17,15 @@ CLOCK = re.compile(r"nvstream age split avg us: .*CPU (\d+) MHz, memory (\d+) MH
 USB_SAMPLE = re.compile(r"nvstream USB per frame avg us: wait for the previous transfer (\d+), "
                         r"audio (\d+) \((\d+) sends\), header (\d+), post (\d+)")
 ANY_CORE = "VIC worker: may run on any core (stream_any_core = 1, a test)"
-BREAKDOWN = re.compile(r"nvstream (delays|notify|spike (?:worst|latest)) start_ms=(\d+) "
+BREAKDOWN = re.compile(r"nvstream (delays|notify|load|probe|spike (?:worst|latest)) start_ms=(\d+) "
                        r"([a-z0-9_]+=-?\d+(?: [a-z0-9_]+=-?\d+)*)$")
 DELAY_FIELDS = ("late", "interrupted", "selected50", "capture50", "wake5", "vic25", "encode25",
                 "transfer25", "audio_packets", "combined")
 SPIKE_FIELDS = ("frame", "gap", "selected", "age", "capture", "fence", "wake", "vic", "prepare", "overlap",
                 "nvwait", "copy", "drain", "audio", "report", "header", "post", "core", "idle", "ran", "wall")
 NOTIFY_FIELDS = ("requested", "active", "polls", "attempts", "fallback")
+LOAD_FIELDS = ("ran_us", "wall_us", "samples", "core_changes")
+PROBE_FIELDS = ("window_ms", "idle_frames", "live_frames", "idle_p99", "live_p99", "idle_max_us", "live_max_us")
 COUNTERS = ("start_ms", "ms", "sent", "presented", "skipped", "errors", "direct",
             "pin_fail", "read_us", "age_us", "work50")
 INTERVALS = ("gaps", "p95_ms", "p99_ms", "over50", "over100", "max_us")
@@ -81,7 +83,8 @@ def parse(lines):
             continue
         if m := BREAKDOWN.search(line.rstrip()):
             if rows and rows[-1].get("start_ms") == int(m[2]) and rows[-1]["phase"] in ("session", "report"):
-                fields = {"delays": DELAY_FIELDS, "notify": NOTIFY_FIELDS}.get(m[1], SPIKE_FIELDS)
+                fields = {"delays": DELAY_FIELDS, "notify": NOTIFY_FIELDS, "probe": PROBE_FIELDS,
+                          "load": LOAD_FIELDS}.get(m[1], SPIKE_FIELDS)
                 values = dict(re.findall(r"([a-z0-9_]+)=(-?\d+)", m[3]))
                 if all(k in values for k in fields):
                     rows[-1][m[1].replace(" ", "_")] = {k: int(values[k]) for k in fields}
@@ -185,6 +188,16 @@ def show(rows):
         if n := r.get("notify"):
             print(f"{r['run']} present events requested {n['requested']}, active {n['active']}, "
                   f"wait-loop reads {n['polls']}, event attempts {n['attempts']}, fallback {n['fallback']}")
+        if (c := r.get("load")) and c["samples"] > 0 and c["wall_us"] > 0:
+            print(f"{r['run']} capture thread {c['ran_us']/c['samples']:.1f} us/sample, "
+                  f"{100*c['ran_us']/c['wall_us']:.2f}% of one core, "
+                  f"{c['core_changes']} core changes between samples")
+        if (p := r.get("probe")) and p["window_ms"] > 0:
+            seconds = p["window_ms"]/1000
+            print(f"{r['run']} game presents over {seconds:g} s each, detached / streaming "
+                  f"{p['idle_frames']/seconds:.2f} / {p['live_frames']/seconds:.2f} fps, "
+                  f"p99 {p['idle_p99']} / {p['live_p99']} ms, "
+                  f"max {p['idle_max_us']/1000:.2f} / {p['live_max_us']/1000:.2f} ms")
         if d := r.get("delays"):
             print(f"{r['run']} {d['late']} post gaps in (50, 500] ms, {d['interrupted']} longer. "
                   f"Selected interval >50 ms in {d['selected50']}, capture age >50 in {d['capture50']}, "
