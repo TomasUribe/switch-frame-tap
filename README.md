@@ -79,6 +79,12 @@ The full guide, with every option, is in [Install](#install).
 
 ## Good to know
 
+- **Lower latency on Windows or macOS?** Open **Settings → Performance → Low latency**
+  in the viewer. Your [performance settings](docs/stock-frame-pacing.md#performance-in-the-desktop-app)
+  are saved automatically. Switch GPU events are a separate experimental option.
+- **Uneven frame delivery?** See [Frame pacing and A/B testing](docs/stock-frame-pacing.md)
+  for a way to separate game slowdowns, capture waits and viewer delays, including
+  the optional USB, D3D11 and VideoToolbox paths.
 - **USB only works in handheld mode**, because the dock uses the USB port.
   When docked, stream over the network.
 - **1080p over USB** needs [ReverseNX-RT](https://github.com/masagrator/ReverseNX-RT)

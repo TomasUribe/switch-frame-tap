@@ -20,6 +20,14 @@ namespace ams::mitm::applet {
         constinit std::atomic<u32> g_txn_per_code[32] = {};
         /* the VIC blit fires exactly once, ever - never per-frame */
         constinit std::atomic<bool> g_blit_attempted{false};
+        constinit FrameIntervals g_present_intervals;
+        constinit CaptureProbe g_capture_probe;
+        bool g_timing_presents = false;  // protected by the present writer's mutex
+        /* Serializes the vi servers and the UI feeder. Only the capture
+         * worker waits, and only when it has drained the present ring. */
+        constinit os::SdkMutex g_record_lock;
+        constinit os::SdkConditionVariable g_present_cv;
+        bool g_present_waiting = false;  // protected by g_record_lock
 
         /* queueBuffer's parcel begins with writeInterfaceToken, not with the
          * arguments: [u32 strict_mode_policy][u32 len][UTF-16 name, len+1 units,
@@ -141,9 +149,50 @@ namespace ams::mitm::applet {
         return static_cast<u32>(cw) << 16 | static_cast<u32>(chh);
     }
 
+    static u64 ProbeGame() {
+        const u64 game = g_app_pid.load(std::memory_order_relaxed);
+        return !g_ui_session_active.load(std::memory_order_relaxed) &&
+               g_present_pid.load(std::memory_order_relaxed) == game ? game : 0;
+    }
+
+    void ProbeDetached(u64 game) {
+        std::scoped_lock lk(g_record_lock);
+        g_capture_probe.Detached(armTicksToNs(armGetSystemTick()), game == ProbeGame() ? game : 0);
+    }
+
+    void ProbeAttaching(u64 game) {
+        std::scoped_lock lk(g_record_lock);
+        g_capture_probe.Attaching(armTicksToNs(armGetSystemTick()), game == ProbeGame() ? game : 0);
+    }
+
+    CaptureProbe::Pair ProbeSnapshot() {
+        std::scoped_lock lk(g_record_lock);
+        return g_capture_probe.Snapshot(armTicksToNs(armGetSystemTick()));
+    }
+
+    void BeginPresentTiming() {
+        std::scoped_lock lk(g_record_lock);
+        g_present_intervals = {};
+        g_timing_presents = true;
+        g_capture_probe.Streaming(armTicksToNs(armGetSystemTick()), ProbeGame());
+    }
+
+    FrameIntervals PresentTiming(bool finish) {
+        std::scoped_lock lk(g_record_lock);
+        if (finish) { g_timing_presents = false; }
+        return g_present_intervals;
+    }
+
+    void WaitForPresent(u32 seen, u64 timeout_ns) {
+        std::scoped_lock lk(g_record_lock);
+        if (g_queue_count.load(std::memory_order_acquire) != seen) { return; }
+        g_present_waiting = true;
+        g_present_cv.TimedWait(g_record_lock, TimeSpan::FromNanoSeconds(static_cast<s64>(timeout_ns)));
+        g_present_waiting = false;
+    }
+
     void RecordPresent(s32 qs, bool have_fence, u32 fn, const u64 fv[4], u32 xf, const s32 crop[4]) {
-        static constinit os::SdkMutex s_record_lock;   /* the vi server threads and the UI feeder */
-        std::scoped_lock lk(s_record_lock);
+        std::scoped_lock lk(g_record_lock);
         g_queue_transform.store(xf, std::memory_order_relaxed);
         {
             const s32 cw = crop[2] - crop[0], chh = crop[3] - crop[1];
@@ -173,6 +222,11 @@ namespace ams::mitm::applet {
             g_queue_fence_n.store(0, std::memory_order_relaxed);
         }
         const u64 qtick = armGetSystemTick();
+        if (g_timing_presents || g_capture_probe.Sampling()) {
+            const u64 now = armTicksToNs(qtick);
+            if (g_timing_presents) { g_present_intervals.Add(now); }
+            if (g_capture_probe.Sampling()) { g_capture_probe.Present(now, ProbeGame()); }
+        }
         g_queue_tick.store(qtick, std::memory_order_relaxed);
         {
             /* M96: this present's record, complete before the count moves */
@@ -199,6 +253,7 @@ namespace ams::mitm::applet {
         }
         g_queue_count.fetch_add(1, std::memory_order_release);
         g_queue_seq.fetch_add(1, std::memory_order_release);
+        if (g_present_waiting) { g_present_cv.Signal(); }
     }
 
     /* ---- IHOSBinderDriver: the frame pipeline -------------------------- */

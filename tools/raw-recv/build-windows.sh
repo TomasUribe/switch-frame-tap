@@ -159,7 +159,12 @@ USING IT
 Double-click SwitchFrameTap.exe. The window shows what it is waiting for and
 the keys, and shows the game as soon as one is running. It reconnects by itself when the Switch
 reboots or the cable is unplugged. F11 or a double-click: fullscreen. Esc
-leaves fullscreen or closes the window. M mutes the game's sound.
+opens Settings. M mutes the game's sound.
+
+Choose Settings > Performance > Low latency for Direct3D 11 direct display
+and USB batching. Use default picture controls with upscaling off for direct
+display. Switch GPU events are experimental and opt-in. Select Standard to
+return to the default decoder and USB behavior.
 
 NETWORK (play docked)
 ---------------------

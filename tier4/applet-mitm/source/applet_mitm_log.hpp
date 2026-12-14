@@ -70,7 +70,9 @@ namespace ams::mitm::applet {
      * idle viewer (Net / UsbIdle, all of it). False: the send failed. */
     void ViewerWantsReport();
     enum class ReportLink { Stream, Net, UsbIdle };
-    bool ViewerReportPump(ReportLink link, u32 max_pieces);
+    /* The optional snapshot runs synchronously, once when a report starts.
+     * Do not retain the stream worker's context across pieces. */
+    bool ViewerReportPump(ReportLink link, u32 max_pieces, void (*snapshot)(void *) = nullptr, void *ctx = nullptr);
 
     /* v0.7.7: an abort that says why first - the line reaches the SD card
      * (every LogLine is flushed) before the console shows the fatal screen.

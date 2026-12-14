@@ -59,7 +59,8 @@ enum { H_NONE, H_SETTINGS, H_CLOSE, H_BACKDROP, H_CONN, H_IP, H_FULL, H_VSYNC, H
        H_PIC, H_PIC_RESET, H_SOUND, H_VOLUME, H_REC, H_PANEL, H_FSR_SHARP, H_SUPPORT, H_SCROLL,
        H_WIN_MIN, H_WIN_MAX, H_WIN_CLOSE, H_UPD, H_UPD_BETA, H_UPD_AUTO, H_PIN, H_REC1, H_PAD, H_PADKB,
        H_PADMENU, H_PADBACK, H_PADMOUSE, H_PADTAB, H_PADBIND, H_PADMBTN, H_PADMODE, H_PADINV, H_PADSL, H_PADCHANGE,
-       H_PADSWAP, H_PADRESET, H_DOCK, H_DRIVER, H_REPORT, H_HELP, H_RECDIR, H_SETCAT };
+       H_PADSWAP, H_PADRESET, H_DOCK, H_DRIVER, H_REPORT, H_HELP, H_RECDIR, H_SETCAT,
+       H_PROFILE, H_FAST, H_BATCH, H_EVENTS };
 
 typedef struct { SDL_FRect r; int id, arg, window_space; } ui_hit_t;
 static ui_hit_t g_ui_hits[256];
@@ -594,21 +595,80 @@ static const char *const ui_hud_names[HUD_MODES] = { "Off", "FPS", "Graphs", "Fu
  * rows on the right (PgUp / PgDn move between them) */
 static int g_set_cat = 0;
 static int g_set_side = 1;                 /* the keys are on the category list (not the rows) */
-static const char *const g_set_cats[] = { "Connection", "Display", "Picture", "Sound", "Controller", "Dock and recording", "Help and updates" };
-#define SET_NCATS 7
+enum { CAT_CONNECTION, CAT_PERFORMANCE, CAT_DISPLAY, CAT_PICTURE, CAT_SOUND, CAT_CONTROLLER, CAT_DOCK, CAT_HELP };
+static const char *const g_set_cats[] = { "Connection", "Performance", "Display", "Picture", "Sound", "Controller", "Dock and recording", "Help and updates" };
+#define SET_NCATS ((int)(sizeof(g_set_cats) / sizeof(g_set_cats[0])))
 static int ui_cat_on(int c) { return g_set_cat == c; }
+
+static void ui_performance(SDL_Renderer *ren, float x, float *yp, float w)
+{
+    float y = *yp;
+    const float xr = x + w, h = ui_d(50), step = h + ui_d(4);
+    const int mode = usb_mode(), net = g_conn == CONN_NET;
+    const int profile = performance_profile();
+    static const char *const profiles[] = { "Standard", "Low latency" };
+    ui_row(H_PROFILE, 0, y, ui_d(64));
+    if (ui_focused(H_PROFILE, 0)) ui_rrect(ren, x - ui_d(10), y - 2, w + ui_d(20), ui_d(68), ui_d(8), UI_SURF2);
+    ui_seg(ren, -1, x + w / 2, y, profiles, 2, profile, H_PROFILE, 15, w);
+    const char *hint = profile < 0 ? "Custom settings" : profile ? "Prioritize fast display and batch USB transfers" : "Use the default decoder and separate USB transfers";
+    ui_text_fit(ren, hint, (int)(x + w / 2), (int)(y + ui_d(38)), ui_px(14), 0, UI_DIM, 1, (int)w);
+    y += ui_d(72);
+    ui_section(ren, x, &y, "VIDEO");
+    ui_row(H_HWDEC, 0, y, h);
+    ui_label(ren, x, y, h, "Hardware decoding", !g_menu && g_dec_mode && *g_dec_mode ? g_dec_mode :
+             hwdec_enabled() ? "Use GPU when available" : "Decode on the CPU", ui_focused(H_HWDEC, 0), w);
+    ui_toggle(ren, xr, y + ui_d(13), hwdec_enabled(), H_HWDEC, 1);
+    y += step;
+#if SFT_FAST_UPLOAD
+#ifdef _WIN32
+    const char *name = "Direct3D 11 direct display";
+    const int blocked = g_upscaler != UP_OFF || !pic_neutral();
+#else
+    const char *name = "VideoToolbox mapping (beta)";
+    const int blocked = 0;
+#endif
+    const int fast = fast_requested() && hwdec_enabled();
+    const char *path = !fast ? "Reduce copies and enable GPU decoding" :
+                       blocked ? "Needs default Picture and upscaling off" :
+                       g_menu ? "Ready for the next stream" :
+                       g_fast_used ? "Active on the last frame" : "Standard copy in use";
+    ui_row(H_FAST, 0, y, h);
+    ui_label(ren, x, y, h, name, path, ui_focused(H_FAST, 0), w);
+    ui_toggle(ren, xr, y + ui_d(13), fast, H_FAST, 1);
+    y += step;
+#endif
+    ui_row(H_PACING, 0, y, h);
+    ui_label(ren, x, y, h, "Smooth pacing", g_pacing ? "More even timing with a little extra delay" :
+             "Show each frame as soon as it arrives", ui_focused(H_PACING, 0), w);
+    ui_toggle(ren, xr, y + ui_d(13), g_pacing, H_PACING, 1);
+    y += step + ui_d(8);
+    ui_section(ren, x, &y, net ? "USB  /  NEXT USB SESSION" : "USB");
+    ui_row(H_BATCH, 0, y, h);
+    const char *status = mode == USB_STANDARD ? "Send audio and video together to reduce transfers" :
+                         net || g_menu ? "Requires a compatible Switch module" :
+                         SDL_AtomicGet(&g_batch_received) ? "Receiving combined audio and video" : "Requested, waiting for combined audio and video";
+    ui_label(ren, x, y, h, "USB batching", status, ui_focused(H_BATCH, 0), w);
+    ui_toggle(ren, xr, y + ui_d(13), mode != USB_STANDARD, H_BATCH, 1);
+    y += step;
+    ui_row(H_EVENTS, 0, y, h);
+    ui_label(ren, x, y, h, "Switch GPU events (experimental)",
+             mode == USB_EVENTS ? "Requests fewer CPU checks. Turn off if unstable." :
+             "Reduces polling on Switch. Also enables USB batching.", ui_focused(H_EVENTS, 0), w);
+    ui_toggle(ren, xr, y + ui_d(13), mode == USB_EVENTS, H_EVENTS, 1);
+    *yp = y + step;
+}
 
 static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
 {
     /* the category list, then the rows beside it in one column */
-    if (g_ui_page != 1 && pw >= ui_d(560)) {
+    if (g_ui_page != 1 && pw >= ui_d(560) && ph >= ui_d(340)) {
         const float sbw = ui_d(260);
         ui_hit(x0, y0, pw, ph, H_PANEL, 0);
         ui_rrect(ren, x0, y0, pw, ph, ui_d(14), (SDL_Color){ UI_BG.r, UI_BG.g, UI_BG.b, 252 });
         text_draw(ren, "Settings", (int)(x0 + ui_d(26)), (int)(y0 + ui_d(22)), ui_px(26), 1, UI_INK, 0);
         float cy = y0 + ui_d(76);
         for (int c = 0; c < SET_NCATS; c++) {
-            const float h = ui_d(48);
+            const float h = fminf(ui_d(48), (ph - ui_d(84)) / SET_NCATS - ui_d(4));
             const int sel = c == g_set_cat, hov = ui_in(x0 + ui_d(12), cy, sbw - ui_d(24), h);
             if (sel || hov) ui_rrect(ren, x0 + ui_d(12), cy, sbw - ui_d(24), h, ui_d(6), sel ? UI_SURF : (SDL_Color){ 52, 52, 52, 255 });
             if (sel && g_set_side && g_ui_kbd) {   /* the keys are here */
@@ -678,7 +738,8 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
     /* ---- left column (or full width): connection + display ---- */
     if (g_ui_page != 1) {
         float y = y_l, cxi = cx_l, cwi = col_w, xri = xr_l;
-        if (ui_cat_on(0)) {   /* v0.7.26: connection */
+        if (ui_cat_on(CAT_PERFORMANCE)) ui_performance(ren, cxi, &y, cwi);
+        if (ui_cat_on(CAT_CONNECTION)) {   /* v0.7.26: connection */
         ui_section(ren, cxi, &y, "CONNECTION");
         {
             static const char *const conn[] = { "USB", "Network" };
@@ -699,7 +760,7 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
         }
 
         }
-        if (ui_cat_on(1)) {   /* v0.7.26: display */
+        if (ui_cat_on(CAT_DISPLAY)) {   /* v0.7.26: display */
         ui_section(ren, cxi, &y, "DISPLAY");
         {
             const float h = ui_d(48), gap_y = ui_d(4), tog_y = ui_d(12);
@@ -765,13 +826,13 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
             y += h + gap_y;
             ui_row(H_HWDEC, 0, y, h);
             char dec[64];
-            snprintf(dec, sizeof(dec), "Now: %s", g_dec_mode && g_dec_mode[0] ? g_dec_mode : (g_hwdec ? "the graphics card" : "the CPU"));
+            snprintf(dec, sizeof(dec), "Now: %s", g_dec_mode && g_dec_mode[0] ? g_dec_mode : (hwdec_enabled() ? "the graphics card" : "the CPU"));
 #if defined(__APPLE__)
             ui_label(ren, cxi, y, h, "Hardware decoding (beta)", dec, ui_focused(H_HWDEC, 0), cwi);
 #else
             ui_label(ren, cxi, y, h, "Hardware decoding", dec, ui_focused(H_HWDEC, 0), cwi);
 #endif
-            ui_toggle(ren, xri, y + tog_y, g_hwdec, H_HWDEC, 1);
+            ui_toggle(ren, xri, y + tog_y, hwdec_enabled(), H_HWDEC, 1);
             y += h + gap_y;
             /* Dedicated blurb under the title for every mode (not the HUD "-" fallback). */
             char why[120];
@@ -834,7 +895,7 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
         float y = use_cols == 2 ? y_r : y_l;
         float cxi = use_cols == 2 ? cx_r : cx_l, cwi = col_w, xri = use_cols == 2 ? xr_r : xr_l;
 
-        if (ui_cat_on(2)) {   /* v0.7.26: picture */
+        if (ui_cat_on(CAT_PICTURE)) {   /* v0.7.26: picture */
         ui_section(ren, cxi, &y, "PICTURE");
         if (!pic_neutral()) ui_button(ren, xri, 0, y - ui_d(36), "Reset", UI_SURF3, UI_INK, H_PIC_RESET, 0, 1);
         for (int r = 0; r < PIC_N; r++) {
@@ -859,7 +920,7 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
         }
 
         }
-        if (ui_cat_on(3)) {   /* v0.7.26: sound */
+        if (ui_cat_on(CAT_SOUND)) {   /* v0.7.26: sound */
         ui_section(ren, cxi, &y, "SOUND");
         {
             const float h = ui_d(48);
@@ -884,7 +945,7 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
 
         /* v0.7.20: the controller, keyboard and mouse have their own page */
         }
-        if (ui_cat_on(4)) {   /* v0.7.26: controller */
+        if (ui_cat_on(CAT_CONTROLLER)) {   /* v0.7.26: controller */
         ui_section(ren, cxi, &y, "CONTROLLER");
         {
             const float h = ui_d(48);
@@ -900,7 +961,7 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
 #ifdef _WIN32
         /* dock mode: hidden until the Switch is plugged in, then fullscreen */
         }
-        if (ui_cat_on(5)) {   /* v0.7.26: dock */
+        if (ui_cat_on(CAT_DOCK)) {   /* v0.7.26: dock */
         ui_section(ren, cxi, &y, "DOCK");
         {
             const float h = ui_d(48);
@@ -914,7 +975,7 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
         }
 #endif
         }
-        if (ui_cat_on(5)) {   /* v0.7.26: recording */
+        if (ui_cat_on(CAT_DOCK)) {   /* v0.7.26: recording */
         ui_section(ren, cxi, &y, "RECORDING");
         {
             const float h = ui_d(48);
@@ -943,7 +1004,7 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
         }
         /* v0.7.14: updates from GitHub (update.h) */
         }
-        if (ui_cat_on(6)) {   /* v0.7.26: updates */
+        if (ui_cat_on(CAT_HELP)) {   /* v0.7.26: updates */
         ui_section(ren, cxi, &y, "UPDATES");
         {
             const float h = ui_d(48);
@@ -967,7 +1028,7 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
         }
         /* v0.7.24: the console's log and this viewer's in one file (report.h) */
         }
-        if (ui_cat_on(6)) {   /* v0.7.26: help */
+        if (ui_cat_on(CAT_HELP)) {   /* v0.7.26: help */
         ui_section(ren, cxi, &y, "HELP");
         {
             const float h = ui_d(48);
@@ -1733,6 +1794,10 @@ static void ui_change(SDL_Window *win, SDL_Renderer *ren, int id, int arg, int d
     case H_IP: if (d == 0) { act_ip(); ui_open(0); } break;
     case H_FULL: act_fullscreen(win); break;
     case H_VSYNC: act_vsync(ren, !g_vsync); break;
+    case H_PROFILE: act_profile(d ? d > 0 : performance_profile() != 1); break;
+    case H_FAST: act_fast(!(fast_requested() && hwdec_enabled())); break;
+    case H_BATCH: act_usb_mode(usb_mode() == USB_STANDARD ? USB_BATCH : USB_STANDARD); break;
+    case H_EVENTS: act_usb_mode(usb_mode() == USB_EVENTS ? USB_BATCH : USB_EVENTS); break;
     case H_PACING: act_pacing(!g_pacing); break;
     case H_ASPECT: act_lock_aspect(win, !g_lock_aspect); break;
     case H_ORIENT: {
@@ -1752,7 +1817,7 @@ static void ui_change(SDL_Window *win, SDL_Renderer *ren, int id, int arg, int d
         act_orient_cycle_set(arg, !(orient_sanitize_cycle(g_orient_cycle) & (1 << (arg & 3))));
         break;
     case H_CHROMELESS: act_chromeless(win, !g_chromeless); break;
-    case H_HWDEC: act_hwdec(!g_hwdec); break;
+    case H_HWDEC: act_hwdec(!hwdec_enabled()); break;
     case H_REC1: act_rec_one_file(!g_rec_one_file); break;
     case H_DOCK: act_dock(win, !g_dock); break;
     case H_PAD: act_pad_send(!g_pad_send); break;
@@ -1907,6 +1972,10 @@ static int ui_event(SDL_Window *win, SDL_Renderer *ren, const SDL_Event *e)
             case H_IP: act_ip(); ui_open(0); break;
             case H_FULL: act_fullscreen(win); break;
             case H_VSYNC: act_vsync(ren, h->arg); break;
+            case H_PROFILE: act_profile(h->arg); break;
+            case H_FAST: act_fast(h->arg); break;
+            case H_BATCH: act_usb_mode(h->arg ? USB_BATCH : USB_STANDARD); break;
+            case H_EVENTS: act_usb_mode(h->arg ? USB_EVENTS : USB_BATCH); break;
             case H_PACING: act_pacing(h->arg); break;
             case H_ASPECT: act_lock_aspect(win, h->arg); break;
             case H_ORIENT: {

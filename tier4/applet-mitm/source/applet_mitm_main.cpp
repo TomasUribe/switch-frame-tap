@@ -1253,6 +1253,8 @@ namespace ams {
              * 2026-12-03: MK8 and the HOME menu, every frame, relaunches fine);
              * an empty config/switch-frame-tap/stream-copy.txt copies them as before */
             mitm::applet::g_stream_inplace = R_FAILED(fs::GetEntryType(std::addressof(t), "sdmc:/config/switch-frame-tap/stream-copy.txt"));
+            mitm::applet::g_present_events = R_SUCCEEDED(fs::GetEntryType(std::addressof(t),
+                "sdmc:/config/switch-frame-tap/present-events.txt")) && t == fs::DirectoryEntryType_File;
             mitm::applet::LogLine("frames: %s", mitm::applet::g_stream_inplace ? "read in place by the VIC (stream-copy.txt copies them instead)"
                                                                                : "copied (stream-copy.txt)");
         }
@@ -1576,9 +1578,10 @@ namespace ams::mitm::applet {
 
     void ViewerWantsReport() { g_report_want.store(true, std::memory_order_relaxed); }
 
-    bool ViewerReportPump(ReportLink link, u32 max_pieces) {
+    bool ViewerReportPump(ReportLink link, u32 max_pieces, void (*snapshot)(void *), void *ctx) {
         if (!g_report_on && !g_report_want.load(std::memory_order_relaxed)) { return true; }   /* every frame: one load */
         if (g_report_want.exchange(false, std::memory_order_relaxed)) {
+            if (snapshot) { snapshot(ctx); }
             ReportBegin();
             g_report_on = true;
             LogLine("report: the viewer asked for the log");
@@ -1804,7 +1807,12 @@ namespace ams::mitm::applet {
                 switch (m.kind) {
                     /* v0.7.13: "SFTK" - the viewer wants a keyframe (a new decoder, a recording) */
                     /* v0.7.20: and it can ask again, so its keyframes may be far apart (usb_keyframe_interval) */
-                    case vm::Kind::Key:    g_viewer_key_request.store(true, std::memory_order_relaxed); g_viewer_can_ask.store(true, std::memory_order_relaxed); break;
+                    case vm::Kind::Key:
+                        g_usb_batch_av.store(vm::UsbBatchRequest(p + k, got - k), std::memory_order_relaxed);
+                        g_usb_present_events.store(vm::UsbEventRequest(p + k, got - k), std::memory_order_relaxed);
+                        g_viewer_key_request.store(true, std::memory_order_release);
+                        g_viewer_can_ask.store(true, std::memory_order_relaxed);
+                        break;
                     /* v0.7.16: "SFTC" - this viewer draws crops itself */
                     case vm::Kind::Crop:   g_viewer_crop.store(true, std::memory_order_relaxed); break;
                     /* v0.7.17: "SFTD" - it records: the pictures cropped here, not in the viewer */
@@ -1813,6 +1821,8 @@ namespace ams::mitm::applet {
                     case vm::Kind::Lock:   ViewerLockSize(true); break;
                     case vm::Kind::Unlock: ViewerLockSize(false); break;
                     case vm::Kind::Bye:
+                        g_usb_batch_av.store(false, std::memory_order_relaxed);
+                        g_usb_present_events.store(false, std::memory_order_relaxed);
                         g_viewer_crop.store(false, std::memory_order_relaxed);
                         ViewerLockSize(false);
                         VPadRelease("the viewer closed");
