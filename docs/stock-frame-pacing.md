@@ -1,8 +1,8 @@
-# Frame pacing with stock console clocks
+# Measuring frame pacing and capture overhead
 
 The target is lower capture overhead and fewer irregular frame intervals when a game is busy.
-This branch changes no CPU, GPU or memory clock settings. The upstream video-engine clock
-management and optional memory boost are unchanged. Verify stock-clock behavior on the target
+The pacing changes leave the existing CPU, GPU and memory clock settings intact. Video-engine
+clock management and the optional memory boost are unchanged. Verify stock-clock behavior on the target
 console. A saved profile or a running clock service can change the operating point.
 
 ## What changed
@@ -36,7 +36,8 @@ console. A saved profile or a running clock service can change the operating poi
 | `11501c8` | Original upstream checkout on the 0.7.26 line |
 | `19ed84c` | Control A, original streaming behavior plus console measurements and the report reader |
 | `f618062` | Console candidate with stage timings, combined USB support and optional present events |
-| `perf/stock-frame-pacing` | Candidate B, including the same console measurements |
+| `1532b0d` | Candidate B with the capture-off comparison and per-viewer GPU event negotiation |
+| `49dc4fb` | Viewer with the optional Windows and macOS paths and updated host tests |
 
 Build both modules from separate clean checkouts using the same toolchain. See
 [reference dependencies](../ref/README.md) and [the module build](../tier4/applet-mitm/build.sh).
