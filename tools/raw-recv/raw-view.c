@@ -62,6 +62,7 @@
  *     optional per-picture timings, off/on/on/off blocks, then normal play
  *   ./raw-view --app --usb-batch  # ask compatible consoles to send PCM with the picture
  *   ./raw-view --app --gpu-events # experimental USB fence notifications, includes batching
+ *   ./raw-view --app --d3d11-direct # Windows D3D11VA -> D3D11 renderer, no CPU readback
  *   SwitchFrameTap.exe --install-driver DIR  # v0.7.24: what the USB driver button runs elevated (winusb.h)
  *   Fullscreen / maximized picture place:
  *     Alt+drag = pan (clamped in-window), Ctrl+wheel = zoom, Ctrl+click = reset.
@@ -651,6 +652,11 @@ static const char *ip_edit_for_menu(void);   /* NULL unless an address is being 
 #include "hud.h"               /* v0.7.2: the stats overlay (O / F3) */
 #include "picture.h"           /* v0.7.12: brightness, contrast... (P) */
 #include "zerocopy.h"          /* VAAPI frames drawn without a copy (Linux, EGL) */
+#if defined(_WIN32) && defined(SFT_H264)
+#include "d3d11_direct.h"
+static int g_direct_requested;
+static SDL_atomic_t g_direct_active;
+#endif
 #include "update.h"            /* v0.7.14: the viewer updates itself from GitHub's releases */
 #include "winusb.h"            /* v0.7.24: the Windows viewer installs the Switch's USB driver */
 static libusb_device_handle *g_usb = NULL;
@@ -1627,6 +1633,8 @@ typedef struct {
 #ifdef _WIN32
     sft_nv12_pool readback;
     int readback_failed;
+    AVBufferRef *render_device;  /* retained across decoder toggles */
+    int shared;
 #endif
     enum AVPixelFormat hwfmt;               /* AV_PIX_FMT_NONE: software */
     const char *hwname;                     /* "d3d11va", "videotoolbox", ... */
@@ -1683,7 +1691,13 @@ static int h264_open(h264_t *d, int low_latency, int threads, int hw)
             const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
             if (!cfg) break;
             if (cfg->device_type != h264_hw_order[k] || !(cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) continue;
-            if (av_hwdevice_ctx_create(&d->hwdev, h264_hw_order[k], NULL, NULL, 0) == 0) {
+#ifdef _WIN32
+            if (d->render_device && cfg->pix_fmt == AV_PIX_FMT_D3D11 && SDL_AtomicGet(&g_direct_active)) {
+                d->hwdev = av_buffer_ref(d->render_device);
+                d->shared = d->hwdev != NULL;
+            }
+#endif
+            if (d->hwdev || av_hwdevice_ctx_create(&d->hwdev, h264_hw_order[k], NULL, NULL, 0) == 0) {
                 d->hwfmt = cfg->pix_fmt;
                 d->hwname = av_hwdevice_get_type_name(h264_hw_order[k]);
                 d->c->hw_device_ctx = av_buffer_ref(d->hwdev);
@@ -1753,6 +1767,9 @@ static int h264_decode(h264_t *d, uint8_t *buf, int len, int64_t pts)
     }
 #endif
     if (d->hwfmt != AV_PIX_FMT_NONE && d->frm->format == d->hwfmt) {   /* back from the GPU, as NV12 */
+#ifdef _WIN32
+        if (d->shared && SDL_AtomicGet(&g_direct_active)) return 1;
+#endif
         av_frame_unref(d->swfrm);
 #ifdef _WIN32
         const int pooled = !d->readback_failed && d->hwfmt == AV_PIX_FMT_D3D11 && d->frm->hw_frames_ctx &&
@@ -1788,6 +1805,7 @@ static void h264_close(h264_t *d)
 #ifdef _WIN32
     sft_nv12_close(&d->readback);
     d->readback_failed = 0;
+    d->shared = 0;
 #endif
     av_packet_free(&d->pkt);
     avcodec_free_context(&d->c);
@@ -3196,11 +3214,6 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
                     int low_latency, int threads, FILE *rec, FILE *es)
 {
     h264_t dec = {0};
-    if (h264_open(&dec, low_latency, threads, g_hwdec) != 0) { fprintf(stderr, "libavcodec H.264 decoder unavailable\n"); return 1; }
-    g_dec_low = low_latency || dec.hwname;
-    if (dec.hwname) { snprintf(g_dec_name, sizeof(g_dec_name), "GPU (%s)", dec.hwname); g_dec_mode = g_dec_name; }
-    else g_dec_mode = low_latency ? "1 thread" : "frame threads (--threads)";
-    fprintf(stderr, "decode: %s\n", dec.hwname ? g_dec_name : low_latency ? "one thread, no decoder delay" : "frame threads (--threads)");
     if (!win) {
         if (video_init() != 0) { fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return 1; }
         pad_init();                        /* v0.7.20 */
@@ -3217,6 +3230,28 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
         aspect_hook_window(win);
         apply_always_on_top(win);
     }
+#ifdef _WIN32
+    sft_d3d11_blit blit = {0};
+    if (g_direct_requested && g_hwdec && g_upscaler == UP_OFF && pic_neutral()) {
+        dec.render_device = sft_d3d11_device(ren);
+        SDL_AtomicSet(&g_direct_active, dec.render_device != NULL);
+        if (!dec.render_device) fprintf(stderr, "decode: shared D3D11 unavailable, using readback\n");
+    }
+#endif
+    if (h264_open(&dec, low_latency, threads, g_hwdec) != 0) {
+        fprintf(stderr, "libavcodec H.264 decoder unavailable\n");
+        h264_close(&dec);
+#ifdef _WIN32
+        av_buffer_unref(&dec.render_device);
+#endif
+        SDL_DestroyRenderer(ren);
+        SDL_DestroyWindow(win);
+        return 1;
+    }
+    g_dec_low = low_latency || dec.hwname;
+    if (dec.hwname) { snprintf(g_dec_name, sizeof(g_dec_name), "GPU (%s)", dec.hwname); g_dec_mode = g_dec_name; }
+    else g_dec_mode = low_latency ? "1 thread" : "frame threads (--threads)";
+    fprintf(stderr, "decode: %s\n", dec.hwname ? g_dec_name : low_latency ? "one thread, no decoder delay" : "frame threads (--threads)");
     watchdog_start();
     /* v0.3: the sound device (opened paused; audio_packet starts it) */
     if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
@@ -3278,7 +3313,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
     if (g_start_fullscreen && !(SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN_DESKTOP))
         act_fullscreen(win);
     uint32_t W = 0, H = 0;
-    int tex_nv12 = 0;
+    int tex_kind = 0;  /* 0 IYUV, 1 NV12, 2 retained D3D11 render target */
     const Uint64 freq = SDL_GetPerformanceFrequency();
     const Uint64 t_start = SDL_GetPerformanceCounter();
     Uint64 t_prev_show = 0, t_win = t_start, t_menu = 0;
@@ -3299,6 +3334,10 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             if (g_menu) menu_draw(ren); else viewer_repaint();
         }
         if (g_ren_swap) {                      /* v0.7.11: the upscaler wants the other renderer */
+#ifdef _WIN32
+            SDL_AtomicSet(&g_direct_active, 0);
+            sft_d3d11_close(&blit);
+#endif
             ren_swap(&win, &ren, &tex);
             W = H = 0;
             if (g_quit) break;
@@ -3426,21 +3465,52 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             }
             zc.last = zc_drawn;
 #endif
+            SDL_Texture *direct = NULL;
+#ifdef _WIN32
+            if (show->format == AV_PIX_FMT_D3D11) {
+                if (SDL_AtomicGet(&g_direct_active) && g_upscaler == UP_OFF && pic_neutral()) {
+                    direct = sft_d3d11_update(&blit, ren, tex_kind == 2 ? tex : NULL, show);
+                }
+                if (!direct) {
+                    /* Also drain frames queued before a renderer or picture
+                     * change. The decoder resumes the normal pooled path. */
+                    if (SDL_AtomicSet(&g_direct_active, 0))
+                        fprintf(stderr, "decode: D3D11 direct off, using readback\n");
+                    AVFrame *m = av_frame_alloc();
+                    if (!m || av_hwframe_transfer_data(m, show, 0) < 0 || m->format != AV_PIX_FMT_NV12) {
+                        av_frame_free(&m);
+                        av_frame_unref(show);
+                        key_request();
+                        goto no_picture;
+                    }
+                    av_frame_copy_props(m, show);
+                    av_frame_unref(show);
+                    av_frame_move_ref(show, m);
+                    av_frame_free(&m);
+                }
+            }
+            if (tex_kind == 2 && !direct) sft_d3d11_close(&blit);
+#endif
             const int nv12 = show->format == AV_PIX_FMT_NV12 || show->format == AV_PIX_FMT_VAAPI;   /* v0.7.11: from the GPU decoder */
-            if (!tex || (uint32_t)show->width != W || (uint32_t)show->height != H || nv12 != tex_nv12) {
-                if (tex) SDL_DestroyTexture(tex);
-                W = (uint32_t)show->width; H = (uint32_t)show->height; tex_nv12 = nv12;
+            const int kind = direct ? 2 : nv12;
+            if (!tex || (uint32_t)show->width != W || (uint32_t)show->height != H || kind != tex_kind) {
+                if (tex && tex != direct) SDL_DestroyTexture(tex);
+                W = (uint32_t)show->width; H = (uint32_t)show->height; tex_kind = kind;
                 /* Keep the user's window (and remembered geometry). Only auto-fit
                  * to the stream when nothing was saved and --window was not set. */
                 if (g_win_w > 0) SDL_SetWindowSize(win, g_win_w, g_win_h);
                 else if (!g_geom_valid &&
                          !(SDL_GetWindowFlags(win) & (SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_MAXIMIZED)))
                     size_video_window(win, (int)W, (int)H);
-                tex = SDL_CreateTexture(ren, nv12 ? SDL_PIXELFORMAT_NV12 : SDL_PIXELFORMAT_IYUV, SDL_TEXTUREACCESS_STREAMING, (int)W, (int)H);
+                tex = direct ? direct : SDL_CreateTexture(ren, nv12 ? SDL_PIXELFORMAT_NV12 : SDL_PIXELFORMAT_IYUV, SDL_TEXTUREACCESS_STREAMING, (int)W, (int)H);
                 SDL_RenderSetLogicalSize(ren, (int)W, (int)H);
-                fprintf(stderr, "\nstream: %ux%u H.264%s\n", W, H, nv12 ? " (NV12)" : "");
+                fprintf(stderr, "\nstream: %ux%u H.264%s\n", W, H, direct ? " (D3D11 direct)" : nv12 ? " (NV12)" : "");
             }
-            if (!zc_drawn) {
+            if (direct) {
+                SDL_RenderClear(ren);
+                frame_crop(&info, W, H);
+                view_video_copy(ren, tex, g_paint_crop.w ? &g_paint_crop : NULL);
+            } else if (!zc_drawn) {
             uint8_t *pd[3] = { show->data[0], show->data[1], show->data[2] };
             int pl[3] = { show->linesize[0], show->linesize[1], show->linesize[2] };
             pic_apply(pd, pl, (int)W, (int)H, nv12);   /* v0.7.12: P - nothing at the defaults */
@@ -3582,6 +3652,10 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
     av_frame_free(&show);
     for (int i = 0; i < FQ; i++) av_frame_free(&g_fq[i]);
     h264_close(&dec);
+#ifdef _WIN32
+    sft_d3d11_close(&blit);
+    av_buffer_unref(&dec.render_device);
+#endif
     if (rec) fclose(rec);
     if (es) fclose(es);
     if (tex) SDL_DestroyTexture(tex);
@@ -3783,7 +3857,15 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--upscaler") && i + 1 < argc) up_set_by_key(argv[++i]);
         else if (!strcmp(argv[i], "--software")) g_hwdec = 0;
         else if (!strcmp(argv[i], "--picture") && i + 1 < argc) pic_parse(argv[++i]);   /* v0.7.12: B,C,S,G,SH as in viewer.ini (tests) */
-        else if (!strcmp(argv[i], "--no-zero-copy")) g_zc = 0;      /* VAAPI frames copied back to memory and uploaded again */
+#if defined(_WIN32) && defined(SFT_H264)
+        else if (!strcmp(argv[i], "--d3d11-direct")) g_direct_requested = 1;
+#endif
+        else if (!strcmp(argv[i], "--no-zero-copy")) {
+            g_zc = 0;
+#if defined(_WIN32) && defined(SFT_H264)
+            g_direct_requested = 0;
+#endif
+        }
         else if (!strcmp(argv[i], "--hwdec")) g_hwdec = 1;
         else if (!strcmp(argv[i], "--window") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &g_win_w, &g_win_h);
         else if (!strcmp(argv[i], "--mp4") && i + 1 < argc) g_mp4 = argv[++i];
@@ -3831,6 +3913,9 @@ int main(int argc, char **argv)
     /* double-clicked from Explorer: the app mode */
     if (argc == 1) g_app = 1;
     SDL_SetMainReady();
+#ifdef SFT_H264
+    if (g_direct_requested) SDL_SetHint(SDL_HINT_RENDER_DIRECT3D_THREADSAFE, "1");
+#endif
 #endif
     /* Prefs before the log banner so ui_debug=1 from viewer.ini is visible at start.
      * CLI --ui-debug wins over the ini. Chromeless/aspect CLI still re-applied after. */

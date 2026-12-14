@@ -309,6 +309,37 @@ linked against libavcodec and libavutil. It compares visible Y and UV rows direc
 against the standard transfer from each hardware surface. The default host suite
 checks buffer ownership and resizing without a GPU.
 
+### Windows display without a round trip to system memory
+
+Try `SwitchFrameTap.exe --app --gpu-events --d3d11-direct` on Windows. The two
+options are independent. The latter is local to this viewer and requires D3D11VA,
+SDL's Direct3D 11 renderer, neutral picture controls and upscaling off. Confirm
+`H.264 (D3D11 direct)` in the viewer log. Omit the flag to return to the usual
+readback path. Using another renderer, changing picture settings or an unsupported
+driver can also switch back to readback for the rest of the run.
+
+The decoder and SDL use one multithread-protected device. The display thread
+copies the visible NV12 region from the decoder array into a shader-readable
+texture on the GPU. A recorded D3D11 command list converts limited-range BT.709
+to RGB, retaining the resulting SDL texture for redraws. The pass does no
+sharpening or scaling. Cropping, rotation, overlays and presentation still go
+through SDL. Recording keeps the original compressed data.
+
+The direct path is asynchronous. `ready_us` now means the decoder submitted
+the frame, and `show_us` is still the return from SDL presentation. A shorter
+CPU interval alone cannot establish a reduction in physical display latency.
+
+For a synchronized comparison, build [d3d11_direct_test.c](../tools/test/d3d11_direct_test.c)
+using the same Windows headers, SDL2, libavcodec, libavutil and system libraries
+as the Windows viewer. Pass a video-only SFTR v2 file to the test executable.
+The `--pixel-test` option of [bench_readback.py](../tools/test/bench_readback.py)
+can also run it with a generated sample. The test alternates the first path to
+draw the same hardware frame, waits for a GPU completion query after the draw,
+then compares displayed RGB. It excludes setup and target recreation from
+timings. Compare the two **first** measurements together and the two **second**
+ones together. The first access may still wait for the decoder. The hidden window
+does not measure scanout, input latency or a physical display.
+
 ## Repeat the PC checks
 
 Run from the repository root on Linux with the dependencies in
