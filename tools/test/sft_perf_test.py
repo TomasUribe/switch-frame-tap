@@ -44,6 +44,9 @@ def main():
     assert rows[1]["phase"] == "report" and rows[1]["start_ms"] == 823
     assert "view" not in rows[0] and rows[1]["view"]["smooth"] and rows[1]["view"]["max_us"] == 119000
     assert "view" not in parse((view + end).splitlines())[0]
+    assert parse([view])[0]["build"] == "viewer"
+    partial = parse(["console: part of its log follows", view, snapshot("report")])
+    assert len(partial) == 2 and "view" not in partial[0] and partial[1]["build"] == "viewer"
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / "private_name.txt"
         path.write_text(report, encoding="utf-8-sig")

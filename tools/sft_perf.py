@@ -47,11 +47,14 @@ def parse(lines):
     details = None
     size = None
     view = None
+    incomplete = False
     for line in lines:
         # The report appends the previous boot and the viewer's own logs.
         # Neither is another session from this boot.
         if line.startswith(("===== last.txt", "===== log.prev", "===== end", "===== viewer.")):
             break
+        if line.startswith("console: part of its log"):
+            incomplete = True
         if m := VIEW.match(line):
             view = dict(zip(INTERVALS, map(int, m[2].split("/"))), smooth=bool(int(m[1])))
         if "nvstream" not in line:
@@ -84,8 +87,12 @@ def parse(lines):
                     break
     # Do not assign the viewer's current measurement to a previous session
     # if the console only sent a partial log or is running older firmware.
-    if rows and view and rows[-1]["phase"] == "report":
+    if view and not incomplete and rows and rows[-1]["phase"] == "report":
         rows[-1]["view"] = view
+    elif view:
+        # The viewer can still save its own intervals without a console.
+        # Keep them separate from any older summaries in the report.
+        rows.append(dict(phase="report", build="viewer", view=view))
     return rows
 
 
@@ -95,13 +102,16 @@ def show(rows):
 
     print("Run     Build    Sample    Link Size          s   Game/s   Sent/s  Skip/min   Errors  Read ms   Age ms   Direct  PinFail")
     for r in rows:
+        if r["build"] == "viewer":
+            print(f"{r['run']:<7} viewer   report    No matching live console sample")
+            continue
         skips = r["skipped"] * 60000 / r["ms"] if r["ms"] else None
         print(f"{r['run']:<7} {r['build']:<8} {r['phase']:<9} {r.get('link', '-'):<4} "
               f"{r.get('size', '-'):<9} {r['ms']/1000:6.1f} {fmt(r.get('game_fps')):>8} "
               f"{fmt(r.get('sent_fps')):>8} {fmt(skips):>9} {r['errors']:8} "
               f"{fmt(r.get('read_us'), .001):>8} {fmt(r.get('age_us'), .001):>8} "
               f"{r.get('direct', '-'):>8} {r.get('pin_fail', '-'):>8}")
-    if not any("game" in r for r in rows):
+    if not any("game" in r or "view" in r for r in rows):
         print("Legacy summaries do not measure gaps. A work stall is not a frame interval.")
         return
     print("\nRun     Stage      Gaps   p95 ms   p99 ms   >50 ms   >100 ms   >50/1k   >100/1k    Max ms")
@@ -139,7 +149,7 @@ def main():
         except (OSError, ValueError, KeyError):
             ap.error(f"cannot read performance data from input {i}")
         if not runs:
-            ap.error(f"input {i} has no nvstream summary or cadence snapshot")
+            ap.error(f"input {i} has no stream summary or cadence snapshot")
         for j, row in enumerate(runs, 1):
             if args.all or j == len(runs):
                 rows.append(dict(run=f"{i}.{j}", **row))
