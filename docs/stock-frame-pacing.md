@@ -256,6 +256,33 @@ not equivalent quality targets. The experiment measures neither hardware encoder
 nor the performance of a different codec on a Switch. The current console commands,
 negotiation, decoding and recording paths use H.264.
 
+For a 1920×1080 comparison the test can also enable CABAC and 8×8 transform
+support, which the console's 1080p sequence and picture headers already signal.
+The script checks these fields in every lossy AVC configuration with FFmpeg's
+`trace_headers` filter. The remaining encoding decisions still belong to x264.
+
+```sh
+python3 tools/test/bench_codecs.py --fps 30 --source clip1080 --avc-high
+python3 tools/test/bench_codecs.py --fps 30 --source pattern1080 --avc-high
+```
+
+`clip1080` enlarges the repository clip with bicubic filtering. Its source detail
+is unchanged. `pattern1080` uses a moving FFmpeg testsrc2 chart generated at
+1920×1080. Both runs compare 200 frames against the corresponding uncompressed
+reference. Example results at 30 fps with one reference frame and no B frames
+for the inter encoders are below.
+
+| Software encoder | Setting | Enlarged clip Mb/s | SSIM | Motion chart Mb/s | SSIM |
+| --- | --- | ---: | ---: | ---: | ---: |
+| AVC High | QP 20 | 15.50 | 0.9834 | 14.81 | 0.9988 |
+| HEVC | QP 20 | 10.07 | 0.9853 | 20.43 | 0.9965 |
+| Intra AVC High | QP 20 | 103.95 | 0.9924 | 21.89 | 0.9996 |
+| MJPEG | q 4 | 52.55 | 0.9835 | 20.12 | 0.9963 |
+
+The bitrate ordering changes between these inputs. Compare the full quality
+sweep and bytes per frame, then measure hardware encode and decode time on the
+actual devices before choosing a codec.
+
 ### Windows decoder and readback
 
 The Windows viewer can reuse NV12 buffers when reading frames back from D3D11VA.
