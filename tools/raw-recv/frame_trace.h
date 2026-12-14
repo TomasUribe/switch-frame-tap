@@ -21,7 +21,8 @@ static int trace_begin(frame_trace *tr, const char *path, unsigned seconds, uint
     tr->block = seconds * hz;
     tr->logged = -1;
     fputs("phase,smooth,seq,width,height,key,bytes,age_us,audio_us,header_us,payload_us,"
-          "decode_us,ready_us,pick_us,draw_us,show_us,depth,skips,underflows,resyncs,ui,vsync\n", tr->file);
+          "decode_us,ready_us,pick_us,draw_us,show_us,depth,skips,underflows,resyncs,ui,vsync,"
+          "wire_bytes,pcm_bytes,batch\n", tr->file);
     return 1;
 }
 
@@ -69,12 +70,12 @@ static void trace_frame(frame_trace *tr, const live_info *p, int smooth, unsigne
         fprintf(stderr, "frame trace: phase %d\n", tr->phase);
     }
     fprintf(tr->file, "%d,%d,%lld,%u,%u,%u,%u,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,"
-            "%d,%ld,%ld,%ld,%d,%d\n", tr->phase, smooth, (long long)p->pts, w, h, (unsigned)p->key,
+            "%d,%ld,%ld,%ld,%d,%d,%u,%u,%d\n", tr->phase, smooth, (long long)p->pts, w, h, (unsigned)p->key,
             (unsigned)(p->kb * 1024.0f), p->age_ms < 0 ? -1LL : (long long)(p->age_ms * 1000 + .5),
             trace_us(tr, p->timing.audio), trace_us(tr, p->rx), trace_us(tr, p->timing.body),
             trace_us(tr, p->decode), trace_us(tr, p->ready), trace_us(tr, pick),
             trace_us(tr, draw), trace_us(tr, show), depth, skipped, p->timing.underflows, p->timing.resyncs,
-            g_ui_open, g_vsync);
+            g_ui_open, g_vsync, p->timing.wire_bytes, p->timing.pcm_bytes, p->timing.batch);
     if (show - tr->last_flush >= tr->hz) {
         tr->last_flush = show;
         if (fflush(tr->file) || ferror(tr->file)) trace_end(tr);

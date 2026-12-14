@@ -29,6 +29,7 @@
  * request = _NV_IOWR(0, 0x01, sizeof) -> 0xC0??0001 with ?? = total size.
  */
 #include "applet_mitm_nv.hpp"
+#include "sft_batch.h"
 #include "slot_candidates.hpp"
 #include "applet_mitm_sm.hpp"
 #include "applet_mitm_log.hpp"
@@ -1968,6 +1969,7 @@ namespace ams::mitm::applet {
     constinit std::atomic<u32> g_queue_crop_ow{0};
     constinit std::atomic<bool> g_viewer_key_request{false};
     constinit std::atomic<bool> g_viewer_can_ask{false};
+    constinit std::atomic<bool> g_usb_batch_av{false};
     constinit std::atomic<bool> g_viewer_crop{false};
     /* v0.7.18: close the engines and set up again on the full donor (DonorCanGrow) */
     constinit std::atomic<bool> g_donor_regrow{false};
@@ -8631,7 +8633,8 @@ namespace ams::mitm::applet {
             u32 size_changes = 0;
             g_vic_quiet = true;
             u32 parity = 0, urb = 0, sent = 0, errs = 0, dropped = 0, done = 0, clock_fixes = 0;
-            u32 audio_seq = 0;
+            u32 audio_seq = 0, batched = 0;
+            size_t pending_bytes = 0;
             u64 audio_bytes = 0;
             /* v0.3: game audio rides along while this stream runs */
             if (live && !uvc) { AudioAttachRing(g_audio_ring); g_audio_active.store(g_audio_enabled.load(std::memory_order_relaxed), std::memory_order_relaxed); }
@@ -8804,21 +8807,43 @@ namespace ams::mitm::applet {
                     if (bytes > m_bytes) { m_bytes = bytes; }
                     return false;
                 }
-                /* the previous transfer has had this whole frame to finish in */
+                /* Only the OTHER stage can be in flight. Stage this picture
+                 * while USB or the TCP writer drains the previous payload.
+                 * The header and audio scratch still wait for completion. */
+                u8 *const stage = g_stream_stage[parity];
+                armDCacheFlush(s.x.a + L.off_bits, bytes);
+                std::memcpy(stage + HdrsLen, s.x.a + L.off_bits, bytes);
+                const u32 video = static_cast<u32>(HdrsLen + bytes);
+                u32 payload = video;
+                const u64 t3c = armTicksToNs(armGetSystemTick());
                 if (pending) {
                     size_t got = 0;
-                    if (!UsbWaitAsync(urb, std::addressof(got))) { pending = false; why = "USB transfer did not complete (viewer gone?)"; end = StreamEnd::ViewerGone; return true; }
+                    if (!UsbWaitAsync(urb, std::addressof(got)) || got != pending_bytes) {
+                        pending = false;
+                        why = "payload transfer incomplete (viewer gone?)";
+                        end = StreamEnd::ViewerGone;
+                        return true;
+                    }
                     ++sent;
                     pending = false;
                 }
                 const u64 t3w = armTicksToNs(armGetSystemTick());
-                w_u_wait += t3w - t3;
-                /* v0.3: the game audio since the last frame, as its own packet -
-                 * nothing else is in flight on the endpoint at this point.
-                 * flags bit 3: 16-bit stereo PCM; width = rate, height = channels. */
+                w_u_wait += t3w - t3c;
+                /* SFTB is negotiated over USB. Fall back to separate PCM
+                 * on a full stage, for network viewers and across a long
+                 * interruption where a different viewer may have joined. */
                 if (live && g_audio_active.load(std::memory_order_relaxed)) {
-                    const size_t an = g_audio_stage != nullptr ? AudioTake(g_audio_stage, AudioStageSize) : 0;
-                    if (an != 0) {
+                    static_assert(AudioStageSize == SFT_AV_MAX_PCM);
+                    const bool batch = !g_tx_net && g_usb_batch_av.load(std::memory_order_relaxed) &&
+                                       t3w - t3c <= UINT64_C(500000000) && sft_av_room(StreamStageSize, video);
+                    u8 *const dst = batch ? stage + sft_av_offset(video) : g_audio_stage;
+                    const size_t an = dst != nullptr ? AudioTake(dst, AudioStageSize) : 0;
+                    if (an && batch) {
+                        payload = static_cast<u32>(sft_av_finish(stage, StreamStageSize, video, an));
+                        if (!payload) { why = "invalid combined frame"; end = StreamEnd::Failed; return true; }
+                        ++audio_seq;
+                        ++batched;
+                    } else if (an) {
                         SftHdrWire ah = {};
                         ah.magic = 0x52544653u;
                         ah.version = 2;
@@ -8832,20 +8857,17 @@ namespace ams::mitm::applet {
                             !UsbSendBuffer(g_audio_stage, an, std::addressof(as))) {
                             why = "USB audio send failed (viewer gone?)"; end = StreamEnd::ViewerGone; return true;
                         }
-                        audio_bytes += an;
-                        w_u_audio += armTicksToNs(armGetSystemTick()) - t3w; ++w_u_audio_n;
                     }
+                    if (an) { audio_bytes += an; ++w_u_audio_n; }
                 }
+                const u64 t4 = armTicksToNs(armGetSystemTick());
+                w_u_audio += t4 - t3w;
                 /* v0.7.24: Report a problem - a piece of the log a frame, while asked */
                 if (!ViewerReportPump(ReportLink::Stream, 1, [](void *p) {
                         (*static_cast<decltype(snapshot) *>(p))("report");
                     }, std::addressof(snapshot))) {
                     why = "USB report send failed (viewer gone?)"; end = StreamEnd::ViewerGone; return true;
                 }
-                const u64 t4 = armTicksToNs(armGetSystemTick());
-                armDCacheFlush(s.x.a + L.off_bits, bytes);
-                std::memcpy(g_stream_stage[parity] + HdrsLen, s.x.a + L.off_bits, bytes);
-                const u32 payload = static_cast<u32>(HdrsLen + bytes);
                 const u64 t5 = armTicksToNs(armGetSystemTick());
                 const u64 age = (f.present_ns != 0 && t5 > f.present_ns) ? t5 - f.present_ns : 0;
                 if (age != 0) { ab_age_sum += age; ++ab_age_n; ab_read_sum += f.rn; if (age > ab_age_max) { ab_age_max = age; } }
@@ -8856,7 +8878,8 @@ namespace ams::mitm::applet {
                 SftHdrWire h = {};
                 h.magic = 0x52544653u;        /* "SFTR" */
                 h.version = 2;
-                h.flags = static_cast<u16>(2 | (f.is_idr ? 4 : 0) | (f.crop != 0 ? 32 : 0) | (f.crop != 0 && f.center ? 64 : 0) | VPadHdrFlag());   /* bit 1: H.264 AU; bit 2: IDR; bit 5: crop; bit 6: it is centred; v0.7.20 bit 7: send the controller */
+                h.flags = static_cast<u16>((payload == video ? 2u : SFT_FLAG_AV) | (f.is_idr ? 4 : 0) |
+                                         (f.crop != 0 ? 32 : 0) | (f.crop != 0 && f.center ? 64 : 0) | VPadHdrFlag());
                 h.width = L.w; h.height = L.h;
                 h.stride = static_cast<u32>(age / 1000);               /* M85: console-side age, us */
                 h.length = payload;
@@ -8867,6 +8890,7 @@ namespace ams::mitm::applet {
                 if (!UsbSendBuffer(g_usb_hdr, sizeof(SftHdrWire), std::addressof(hs))) { why = "USB header send failed (viewer gone?)"; end = StreamEnd::ViewerGone; return true; }
                 const u64 t5h = armTicksToNs(armGetSystemTick());
                 if (!UsbPostAsync(g_stream_stage[parity], payload, std::addressof(urb))) { why = "USB post failed"; end = StreamEnd::ViewerGone; return true; }
+                pending_bytes = payload;
                 w_u_hdr += t5h - t5; w_u_post += armTicksToNs(armGetSystemTick()) - t5h; ++w_u_n;
                 pending = true;
                 parity ^= 1;
@@ -8876,12 +8900,16 @@ namespace ams::mitm::applet {
                 /* M86b: a USB wait this long means the reader changed (Run L:
                  * a viewer reopened inside the 5 s timeout and joined mid-GOP).
                  * Start the next frame from an IDR so it decodes at once. */
-                if ((t4 - t3) > UINT64_C(500000000) || (t6 - t5) > UINT64_C(500000000)) { need_idr = true; ++viewer_gaps; }
+                if ((t5 - t3c) > UINT64_C(500000000) || (t6 - t5) > UINT64_C(500000000)) {
+                    need_idr = true;
+                    ++viewer_gaps;
+                    if (!g_tx_net) { g_usb_batch_av.store(false, std::memory_order_relaxed); }
+                }
 
                 ++done;
                 if (done == 1) { LogDefer(false); }   /* v0.7.14: the hand-over's lines, now the picture is back */
                 ++w_n; w_read += f.rn; w_flush += f.flush_ns; w_vic += f.vic_ns; w_enc += enc_wait; LiveFrameSent(f.rn, f.vic_ns);
-                s_read += f.rn; s_vic += f.vic_ns; s_enc += enc_wait; s_copy += t5 - t4; s_usb += (t4 - t3) + (t6 - t5);
+                s_read += f.rn; s_vic += f.vic_ns; s_enc += enc_wait; s_copy += t3c - t3; s_usb += (t5 - t3c) + (t6 - t5);
                 s_bytes += bytes;
                 if (f.is_idr) { s_bytes_i += bytes; ++n_i; } else { s_bytes_p += bytes; ++n_p; }
                 s_age += age;
@@ -8895,13 +8923,13 @@ namespace ams::mitm::applet {
                 if (f.rn > m_read) { m_read = f.rn; }
                 if (f.vic_ns > m_vic) { m_vic = f.vic_ns; }
                 if (enc_wait > m_enc) { m_enc = enc_wait; }
-                if (t4 - t3 > m_usbw) { m_usbw = t4 - t3; }
-                if (t5 - t4 > m_copy) { m_copy = t5 - t4; }
+                if (t3w - t3c > m_usbw) { m_usbw = t3w - t3c; }
+                if (t3c - t3 > m_copy) { m_copy = t3c - t3; }
                 if (work > UINT64_C(50000000)) {
                     if (n_stalls < 8) {
                         stalls[n_stalls] = { f.i, static_cast<u32>(f.rn / 1000), static_cast<u32>(f.vic_ns / 1000),
-                                             static_cast<u32>(enc_wait / 1000), static_cast<u32>((t4 - t3) / 1000),
-                                             static_cast<u32>((t5 - t4) / 1000), (f.t0 - loop_t0) / 1000000, c_wall, c_idle, c_ran, c_core };
+                                             static_cast<u32>(enc_wait / 1000), static_cast<u32>((t3w - t3c) / 1000),
+                                             static_cast<u32>((t3c - t3) / 1000), (f.t0 - loop_t0) / 1000000, c_wall, c_idle, c_ran, c_core };
                     }
                     ++n_stalls;
                 }
@@ -9093,7 +9121,7 @@ namespace ams::mitm::applet {
                  * second (creeper3010, #7) - the P frames get those bits instead.
                  * exp/net-ethernet: wired uses 60 so mid-join / seek recovers
                  * faster without the Wi-Fi stall risk. */
-                if (live && g_viewer_key_request.exchange(false, std::memory_order_relaxed)) { need_idr = true; ++key_requests; }
+                if (live && g_viewer_key_request.exchange(false, std::memory_order_acquire)) { need_idr = true; ++key_requests; }
                 /* Over USB nothing is lost either, and a viewer that needs a
                  * keyframe asks for one (SFTK) or gets one from the >500 ms
                  * gap when it (re)joins. A 720p IDR is ~15-20 P frames' worth
@@ -9266,7 +9294,7 @@ namespace ams::mitm::applet {
             }
             if (pending && end != StreamEnd::ViewerGone) {   /* a gone viewer's transfer was cancelled */
                 size_t got = 0;
-                if (UsbWaitAsync(urb, std::addressof(got))) { ++sent; }
+                if (UsbWaitAsync(urb, std::addressof(got)) && got == pending_bytes) { ++sent; }
             }
             g_vic_quiet = false;
             const u64 wall = armTicksToNs(armGetSystemTick()) - loop_t0;
@@ -9283,6 +9311,8 @@ namespace ams::mitm::applet {
              * until the next stream's first frame is out. */
             if (end == StreamEnd::GameGone || end == StreamEnd::Reconfigure) { LogDefer(true); }
             LogLine("   nvstream: stopped: %s", why);
+            if (batched) { LogLine("   nvstream: USB combined audio/video in %u of %u audio packets", batched, audio_seq); }
+            if (end == StreamEnd::ViewerGone) { g_usb_batch_av.store(false, std::memory_order_relaxed); }
             if (end == StreamEnd::ViewerGone) { g_viewer_crop.store(false, std::memory_order_relaxed); g_size_lock.store(0, std::memory_order_relaxed); }   /* v0.7.16: the next viewer says again */
             if (s.center_frames != 0) {   /* v0.7.16 */
                 LogLine("   nvstream: a centred crop in %u frames (the viewer showed only the middle)", s.center_frames);

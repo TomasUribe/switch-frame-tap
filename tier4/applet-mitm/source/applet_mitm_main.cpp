@@ -1805,7 +1805,11 @@ namespace ams::mitm::applet {
                 switch (m.kind) {
                     /* v0.7.13: "SFTK" - the viewer wants a keyframe (a new decoder, a recording) */
                     /* v0.7.20: and it can ask again, so its keyframes may be far apart (usb_keyframe_interval) */
-                    case vm::Kind::Key:    g_viewer_key_request.store(true, std::memory_order_relaxed); g_viewer_can_ask.store(true, std::memory_order_relaxed); break;
+                    case vm::Kind::Key:
+                        g_usb_batch_av.store(vm::UsbBatchRequest(p + k, got - k), std::memory_order_relaxed);
+                        g_viewer_key_request.store(true, std::memory_order_release);
+                        g_viewer_can_ask.store(true, std::memory_order_relaxed);
+                        break;
                     /* v0.7.16: "SFTC" - this viewer draws crops itself */
                     case vm::Kind::Crop:   g_viewer_crop.store(true, std::memory_order_relaxed); break;
                     /* v0.7.17: "SFTD" - it records: the pictures cropped here, not in the viewer */
@@ -1814,6 +1818,7 @@ namespace ams::mitm::applet {
                     case vm::Kind::Lock:   ViewerLockSize(true); break;
                     case vm::Kind::Unlock: ViewerLockSize(false); break;
                     case vm::Kind::Bye:
+                        g_usb_batch_av.store(false, std::memory_order_relaxed);
                         g_viewer_crop.store(false, std::memory_order_relaxed);
                         ViewerLockSize(false);
                         VPadRelease("the viewer closed");

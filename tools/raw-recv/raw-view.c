@@ -60,6 +60,7 @@
  *   ./raw-view --app --report  # v0.7.24 (tests): Settings -> Report a problem once connected (4 s without)
  *   ./raw-view --app --fullscreen --frame-trace timings.csv --pace-ab 45 --report
  *     optional per-picture timings, off/on/on/off blocks, then normal play
+ *   ./raw-view --app --usb-batch  # ask compatible consoles to send PCM with the picture
  *   SwitchFrameTap.exe --install-driver DIR  # v0.7.24: what the USB driver button runs elevated (winusb.h)
  *   Fullscreen / maximized picture place:
  *     Alt+drag = pan (clamped in-window), Ctrl+wheel = zoom, Ctrl+click = reset.
@@ -107,6 +108,7 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_syswm.h>
 #include "sdl_compat.h"        /* v0.7.15: sdl2-compat's SDL_RenderGetScale */
+#include "../../common/sft_batch.h"
 #ifdef SFT_H264
 #include <libavcodec/avcodec.h>
 #include <libavutil/error.h>
@@ -1322,8 +1324,13 @@ static int read_exact(uint8_t *dst, size_t n, int ms)
 #define QN 8
 static const char *g_trace_path;
 static unsigned g_pace_block;
-static int g_start_fullscreen, g_report_after_ab;
-typedef struct { Uint64 audio, body; long underflows, resyncs; } wire_timing;
+static int g_start_fullscreen, g_report_after_ab, g_usb_batch;
+typedef struct {
+    Uint64 audio, body;
+    long underflows, resyncs;
+    uint32_t wire_bytes, pcm_bytes;
+    int batch;
+} wire_timing;
 typedef struct { sft_hdr_t hdr; uint8_t *data; size_t cap; Uint64 t_hdr; wire_timing timing; } pkt_t;
 static pkt_t g_q[QN];
 static int g_qh = 0, g_qn = 0, g_qmax = 0;
@@ -1411,7 +1418,11 @@ static void key_send_pending(void)
          * tries 150 ms apart. */
         static int tries = 0;
         int n = 0;
-        const int rc = libusb_bulk_transfer(g_usb, SFT_EP_OUT, (unsigned char *)msg, sizeof(msg_crop), &n, 20);
+        unsigned char request[16];
+        memcpy(request, msg, sizeof(msg_crop));
+        memcpy(request + sizeof(msg_crop), "SFTB", 4);
+        const int rc = libusb_bulk_transfer(g_usb, SFT_EP_OUT, request,
+                                             g_usb_batch ? sizeof(request) : sizeof(msg_crop), &n, 20);
         if (rc == LIBUSB_ERROR_TIMEOUT && n == 0 && ++tries < 14) { SDL_AtomicSet(&g_want_key, 1); s_retry_at = SDL_GetTicks64() + 150; }
         else { tries = 0; s_retry_at = 0; }
     }
@@ -1432,6 +1443,8 @@ static int reader_main(void *arg)
      * with no game on screen (status packets are USB-only today), so arming
      * on the HOME menu would reconnect every 5 s. */
     Uint64 idle_since = 0, last_audio = 0;
+    uint32_t last_pcm = 0;
+    int batch_seen = 0;
     const Uint64 freq = SDL_GetPerformanceFrequency();
     while (!g_quit && !g_rd_stop && !g_lost) {
         key_send_pending();
@@ -1473,6 +1486,7 @@ static int reader_main(void *arg)
             if (hdr.flags & SFT_FLAG_REPORT) { report_packet(abuf, hdr.length, hdr.height == 1); continue; }   /* v0.7.24 */
             if (hdr.flags & SFT_FLAG_STATUS) { status_packet(abuf, hdr.length); continue; }
             last_audio = t;
+            last_pcm = hdr.length;
             audio_packet(abuf, hdr.length, hdr.width, hdr.height);
             rec_audio(abuf, hdr.length, hdr.width, hdr.height, t);
             continue;
@@ -1492,9 +1506,33 @@ static int reader_main(void *arg)
             p->data = d; p->cap = hdr.length;
         }
         if (read_exact(p->data, hdr.length, 5000) != (int)hdr.length) continue;
+        const Uint64 body = g_trace_path ? SDL_GetPerformanceCounter() : 0;
+        const uint32_t wire_bytes = hdr.length;
+        const int batch = (hdr.flags & SFT_FLAG_AV) != 0;
+        if (batch) {
+            uint32_t video;
+            size_t pcm;
+            if (hdr.version != 2 || (hdr.flags & (SFT_FLAG_H264 | SFT_FLAG_PACKED420 | SFT_FLAG_STATUS | SFT_FLAG_REPORT)) ||
+                !sft_av_split(p->data, wire_bytes, &video, &pcm)) {
+                fprintf(stderr, "invalid combined payload, requesting a keyframe\n");
+                key_request();
+                continue;
+            }
+            if (!batch_seen) { batch_seen = 1; fprintf(stderr, "stream: combined H.264 and PCM\n"); }
+            const uint8_t *samples = p->data + sft_av_offset(video);
+            /* Both consumers finish reading the PCM before FFmpeg's zero
+             * padding overwrites it. Recordings retain the old H.264 format. */
+            audio_packet(samples, (uint32_t)pcm, 48000, 2);
+            rec_audio(samples, (uint32_t)pcm, 48000, 2, t);
+            hdr.length = video;
+            hdr.flags = (uint16_t)((hdr.flags & ~SFT_FLAG_AV) | SFT_FLAG_H264);
+            last_audio = t;
+            last_pcm = (uint32_t)pcm;
+        }
         if (g_trace_path) {
-            p->timing = (wire_timing){last_audio, SDL_GetPerformanceCounter(), g_a_underruns, g_a_resyncs};
+            p->timing = (wire_timing){last_audio, body, g_a_underruns, g_a_resyncs, wire_bytes, last_pcm, batch};
             last_audio = 0;
+            last_pcm = 0;
         }
         memset(p->data + hdr.length, 0, 64);
         p->hdr = hdr;
@@ -3691,6 +3729,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--app")) g_app = 1;
         else if (!strcmp(argv[i], "--paced")) g_paced = 1;
         else if (!strcmp(argv[i], "--smooth-pacing")) g_pacing = 1;
+        else if (!strcmp(argv[i], "--usb-batch")) g_usb_batch = 1;
         else if (!strcmp(argv[i], "--frame-trace") && i + 1 < argc) g_trace_path = argv[++i];
         else if (!strcmp(argv[i], "--pace-ab") && i + 1 < argc) {
             char *end;

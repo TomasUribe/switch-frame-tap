@@ -38,6 +38,8 @@ run "stream volume: PCM gain, mute/unity, persistence and transport preservation
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/stream_volume_test.cpp -o $tmp/stream_volume_test && $tmp/stream_volume_test"
 run "version order for the updaters (common/sft_version.h)" \
     bash -c "gcc -std=c99 -Wall common/test/version_test.c -o $tmp/version_test && $tmp/version_test"
+run "USB combined H.264 and PCM: alignment, limits and invalid trailers" \
+    bash -c "gcc -std=c99 -Wall -Wextra -Werror common/test/batch_test.c -o $tmp/batch_test && $tmp/batch_test"
 run "viewer messages: old words, controller state, TCP split anywhere (v0.7.20)" \
     bash -c "g++ -std=c++20 -Wall -Itier4/applet-mitm/source tier4/applet-mitm/test/viewermsg_test.cpp -o $tmp/viewermsg_test && $tmp/viewermsg_test"
 run "six-channel narrator folding, clipping, unchanged stereo/mono" \
@@ -75,6 +77,7 @@ run "zero-copy VAAPI -> OpenGL builds (and off with ZEROCOPY=0); SFT_GUI_TESTS=1
 run "stream end to end: console packets -> raw-view -> H.264" python3 tools/sft_stream_test.py
 run "live pacing: frame threads, stale pictures, dynamic crop and reconnects" python3 tools/test/pacing_replay.py
 run "recording: console H.264 + audio -> MP4 (every frame decodes, AAC at 440 Hz)" bash tools/raw-recv/mp4_record_test.sh
+run "USB batch: mixed SFTR, intact H.264, rejected bad trailers and recorded PCM" python3 tools/test/batch_replay.py
 run "controller: raw-view -> a fake console (virtual controller, keepalive, only when asked; v0.7.20)" python3 tools/raw-recv/pad_test.py
 run "sft_tool: stats, gaps, decode check, head, drift test, artifact detector" python3 tools/sft_tool.py selftest
 run "console performance: reports, snapshots and legacy summaries" python3 tools/test/sft_perf_test.py
