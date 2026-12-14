@@ -115,6 +115,9 @@
 #include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/pixdesc.h>
+#ifdef _WIN32
+#include "nv12_pool.h"
+#endif
 #endif
 
 #define SFT_VID 0x1209
@@ -1620,6 +1623,10 @@ static int reader_pending(void)
 typedef struct {
     AVCodecContext *c; AVPacket *pkt; AVFrame *frm, *swfrm;
     AVBufferRef *hwdev;
+#ifdef _WIN32
+    sft_nv12_pool readback;
+    int readback_failed;
+#endif
     enum AVPixelFormat hwfmt;               /* AV_PIX_FMT_NONE: software */
     const char *hwname;                     /* "d3d11va", "videotoolbox", ... */
 } h264_t;
@@ -1746,7 +1753,21 @@ static int h264_decode(h264_t *d, uint8_t *buf, int len, int64_t pts)
 #endif
     if (d->hwfmt != AV_PIX_FMT_NONE && d->frm->format == d->hwfmt) {   /* back from the GPU, as NV12 */
         av_frame_unref(d->swfrm);
+#ifdef _WIN32
+        const int pooled = !d->readback_failed && d->hwfmt == AV_PIX_FMT_D3D11 && d->frm->hw_frames_ctx &&
+            sft_nv12_prepare(&d->readback, d->swfrm, d->frm,
+                             (const AVHWFramesContext *)d->frm->hw_frames_ctx->data);
+#endif
         rc = av_hwframe_transfer_data(d->swfrm, d->frm, 0);
+#ifdef _WIN32
+        if (rc < 0 && pooled) {
+            /* Some drivers may require FFmpeg's own allocation layout. */
+            d->readback_failed = 1;
+            av_frame_unref(d->swfrm);
+            sft_nv12_close(&d->readback);
+            rc = av_hwframe_transfer_data(d->swfrm, d->frm, 0);
+        }
+#endif
         if (rc < 0) return rc;
         av_frame_copy_props(d->swfrm, d->frm);
         av_frame_unref(d->frm);
@@ -1763,6 +1784,10 @@ static void h264_close(h264_t *d)
 {
     av_frame_free(&d->frm);
     av_frame_free(&d->swfrm);
+#ifdef _WIN32
+    sft_nv12_close(&d->readback);
+    d->readback_failed = 0;
+#endif
     av_packet_free(&d->pkt);
     avcodec_free_context(&d->c);
     av_buffer_unref(&d->hwdev);

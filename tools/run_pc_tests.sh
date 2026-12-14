@@ -87,6 +87,8 @@ run "sft_tool: stats, gaps, decode check, head, drift test, artifact detector" p
 run "console performance: reports, snapshots and legacy summaries" python3 tools/test/sft_perf_test.py
 run "viewer traces: phase boundaries, restarts, missing age and legacy files" python3 tools/test/sft_trace_test.py
 run "same-input pacing model with the viewer policy" python3 tools/test/trace_pace.py --selftest
+run "NV12 readback pool: coded size, retained frames, resolution changes and reuse" \
+    bash -c "gcc -std=c99 -Wall -Wextra -Werror tools/test/nv12_pool_test.c -o $tmp/nv12_pool_test $(pkg-config --cflags --libs libavutil) && $tmp/nv12_pool_test"
 run "nvrec: Run E's grc scan decodes as committed" \
     bash -c "python3 tools/nvrec.py logs/m79-runE-grc-scan.bin --out $tmp/setups > $tmp/scan.txt && diff <(grep -v -- '-> ' logs/m79-runE-grc-scan.txt | sed 's/[[:space:]]*\$//') <(grep -v -- '-> ' $tmp/scan.txt | sed 's/[[:space:]]*\$//') >/dev/null"
 if [ $fail -eq 0 ]; then echo "all PC-side checks passed"; else echo "SOME CHECKS FAILED"; fi

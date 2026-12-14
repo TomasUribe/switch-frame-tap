@@ -228,6 +228,32 @@ not equivalent quality targets. The experiment measures neither hardware encoder
 nor the performance of a different codec on a Switch. The current console commands,
 negotiation, decoding and recording paths use H.264.
 
+### Windows decoder and readback
+
+The Windows viewer can reuse NV12 buffers when reading frames back from D3D11VA.
+The pool follows the coded allocation size, including padding, and preserves the
+visible size. The FIFO holds references until the display thread is finished. A
+driver that rejects a prepared destination gets the usual FFmpeg allocation path.
+There is still a GPU-to-host copy.
+
+To compare two viewer executables on the same Windows PC, use the following from the
+repository root. The older executable needs `--frame-trace`. Try `--height 720` or
+`--qp 24` separately. Use the same executable twice with `--software-after` to compare
+hardware and single-thread software decoding.
+
+```sh
+python tools/test/bench_readback.py path/to/before.exe path/to/after.exe --height 1080 --qp 20
+```
+
+The test uses FFmpeg and ffprobe to create one temporary H.264 sample from the same
+clip. It runs A/B/B/A with dummy audio and video output. The first ten frames are
+warmup. Only sequence numbers shown on all four passes are compared. Each line
+reports decoded-frame time including any hardware readback. `--pixel-test` accepts
+the optional Windows build of [nv12_pool_test.c](../tools/test/nv12_pool_test.c)
+linked against libavcodec and libavutil. It compares visible Y and UV rows directly
+against the standard transfer from each hardware surface. The default host suite
+checks buffer ownership and resizing without a GPU.
+
 ## Repeat the PC checks
 
 Run from the repository root on Linux with the dependencies in
