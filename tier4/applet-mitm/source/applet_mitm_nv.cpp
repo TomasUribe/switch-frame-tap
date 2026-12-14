@@ -55,6 +55,7 @@
 #include "applet_mitm_slotmatch.hpp"
 #include "applet_mitm_idlework.hpp"
 #include "present_wait.hpp"
+#include "frame_pin.hpp"
 #include "applet_mitm_gop.hpp"
 #include "applet_mitm_ovlprobe.hpp"
 #include "applet_mitm_overlay.hpp"
@@ -675,7 +676,9 @@ namespace ams::mitm::applet {
                         what != nullptr ? what : "in place", handle, is_compr, req, rc, nverr, a.phys_addr_out);
             }
             if (R_FAILED(rc) || nverr != 0) { return false; }
-            if (a.phys_addr_out == 0 && AbsorbDeviceZero(chan_fd, req)) {
+            /* As in upstream 105d00b (#57), a borrowed game object may live at
+             * zero. Check each slot's final address instead of moving it. */
+            if (a.phys_addr_out == 0 && what != nullptr && AbsorbDeviceZero(chan_fd, req)) {
                 /* ours was at 0: move it off */
                 MapCmdBufArgs u = {};
                 u.num_handles  = 1;
@@ -6597,7 +6600,7 @@ namespace ams::mitm::applet {
              * FROM_ID reference past the game's exit and its relaunch hung */
             bool ip_ready = false;         /* after the first (copied) frame decided the size */
             bool ip_hold = false;          /* this frame copied anyway (a screenshot wants it) */
-            s32 ip_slot = -1;              /* the frame to convert: this slot, in place */
+            FramePin pin;
             u32 ip_frames = 0, ip_fails = 0;
             u32 ip_logged = 0;
             NvfCtx x = {};
@@ -7533,15 +7536,42 @@ namespace ams::mitm::applet {
                 return slot_nv[k] != 0 ? slot_nv[k] : nv_obj;
             }
 
-            /* v0.7.25 test: no copy - a 64-byte read says the game is still
-             * there, and Vic() converts the slot where it is */
+            void ReleasePin(u32 handle, bool mapped) const {
+                if (mapped) { UnmapCmdBuffer(vfd, handle); }
+                NvmapDropRef(nvfd, handle);
+            }
+
+            void Unpin() {
+                pin.Reset([&](u32 h, bool mapped) { ReleasePin(h, mapped); });
+            }
+
+            /* Pin before choosing the fast path. On failure Capture still has
+             * this present's slot and fence and can copy it with the normal
+             * re-use checks, instead of sending the previous copy as new. */
             bool InPlace(::ams::svc::Handle dbg, u64 slot_base, s32 slot, u32 count, u64 *read_ns, u32 *sig) {
-                ip_slot = -1;
-                if (!ip_ready || ip_hold || InPlaceId(slot) == 0) { return false; }
+                if (!ip_ready || ip_hold || !pin.ShouldTry(slot)) { return false; }
+                const u32 id = InPlaceId(slot);
+                if (id == 0) { return false; }
                 const u64 t0 = armTicksToNs(armGetSystemTick());
                 alignas(64) u8 probe[64];
                 if (!DbgRead(dbg, probe, slot_base, sizeof(probe))) { return false; }   /* the copy path says why */
-                ip_slot = slot;
+                struct { u32 id; u32 handle; } a = { id, 0 };
+                u32 nverr = 0, base = 0;
+                const ::Result rc = NvIoctl(nvfd, NvmapIocFromId, std::addressof(a), sizeof(a), std::addressof(nverr));
+                const u32 handle = R_SUCCEEDED(rc) && nverr == 0 ? a.handle : 0;
+                const bool mapped = handle && MapCmdBuffer(vfd, handle, std::addressof(base), nullptr);
+                if (!pin.Adopt(static_cast<u32>(slot), handle, mapped, base, slot_off[slot], buf_bytes,
+                               [&](u32 h, bool ok) { ReleasePin(h, ok); })) {
+                    if (++ip_fails <= 8) {
+                        LogLine("   in place: copying slot %d, id %u, rc=0x%x nverr=%u, mapped=%d base=%#x offset=%#x (%s)",
+                                slot, id, rc, nverr, mapped, base, slot_off[slot], mapped ? "this session" : "will retry");
+                    }
+                    return false;
+                }
+                if (ip_logged < 3) {
+                    ++ip_logged;
+                    LogLine("   in place: slot %d, nvmap id %u -> VIC address %#x (+%#x)", slot, id, base, slot_off[slot]);
+                }
                 last_flush_ns = 0;             /* nothing copied, nothing flushed */
                 *sig = count;
                 *read_ns = armTicksToNs(armGetSystemTick()) - t0;
@@ -7810,45 +7840,13 @@ namespace ams::mitm::applet {
                 ON_SCOPE_EXIT { g_strip_flip = 0; g_ovl_slots = nullptr; g_ovl_nslots = 0; };
                 JobCtx vc{ vfd, cmd_handle, vsyncpt, cfg_addr, arena_vic + (cur != 0 ? cur : Lay().off_cur), slot_vic, 0, 0, 0, 0, SelfSrc };
                 vc.out_is_dst_buf = false;
-                /* v0.7.25 test: the game's buffer itself, pinned for this job */
-                u32 ip_h = 0, ip_iova = 0;
-                if (ip_slot >= 0) {
-                    const u32 id = InPlaceId(ip_slot);
-                    struct { u32 id; u32 handle; } a = { id, 0 };
-                    u32 nverr = 0;
-                    const ::Result rc = NvIoctl(nvfd, NvmapIocFromId, std::addressof(a), sizeof(a), std::addressof(nverr));
-                    if (R_SUCCEEDED(rc) && nverr == 0 && a.handle != 0) {
-                        ip_h = a.handle;
-                        MapCmdBuffer(vfd, ip_h, std::addressof(ip_iova), nullptr, 0);
-                    }
-                    const u64 at = static_cast<u64>(ip_iova) + slot_off[ip_slot];
-                    if (ip_iova != 0 && at + buf_bytes <= UINT64_C(0x100000000)) {
-                        vc.src_addr = static_cast<u32>(at);
-                        ++ip_frames;
-                        if (ip_logged < 3) {
-                            ++ip_logged;
-                            LogLine("   in place: slot %d, nvmap id %u -> VIC address %#x (+%#x)", ip_slot, id, ip_iova, slot_off[ip_slot]);
-                        }
-                    } else {
-                        /* not this time, and not again this session: the copy path
-                         * (the VIC gets our last copy for this one frame) */
-                        ++ip_fails;
-                        ip_ready = false;
-                        LogLine("   in place: slot %d, nvmap id %u: FROM_ID rc=0x%x nverr=%u, VIC address %#x - copying again", ip_slot, id, rc, nverr, ip_iova);
-                        if (ip_iova != 0) { UnmapCmdBuffer(vfd, ip_h); ip_iova = 0; }
-                        if (ip_h != 0) { NvmapDropRef(nvfd, ip_h); ip_h = 0; }
-                    }
-                }
+                if (pin.handle) { vc.src_addr = pin.address; ++ip_frames; }
                 g_csc_override = src.bgra ? std::addressof(NvfBt709Bgra) : std::addressof(NvfBt709);
                 const bool ok = RunOneJob(stage, VicJob::BlitStrip, true, vc);
                 g_csc_override = nullptr;
                 /* the job is done (RunOneJob waited for it) - let go. A job that
                  * never finished keeps it: the buffer must not go away under it */
-                if (ip_h != 0 && ok) {
-                    if (ip_iova != 0) { UnmapCmdBuffer(vfd, ip_h); }
-                    NvmapDropRef(nvfd, ip_h);
-                }
-                ip_slot = -1;
+                if (ok) { Unpin(); }
                 return ok;
             }
 
@@ -8993,11 +8991,12 @@ namespace ams::mitm::applet {
                 }
                 s.ip_hold = live && ShotRequestPending();   /* a screenshot needs the copy */
                 const bool got = s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg), std::addressof(dropped));
-                if (got && early) { s.idle_work.Poll(); }   /* NVENC done during the copy: send before the VIC */
+                /* A send can block. Never hold the game's slot across it. */
+                if (got && early && !s.pin.handle) { s.idle_work.Poll(); }
                 s.idle_work = {};
                 s.early_poll = false;
                 s.mid_poll = false;
-                if (hook_stop) { break; }
+                if (hook_stop) { s.Unpin(); break; }
                 if (!got) { why = SlotReadFailure(); if (live) { GameLeft(); } end = StreamEnd::GameGone; break; }
                 const u64 present_ns = armTicksToNs(s.present_tick);
                 const u64 t1 = armTicksToNs(armGetSystemTick());
@@ -9007,7 +9006,9 @@ namespace ams::mitm::applet {
                 last_vic = i;
                 /* M99: a screenshot from the frame just read (the stream
                  * pauses while the PNG is written, ~0.5 s) */
-                if (live && TakeShotRequest()) { static_cast<void>(ShotFromSession(s)); }
+                /* A request arriving during an in-place capture needs the next
+                 * frame's copy, not the last pixels left in the staging area. */
+                if (s.ip_hold && TakeShotRequest()) { static_cast<void>(ShotFromSession(s)); }
                 const u64 t2 = armTicksToNs(armGetSystemTick());
 
                 /* collect frame i-1 before touching the setups or the bitstream */
