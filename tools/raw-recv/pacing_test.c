@@ -63,11 +63,13 @@ int main(int argc, char **argv)
     assert(!sft_pace_wait(&p, 130, 2070, 5, 5, SFT_PACE_AHEAD));  /* pressure */
     assert(!sft_pace_wait(&p, 0, 2080, 5, 5, 0) && p.n == 1);
     assert(!sft_pace_wait(&p, 1, 2100, 200, 200, 0));
-    assert(sft_pace_wait(&p, 2, 2116, 8, 8, 0) == SFT_PACE_LIMIT_MS);
-    assert(sft_pace_wait(&p, 3, 2116, 8, 65, 0) == 23); /* cap relative to median */
-    assert(!sft_pace_wait(&p, 3, 2616, 4, 4, 0) && p.n == 1);
-    assert(!sft_pace_wait(&p, 4, 2632, 850, 850, 0) && p.n == 0);
-    assert(!sft_pace_wait(&p, 5, 2648, -1, 0, 0) && p.n == 0);
+    assert(!sft_pace_wait(&p, 2, 2116, 8, 8, 0));  /* one isolated startup stall */
+    assert(!sft_pace_wait(&p, 3, 2132, 200, 200, 0));
+    assert(sft_pace_wait(&p, 4, 2148, 8, 8, 0) == SFT_PACE_LIMIT_MS);
+    assert(sft_pace_wait(&p, 5, 2164, 8, 65, 0) == 23); /* cap relative to median */
+    assert(!sft_pace_wait(&p, 6, 2664, 4, 4, 0) && p.n == 1);
+    assert(!sft_pace_wait(&p, 7, 2680, 850, 850, 0) && p.n == 0);
+    assert(!sft_pace_wait(&p, 8, 2696, -1, 0, 0) && p.n == 0);
     for (int i = 0; i < 128; ++i) assert(!sft_pace_wait(&p, i, i * 16, 10, 10, 0));
     for (int i = 128; i < 130; ++i) assert(!sft_pace_wait(&p, i, i * 16, 60, 60, 0));
     assert(!sft_pace_wait(&p, 130, 2080, 10, 10, 0));  /* two isolated delays */

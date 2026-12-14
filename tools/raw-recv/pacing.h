@@ -69,10 +69,11 @@ static inline unsigned sft_pace_wait(sft_pacing *p, int64_t pts, double rx,
     p->last_pts = pts;
     p->last_rx = rx;
     const double p95 = sft_pace_add(p, ready_age);
-    /* Start conservatively. Once there are enough samples to ignore
-     * two isolated stalls, cover recurring bursts up to the 98th percentile.
-     * Bound the margin over the median as well as any single wait. */
-    const double target = p->n >= 100 ? p->sorted[p->n * 98 / 100] : p95;
+    /* At 50 observations p98 first excludes the largest sample. A full
+     * window ignores two isolated stalls. During warmup also reject a
+     * single late startup frame, then use the more conservative p95. */
+    double target = p->n >= 50 ? p->sorted[p->n * 98 / 100] : p95;
+    if (p->n > 1 && target > p->sorted[p->n - 2]) target = p->sorted[p->n - 2];
     const double limit = p->sorted[p->n / 2] + SFT_PACE_LIMIT_MS;
     const double wait = (target < limit ? target : limit) - current_age;
     if (queued >= SFT_PACE_AHEAD || wait <= 1) return 0;
