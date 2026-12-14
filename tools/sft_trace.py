@@ -74,8 +74,25 @@ def summarize(frames, by_phase=False):
         arrivals = [f["header_us"] - p["header_us"] for p, f in pairs]
         long = [f for (p, f), gap in zip(pairs, arrivals) if gap > 80000]
         aged = [f for f in rows if f["age_us"] >= 0]
+        # A game running at 20 fps naturally straddles the 50 ms threshold.
+        # Approximate selected presents from relative durations. No shared
+        # time origin is needed, but transport jitter and clock drift remain.
+        selected = []
+        extra = []
+        for (p, f), arrival, gap in zip(pairs, arrivals, gaps):
+            if f["seq"] != p["seq"] + 1 or min(p["age_us"], f["age_us"]) < 0:
+                continue
+            source_gap = arrival - (f["age_us"] - p["age_us"])
+            if source_gap <= 0:
+                continue
+            selected.append(source_gap)
+            extra.append(gap - source_gap)
         result = dict(width=w, height=h, vsync=vsync, smooth=smooth, phase=phase,
                       frames=len(rows), intervals=len(gaps), elapsed_ms=sum(gaps) / 1000,
+                      display_fps=round(len(gaps) * 1000000 / sum(gaps), 3) if sum(gaps) else None,
+                      selected_estimate=distribution(selected), extra_gap=distribution(extra),
+                      extra_over_one_60hz=sum(g * 60 > 1000000 for g in extra),
+                      extra_over_two_60hz=sum(g * 60 > 2000000 for g in extra),
                       over50=sum(g > 50000 for g in gaps), over80=sum(g > 80000 for g in gaps),
                       over100=sum(g > 100000 for g in gaps), over500=sum(g > 500000 for g in gaps),
                       ui=sum(f["ui"] for f in rows), keys=sum(f["key"] for f in rows),

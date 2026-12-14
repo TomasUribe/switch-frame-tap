@@ -44,6 +44,20 @@ class TraceTest(unittest.TestCase):
         self.assertEqual(a["pc"]["n"], 2)
         self.assertEqual(a["age_plus_pc"]["n"], 1)
         self.assertEqual(a["age_plus_pc"]["p50_ms"], 22.5)
+        self.assertIsNone(a["selected_estimate"])
+
+    def test_twenty_fps_and_growth(self):
+        # The selected frames are 50 ms apart. Only the final 40 ms
+        # increase in age adds over two refresh periods to the gap.
+        data = read([row(0, 0), row(1, 51000, age=21000), row(2, 141000, age=61000),
+                     row(5, 241000), row(6, 245000, age=55000)])
+        a, = summarize(data)["groups"]
+        self.assertEqual(a["over50"], 3)
+        self.assertEqual(a["selected_estimate"]["n"], 2)
+        self.assertEqual(a["selected_estimate"]["max_ms"], 50)
+        self.assertEqual(a["extra_gap"]["max_ms"], 40)
+        self.assertEqual(a["extra_over_two_60hz"], 1)
+        self.assertEqual(a["display_fps"], 16.327)
 
     def test_reject_incomplete_or_reordered_data(self):
         bad = row(0, 0)

@@ -196,6 +196,14 @@ decoder completion, display pick, draw start and return from SDL. The separate c
 age ends near header send. `age_plus_pc` is a partial estimate. It omits input, game
 simulation, part of transport and monitor scanout.
 
+At 20 fps even a regular game produces intervals around 50 ms. Check `display_fps`,
+the actual console `game` histogram and the longer tails. For adjacent shown sequence
+numbers with valid ages, `selected_estimate` subtracts the change in console age from
+the header arrival interval. `extra_gap` is the display interval minus that estimate.
+Positive values show a growth in delay. A threshold of one or two 60 Hz periods is a
+fixed comparison scale. These estimates exclude nonpositive source intervals and still
+include transport jitter, differences in clock rates and any skipped game presents.
+
 The optional replay needs a C99 compiler. It feeds the same decoded frames and measured
 render costs through the actual viewer pacing function in both modes. Its results are
 predictions. It cannot recover missing frames or reproduce scheduling or a monitor's
