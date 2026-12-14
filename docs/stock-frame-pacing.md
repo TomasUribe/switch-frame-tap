@@ -5,6 +5,32 @@ The pacing changes leave the existing CPU, GPU and memory clock settings intact.
 clock management and the optional memory boost are unchanged. Verify stock-clock behavior on the target
 console. A saved profile or a running clock service can change the operating point.
 
+## Performance in the desktop app
+
+Open the viewer normally. Press **Esc** or click **Settings**, then choose
+**Performance**. Use the mouse or press Tab to move between categories and
+controls, Up/Down to select a row and Left/Right to choose a preset.
+
+- **Low latency** enables hardware decoding, requests faster frame transfer
+  on Windows and macOS, enables USB batching and turns smooth pacing off.
+  It preserves an explicit choice to use Switch GPU events.
+- **Standard** restores the platform's default decoder (GPU on Windows,
+  CPU on macOS), disables direct display, mapping and both USB options,
+  and shows each frame as soon as it arrives.
+- **Custom settings** appears when the individual controls differ from
+  both presets. Hardware decoding and Smooth pacing are shared with Display.
+
+The viewer saves changes in `viewer.ini`. Switching decoders while streaming
+takes effect at the next keyframe. The presets leave resolution, clocks,
+Vsync, upscaling, picture adjustments and audio volume alone.
+
+**Switch GPU events** is an experimental request for compatible Switch
+modules. It enables batching too. Turn off events to keep batching, or
+turn off batching to disable both. USB options have no effect on network
+streams. The batching status reflects the latest video packet with or
+without combined audio. It cannot confirm whether the Switch driver used
+an event or fell back to polling.
+
 ## What changed
 
 - The capture worker waits for the game to publish a frame. It rechecks the sequence under the
@@ -312,12 +338,14 @@ checks buffer ownership and resizing without a GPU.
 
 ### Windows display without a round trip to system memory
 
-Try `SwitchFrameTap.exe --app --gpu-events --d3d11-direct` on Windows. The two
+Open **Settings → Performance → Direct3D 11 direct display**, or run
+`SwitchFrameTap.exe --app --gpu-events --d3d11-direct` on Windows. The two
 options are independent. The latter is local to this viewer and requires D3D11VA,
 SDL's Direct3D 11 renderer, neutral picture controls and upscaling off. Confirm
-`H.264 (D3D11 direct)` in the viewer log. Omit the flag to return to the usual
-readback path. Using another renderer, changing picture settings or an unsupported
-driver can also switch back to readback for the rest of the run.
+`H.264 (D3D11 direct)` in the viewer log. Turn off direct display to use the usual
+readback path. Adjusting the picture or enabling upscaling temporarily uses
+readback. Restoring neutral settings requests direct display again. A driver
+or renderer that cannot share the device also falls back to readback.
 
 The decoder and SDL use one multithread-protected device. The display thread
 copies the visible NV12 region from the decoder array into a shader-readable
@@ -343,7 +371,9 @@ does not measure scanout, input latency or a physical display.
 
 ## VideoToolbox on macOS
 
-The macOS viewer accepts the same USB, timing and frame trace options. Quit
+Use **Settings → Performance → VideoToolbox mapping** to enable mapping and
+hardware decoding together. For a single launch, the macOS viewer also
+accepts the same USB, timing and frame trace options. Quit
 the app before using `open` so the new process receives the options.
 
 ```sh

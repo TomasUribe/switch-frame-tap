@@ -13,7 +13,7 @@
 #include <libavutil/hwcontext_d3d11va.h>
 #include <SDL2/SDL.h>
 
-/* Call only on the render thread, before launching the decoder. */
+/* Call only on the render thread. Pass the owned reference to the decoder. */
 static AVBufferRef *sft_d3d11_device(SDL_Renderer *ren)
 {
     static const GUID iid_mt = {0x9b7e4e00, 0x342c, 0x4106, {0xa1,0x9f,0x4f,0x27,0x04,0xf6,0x89,0xf0}};

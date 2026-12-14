@@ -80,6 +80,8 @@ run "smooth pacing: p95, render stalls, queue, stale frames and reconnects" \
     bash -c "gcc -std=c99 -O2 -Wall -Wextra -Werror tools/raw-recv/pacing_test.c -o $tmp/pacing_test && $tmp/pacing_test"
 run "raw-view builds (with H.264)" bash -c "make -s -B -C tools/raw-recv raw-view | grep -q 'WITH H.264'"
 run "zero-copy VAAPI -> OpenGL builds (and off with ZEROCOPY=0); SFT_GUI_TESTS=1: same colours" bash tools/test/zerocopy_test.sh
+run "performance settings: mouse, keyboard, USB negotiation and saved preferences" \
+    bash -c "gcc -O1 -DSFT_H264 tools/test/performance_ui_test.c -o $tmp/performance_ui_test $(pkg-config --cflags --libs libusb-1.0 sdl2 libavcodec libavutil) -lm && cd $tmp && SDL_VIDEODRIVER=dummy ./performance_ui_test"
 run "stream end to end: console packets -> raw-view -> H.264" python3 tools/sft_stream_test.py
 run "live pacing: frame threads, stale pictures, dynamic crop and reconnects" python3 tools/test/pacing_replay.py
 run "recording: console H.264 + audio -> MP4 (every frame decodes, AAC at 440 Hz)" bash tools/raw-recv/mp4_record_test.sh

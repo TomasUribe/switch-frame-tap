@@ -152,10 +152,9 @@ first time, right-click it and choose Open (or run
 in Terminal). No driver is needed for USB on macOS.
 
 FFmpeg (H.264, AAC, MP4), SDL 2 and libusb are built in.
-To try read-only VideoToolbox mapping, quit the app and run in Terminal
-  open -a "Switch Frame Tap" --args --vt-map
-For an updated USB sysmodule you can also add --gpu-events (experimental).
-Launch normally to use your saved decoder and the standard USB mode again.
+Choose Settings > Performance > Low latency for VideoToolbox mapping
+and USB batching. Switch GPU events are experimental and opt-in.
+Select Standard to return to the default decoder and USB behavior.
 https://github.com/TomasUribe/switch-frame-tap
 TXT
 ZIP="$REPO/dist/switch-frame-tap-$VER-macos-$ARCH.zip"
