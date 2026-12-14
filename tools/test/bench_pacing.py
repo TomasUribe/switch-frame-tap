@@ -2,7 +2,7 @@
 """A/B the Linux viewers over loopback with real H.264 packets and synthetic delays.
 
 Build both revisions in a temporary directory. Requires git history, Python
-with tarfile's data filter, make, SDL2, libusb and FFmpeg development files.
+3.8+, make, SDL2, libusb and FFmpeg development files.
 No Switch or display is required. Times are software presentation times.
 """
 import argparse
@@ -16,9 +16,9 @@ import re
 import socket
 import struct
 import subprocess
-import tarfile
 import tempfile
 import time
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 HEADER = struct.Struct("<IHHIIIIII")
@@ -29,9 +29,9 @@ def build(path, revision):
         return subprocess.check_output(["git", *args], cwd=ROOT)
 
     ref = git("rev-parse", "--verify", "--end-of-options", revision + "^{commit}").decode().strip()
-    tree = git("archive", ref, "tools/raw-recv", "common")
-    with tarfile.open(fileobj=io.BytesIO(tree)) as archive:
-        archive.extractall(path, filter="data")
+    tree = git("archive", "--format=zip", ref, "tools/raw-recv", "common")
+    with zipfile.ZipFile(io.BytesIO(tree)) as archive:
+        archive.extractall(path)
     src = path / "tools/raw-recv/raw-view.c"
     code = src.read_text(encoding="utf-8")
     # Older versions only expose this setting via the menu. Use the same
