@@ -59,10 +59,12 @@ int main(int argc, char **argv)
         assert(!sft_pace_wait(&p, i, i * 16, 11, i % 4 ? 11 : 89, 0));
     }
     assert(sft_pace_wait(&p, 128, 2048, 5, 8, 0) == 3);  /* 3 ms already queued */
-    assert(!sft_pace_wait(&p, 129, 2064, 5, 5, 1));     /* successor waiting */
+    assert(sft_pace_wait(&p, 129, 2064, 5, 5, 1) == 6); /* small burst */
+    assert(!sft_pace_wait(&p, 130, 2070, 5, 5, 4));     /* pressure */
     assert(!sft_pace_wait(&p, 0, 2080, 5, 5, 0) && p.n == 1);
     assert(!sft_pace_wait(&p, 1, 2100, 200, 200, 0));
-    assert(sft_pace_wait(&p, 2, 2116, 8, 8, 0) == 33);
+    assert(sft_pace_wait(&p, 2, 2116, 8, 8, 0) == SFT_PACE_LIMIT_MS);
+    assert(sft_pace_wait(&p, 3, 2116, 8, 65, 0) == 10); /* cap relative to median */
     assert(!sft_pace_wait(&p, 3, 2616, 4, 4, 0) && p.n == 1);
     assert(!sft_pace_wait(&p, 4, 2632, 850, 850, 0) && p.n == 0);
     assert(!sft_pace_wait(&p, 5, 2648, -1, 0, 0) && p.n == 0);

@@ -3247,7 +3247,9 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             }
             goto stats;
         }
-        while (g_fn > (g_pacing ? FQ - 2 : 2)) {   /* the latency cap: at most two frames behind (four while pacing) */
+        /* Allow one extra burst frame when pacing. The decoder always
+         * has a free slot once this frame leaves the queue. */
+        while (g_fn > (g_pacing ? SFT_PACE_AHEAD + 1 : 2)) {
             av_frame_unref(g_fq[g_fh]);
             g_fh = (g_fh + 1) % FQ;
             g_fn--;
@@ -3270,9 +3272,18 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             const unsigned wait = sft_pace_wait(&pacing, info.pts, info.rx * ms,
                 info.age_ms + (info.ready - info.rx) * ms,
                 info.age_ms + (SDL_GetPerformanceCounter() - info.rx) * ms, g_fn);
-            /* This releases the FIFO lock. Wake as soon as a successor is
-             * decoded, even if a long frame pushed the target age high. */
-            if (wait) SDL_CondWaitTimeout(g_f_put, g_fm, wait);
+            /* Wait against a single deadline. The condition releases the
+             * FIFO lock. Wake early under pressure, but keep a 30 fps
+             * stream paced if a second picture arrived in the same burst. */
+            if (wait) {
+                const Uint64 stop = SDL_GetPerformanceCounter() + (Uint64)wait * freq / 1000;
+                unsigned left = wait;
+                while (g_fn < SFT_PACE_AHEAD && left && !g_quit) {
+                    if (SDL_CondWaitTimeout(g_f_put, g_fm, left) != 0) break;
+                    const Uint64 now = SDL_GetPerformanceCounter();
+                    left = now >= stop ? 0 : (unsigned)((stop - now) * ms);
+                }
+            }
         } else sft_pace_reset(&pacing);
         SDL_UnlockMutex(g_fm);
         /* v0.5: while the game is not on screen (HOME menu, suspended) the

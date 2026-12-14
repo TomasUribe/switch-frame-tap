@@ -6,7 +6,9 @@
 #include <stdint.h>
 #include <string.h>
 
-enum { SFT_PACE_WINDOW = 128 };
+/* Four display refreshes at 60 Hz, or two frames from a 30 fps game.
+ * Both caps are ceilings. A steady stream adds no deliberate wait. */
+enum { SFT_PACE_WINDOW = 128, SFT_PACE_AHEAD = 4, SFT_PACE_LIMIT_MS = 67 };
 typedef struct {
     double history[SFT_PACE_WINDOW], sorted[SFT_PACE_WINDOW];
     int n, next;
@@ -66,9 +68,12 @@ static inline unsigned sft_pace_wait(sft_pacing *p, int64_t pts, double rx,
         sft_pace_reset(p);
     p->last_pts = pts;
     p->last_rx = rx;
-    const double wait = sft_pace_add(p, ready_age) - current_age;
-    if (queued || wait <= 1) return 0;
-    /* At most one 30 Hz interval, interruptible on the next decoded frame. */
-    return wait < 33 ? (unsigned)wait : 33;
+    const double target = sft_pace_add(p, ready_age);
+    /* A cluster of stalls can dominate p95 for two seconds. Bound its
+     * margin over the typical decode age as well as any single wait. */
+    const double limit = p->sorted[p->n / 2] + SFT_PACE_LIMIT_MS;
+    const double wait = (target < limit ? target : limit) - current_age;
+    if (queued >= SFT_PACE_AHEAD || wait <= 1) return 0;
+    return wait < SFT_PACE_LIMIT_MS ? (unsigned)wait : SFT_PACE_LIMIT_MS;
 }
 #endif
