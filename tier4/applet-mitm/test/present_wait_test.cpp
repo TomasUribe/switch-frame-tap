@@ -5,6 +5,7 @@
 
 using ams::mitm::applet::EncodeIdleWork;
 using ams::mitm::applet::PresentWait;
+using ams::mitm::applet::RefreshAfterWait;
 
 /* Fake clock with no scheduler or syscall cost. The publisher can run
  * before the wait, during the wait, or in the middle of a blocking send. */
@@ -31,7 +32,35 @@ struct Timeline {
     }
 };
 
+static void TestRefresh() {
+    struct Frame { uint32_t count; int slot; };
+    Frame pick{10, 1};
+    uint32_t reads = 0, probes = 0;
+    auto read = [&](uint32_t c, Frame *p) {
+        ++reads;
+        *p = {c, int(c % 3)};
+        return c != 14;  // overwritten
+    };
+    auto ready = [&](Frame p) { ++probes; return p.count == 12 || p.count == 0; };
+    assert(!RefreshAfterWait<8>(pick, 11, 11, false, read, ready));
+    assert(reads == 0 && probes == 0);
+    assert(RefreshAfterWait<8>(pick, 11, 14, false, read, ready));
+    assert(reads == 3 && probes == 2 && pick.count == 12 && pick.slot == 0);
+    assert(!RefreshAfterWait<8>(pick, 14, 15, false, read, ready));
+    assert(pick.count == 12 && reads == 6);  // never re-read pick itself
+    pick = {10, 1};
+    assert(RefreshAfterWait<8>(pick, 12, 12, true, read, ready));  // blocked send
+    assert(pick.count == 12);
+    reads = 0;
+    assert(!RefreshAfterWait<8>(pick, 13, 90, true, read, ready));
+    assert(reads == 6 && pick.count == 12);  // bounded even after a long stall
+    pick = {UINT32_MAX, 2};
+    assert(RefreshAfterWait<8>(pick, UINT32_MAX, 1, false, read, ready));
+    assert(pick.count == 0 && pick.slot == 0);
+}
+
 int main() {
+    TestRefresh();
     Timeline queued{0};
     queued.Run(true);
     assert(!queued.stats.waits && !queued.stats.polls);  // Capture polls again before selecting

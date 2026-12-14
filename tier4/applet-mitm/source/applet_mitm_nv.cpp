@@ -7277,10 +7277,11 @@ namespace ams::mitm::applet {
 
             /* M96: 1 = every syncpoint reached, 0 = the GPU is still drawing,
              * -1 = no readable fence (treated as done, as M88 did) */
-            static int FenceState(u32 n, const u64 fence[4]) {
+            static int FenceState(u32 n, const u64 fence[4], bool require_read = false) {
                 if (n == 0 || n > 4) { return -1; }
                 const u32 cfd = CtrlFd();
                 if (cfd == 0) { return -1; }
+                bool confirmed = false;
                 for (u32 k = 0; k < n; ++k) {
                     const u32 id = static_cast<u32>(fence[k] >> 32), want = static_cast<u32>(fence[k]);
                     if (id == 0xFFFFFFFFu || id >= 192) { continue; }
@@ -7288,8 +7289,9 @@ namespace ams::mitm::applet {
                     u32 e = 0;
                     if (R_FAILED(NvIoctl(cfd, NvHostIocCtrlSyncptRead, std::addressof(r), sizeof(r), std::addressof(e))) || e != 0) { return -1; }
                     if (static_cast<s32>(r.value - want) < 0) { return 0; }
+                    confirmed = true;
                 }
-                return 1;
+                return confirmed || !require_read ? 1 : -1;
             }
 
             struct PresentSnap { u32 count; s32 slot; u32 fence_n; u64 fence[4]; u64 tick; u32 transform; u32 crop; u32 crop_c; u32 crop_o; u32 crop_ow; };
@@ -7317,7 +7319,7 @@ namespace ams::mitm::applet {
             }
 
             /* M96: how each capture chose its present */
-            u32 pick_ready = 0, pick_waited = 0, pick_legacy = 0;
+            u32 pick_ready = 0, pick_waited = 0, pick_legacy = 0, pick_refreshed = 0;
 
             /* M96: read in 2 MB pieces. One 8 MB ReadDebugProcessMemory holds
              * the game's page-table lock for the whole ~8.5 ms copy
@@ -7394,9 +7396,15 @@ namespace ams::mitm::applet {
                         oldest = p; have_oldest = true;
                     }
                     if (!have_pick && have_oldest) {
+                        const bool pending = idle_work.fn != nullptr;
                         this->WaitPresentFence(oldest.fence_n, oldest.fence);
                         pick = oldest; have_pick = true;
                         ++pick_waited;
+                        const u32 after = g_queue_count.load(std::memory_order_acquire);
+                        if (RefreshAfterWait<PresentRingSize>(pick, qnow, after, pending && !idle_work.fn,
+                                ReadPresent, [](const PresentSnap &p) { return FenceState(p.fence_n, p.fence, true) == 1; })) {
+                            ++pick_refreshed;
+                        }
                     } else if (have_pick) {
                         ++fence_waits;     /* a wait of 0, so the average stays per capture */
                         ++pick_ready;
@@ -9311,8 +9319,8 @@ namespace ams::mitm::applet {
                     static_cast<unsigned long long>(s_enc / nd / 1000), static_cast<unsigned long long>(s_copy / nd / 1000),
                     static_cast<unsigned long long>(s_usb / nd / 1000), static_cast<unsigned long long>(m_work / 1000));
             if (g_stream_inplace) { LogLine("   nvstream: in place: %u frames, %u pin failures", s.ip_frames, s.ip_fails); }
-            LogLine("   nvstream: present wait: %u waits, %u encode polls, %u timeouts (50 ms)",
-                    s.present_wait.waits, s.present_wait.polls, s.present_wait.timeouts);
+            LogLine("   nvstream: present wait: %u waits, %u encode polls, %u timeouts (50 ms), %u fresher picks after a fence wait",
+                    s.present_wait.waits, s.present_wait.polls, s.present_wait.timeouts, s.pick_refreshed);
             LogLine("   nvstream: NVENC polls: %u fence reads, %u skipped while waiting for the picture index",
                     s.x.polls.fence_reads, s.x.polls.tag_misses);
             LogLine("   nvstream: avg %llu B/frame (max %llu) -> %llu Mbps at the achieved rate; %u IDR avg %llu B, %u P avg %llu B; clock re-ensured %u time(s)",

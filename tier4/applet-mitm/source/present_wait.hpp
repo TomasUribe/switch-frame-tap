@@ -37,4 +37,24 @@ namespace ams::mitm::applet {
         }
     };
 
+    /* Waiting for a fence can include a blocking send of the previous
+     * encode. If the queue advanced or a send ran, the slot we chose may
+     * already have gone back to the game. Look once, newest first. Never
+     * block on a second fence or replace a known frame on a guess. */
+    template<uint32_t RingSize, class Snapshot, class Read, class Ready>
+    bool RefreshAfterWait(Snapshot &pick, uint32_t before, uint32_t after, bool sent,
+                          Read read, Ready ready) {
+        static_assert(RingSize > 2);
+        if (before == after && !sent) { return false; }
+        const uint32_t newer = after - pick.count;  // unsigned wrap at UINT32_MAX
+        for (uint32_t i = 0; i < newer && i < RingSize - 2; ++i) {
+            Snapshot next;
+            if (read(after - i, &next) && ready(next)) {
+                pick = next;
+                return true;
+            }
+        }
+        return false;
+    }
+
 }
