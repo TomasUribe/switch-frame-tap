@@ -39,6 +39,15 @@ def main():
     assert timed["memory_boost_setting"] == 0
     assert "clock_sample" not in parse([clock, snapshot("report")])[0]
     assert "clock_sample" not in parse([snapshot("progress"), clock, snapshot("report", start=888)])[1]
+    worker = "[    10.000] VIC worker: may run on any core (stream_any_core = 1, a test)"
+    usb = ("[    22.500]    nvstream USB per frame avg us: wait for the previous transfer 42, "
+           "audio 9 (1170 sends), header 316, post 52")
+    capture, = parse([worker, snapshot("progress", 5100), clock, usb, snapshot("report")])
+    assert capture["worker_any_core_requested"] is True
+    assert capture["usb_window"] == dict(ms=5100, drain_us=42, audio_us=9, sends=1170, header_us=316, post_us=52)
+    partial, = parse([snapshot("report"), "===== last.txt", worker, usb])
+    assert "worker_any_core_requested" not in partial and "usb_window" not in partial
+    assert "usb_window" not in parse([snapshot("progress"), usb, snapshot("report", start=987)])[1]
     source = (ROOT / "tier4/applet-mitm/source/applet_mitm_nv.cpp").read_text(encoding="utf-8")
     def breakdown(kind, values):
         log = source.split('LogLine("   nvstream ' + kind + ' ', 1)[1].split('",', 1)[0]

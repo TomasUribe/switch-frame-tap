@@ -14,6 +14,9 @@ CADENCE = re.compile(
     r"((?:[a-z0-9_]+=\d+ )+)gaps/.*?: game ((?:\d+/){5}\d+) post ((?:\d+/){5}\d+)\b")
 VIEW = re.compile(r"viewer cadence: smooth=([01]) gaps/.*?: ((?:\d+/){5}\d+)\b")
 CLOCK = re.compile(r"nvstream age split avg us: .*CPU (\d+) MHz, memory (\d+) MHz")
+USB_SAMPLE = re.compile(r"nvstream USB per frame avg us: wait for the previous transfer (\d+), "
+                        r"audio (\d+) \((\d+) sends\), header (\d+), post (\d+)")
+ANY_CORE = "VIC worker: may run on any core (stream_any_core = 1, a test)"
 BREAKDOWN = re.compile(r"nvstream (delays|notify|spike (?:worst|latest)) start_ms=(\d+) "
                        r"([a-z0-9_]+=-?\d+(?: [a-z0-9_]+=-?\d+)*)$")
 DELAY_FIELDS = ("late", "interrupted", "selected50", "capture50", "wake5", "vic25", "encode25",
@@ -58,6 +61,7 @@ def parse(lines):
     incomplete = False
     progress = None
     boost = None
+    any_core = False
     for line in lines:
         # The report appends the previous boot and the viewer's own logs.
         # Neither is another session from this boot.
@@ -65,6 +69,10 @@ def parse(lines):
             break
         if line.startswith("console: part of its log"):
             incomplete = True
+        if ANY_CORE in line:
+            # The log can start after worker initialization. Silence is
+            # inconclusive. A request does not prove an actual migration.
+            any_core = True
         if m := re.match(r"^memory_boost\s*=\s*([01])\s*$", line):
             boost = int(m[1])
         if m := VIEW.match(line):
@@ -82,6 +90,10 @@ def parse(lines):
         # progress snapshot. A report may start halfway through a session.
         if progress is not None and (m := CLOCK.search(line)):
             progress["clock_sample"] = dict(ms=progress["ms"], cpu_mhz=int(m[1]), memory_mhz=int(m[2]))
+            continue
+        if progress is not None and progress["link"] == "USB" and (m := USB_SAMPLE.search(line)):
+            progress["usb_window"] = dict(ms=progress["ms"], drain_us=int(m[1]), audio_us=int(m[2]),
+                                          sends=int(m[3]), header_us=int(m[4]), post_us=int(m[5]))
         progress = None
         if m := re.search(r"nvstream: encoding (\d+x\d+)", line):
             size = m[1]
@@ -102,8 +114,11 @@ def parse(lines):
                 rows.pop()
             if rows and rows[-1].get("start_ms") == row["start_ms"] and rows[-1]["build"] == row["build"]:
                 earlier = rows.pop()
-                if "clock_sample" in earlier:
-                    row["clock_sample"] = earlier["clock_sample"]
+                for k in ("clock_sample", "usb_window"):
+                    if k in earlier:
+                        row[k] = earlier[k]
+            if any_core:
+                row["worker_any_core_requested"] = True
             rows.append(row)
             details = row if row["phase"] == "session" else None
             progress = row if row["phase"] == "progress" else None
@@ -161,6 +176,12 @@ def show(rows):
     if any("view" in r for r in rows):
         print("View measures returns from SDL_RenderPresent. View+ means Smooth pacing was enabled.")
     for r in rows:
+        if r.get("worker_any_core_requested"):
+            print(f"{r['run']} capture worker requested all cores with core 3 preferred")
+        if u := r.get("usb_window"):
+            print(f"{r['run']} USB window at {u['ms']/1000:.1f} s, mean us/frame "
+                  f"drain {u['drain_us']}, audio {u['audio_us']} ({u['sends']} packets), "
+                  f"header {u['header_us']}, post {u['post_us']}")
         if n := r.get("notify"):
             print(f"{r['run']} present events requested {n['requested']}, active {n['active']}, "
                   f"wait-loop reads {n['polls']}, event attempts {n['attempts']}, fallback {n['fallback']}")
