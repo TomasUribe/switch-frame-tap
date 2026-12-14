@@ -647,7 +647,9 @@ namespace ams::mitm::applet {
         constinit u32 g_guard_nvmap_fd = 0;
         constinit u32 g_guard_next = 0x9000;      /* 0x9000..0xF000: the gap between cmd and dst */
 
-        bool MapCmdBuffer(u32 chan_fd, u32 handle, u32 *out_addr, const char *what, u8 is_compr = 0, u32 req = 0);
+        enum class MapBase { Standalone, WithSlotOffset };
+        bool MapCmdBuffer(u32 chan_fd, u32 handle, u32 *out_addr, const char *what,
+                          u8 is_compr = 0, u32 req = 0, MapBase usage = MapBase::Standalone);
 
         bool AbsorbDeviceZero(u32 chan_fd, u32 req) {
             if (g_guard_nvmap_fd == 0 || g_vic_heap == 0 || g_guard_next >= 0x10000) { return false; }
@@ -663,7 +665,7 @@ namespace ams::mitm::applet {
             return R_SUCCEEDED(rc) && nverr == 0 && a.phys_addr_out == 0;
         }
 
-        bool MapCmdBuffer(u32 chan_fd, u32 handle, u32 *out_addr, const char *what, u8 is_compr, u32 req) {
+        bool MapCmdBuffer(u32 chan_fd, u32 handle, u32 *out_addr, const char *what, u8 is_compr, u32 req, MapBase usage) {
             MapCmdBufArgs a = {};
             a.num_handles  = 1;
             a.is_compr     = is_compr;
@@ -679,7 +681,7 @@ namespace ams::mitm::applet {
             if (R_FAILED(rc) || nverr != 0) { return false; }
             /* As in upstream 105d00b (#57), a borrowed game object may live at
              * zero. Check each slot's final address instead of moving it. */
-            if (a.phys_addr_out == 0 && what != nullptr && AbsorbDeviceZero(chan_fd, req)) {
+            if (a.phys_addr_out == 0 && usage == MapBase::Standalone && AbsorbDeviceZero(chan_fd, req)) {
                 /* ours was at 0: move it off */
                 MapCmdBufArgs u = {};
                 u.num_handles  = 1;
@@ -7372,7 +7374,7 @@ namespace ams::mitm::applet {
                 seen = g_queue_count.load(std::memory_order_acquire) - 1;   /* the latest present is new */
             }
 
-            bool Capture(::ams::svc::Handle dbg, u64 slot_base, u64 *read_ns, u32 *sig, u32 *dropped = nullptr) {
+            bool Capture(::ams::svc::Handle dbg, u64 slot_base, u64 *read_ns, u32 *sig = nullptr, u32 *dropped = nullptr) {
                 this->HoldForMatch(dbg);
                 present_wait.Run(early_poll ? std::addressof(idle_work) : nullptr,
                     [&] { return g_queue_count.load(std::memory_order_acquire) != seen; },
@@ -7574,7 +7576,7 @@ namespace ams::mitm::applet {
                 u32 nverr = 0, base = 0;
                 const ::Result rc = NvIoctl(nvfd, NvmapIocFromId, std::addressof(a), sizeof(a), std::addressof(nverr));
                 const u32 handle = R_SUCCEEDED(rc) && nverr == 0 ? a.handle : 0;
-                const bool mapped = handle && MapCmdBuffer(vfd, handle, std::addressof(base), nullptr);
+                const bool mapped = handle && MapCmdBuffer(vfd, handle, std::addressof(base), nullptr, 0, 0, MapBase::WithSlotOffset);
                 if (!pin.Adopt(static_cast<u32>(slot), handle, mapped, base, slot_off[slot], buf_bytes,
                                [&](u32 h, bool ok) { ReleasePin(h, ok); })) {
                     if (++ip_fails <= 8) {
@@ -7588,7 +7590,7 @@ namespace ams::mitm::applet {
                     LogLine("   in place: slot %d, nvmap id %u -> VIC address %#x (+%#x)", slot, id, base, slot_off[slot]);
                 }
                 last_flush_ns = 0;             /* nothing copied, nothing flushed */
-                *sig = count;
+                if (sig) { *sig = count; }
                 *read_ns = armTicksToNs(armGetSystemTick()) - t0;
                 return true;
             }
@@ -7637,9 +7639,13 @@ namespace ams::mitm::applet {
                     armDCacheFlush(g_ind_buf, bytes);
                     last_flush_ns = armTicksToNs(armGetSystemTick()) - tf;
                 }
-                u32 h = 0;
-                for (u32 k = 0; k < 8192; k += 8) { h = h * 31u + g_ind_buf[k]; }
-                *sig = h;
+                /* Only the nvframe diagnostic counts distinct pictures. Do
+                 * not fetch 8 KiB back into cache just after flushing it. */
+                if (sig) {
+                    u32 h = 0;
+                    for (u32 k = 0; k < 8192; k += 8) { h = h * 31u + g_ind_buf[k]; }
+                    *sig = h;
+                }
                 const u64 total = armTicksToNs(armGetSystemTick()) - t0;
                 *read_ns = total > mid_poll_ns ? total - mid_poll_ns : total;
                 mid_poll_ns = 0;
@@ -7981,8 +7987,8 @@ namespace ams::mitm::applet {
                 VicStage("nf:no_clock");
                 return;
             }
-            u64 read_ns = 0; u32 sig = 0;
-            if (!s.Capture(dbg, slot_base, std::addressof(read_ns), std::addressof(sig))) { LogLine("   nvframe: %s", SlotReadFailure()); VicStage("nf:read_FAILED"); return; }
+            u64 read_ns = 0;
+            if (!s.Capture(dbg, slot_base, std::addressof(read_ns))) { LogLine("   nvframe: %s", SlotReadFailure()); VicStage("nf:read_FAILED"); return; }
             s.Decide("nvframe");
             if (s.CornerFast()) {
                 /* the game's own pixels for the picture's top 128 rows, as read:
@@ -8246,8 +8252,8 @@ namespace ams::mitm::applet {
                 if (s.SetGeometry(geo, "shot")) {
                     s.PrepareSlots(dbg, slot_base, "shot");
                     s.seen = g_queue_count.load(std::memory_order_acquire) - 1;   /* the latest present counts as new */
-                    u64 rn = 0; u32 sg = 0;
-                    if (s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg))) {
+                    u64 rn = 0;
+                    if (s.Capture(dbg, slot_base, std::addressof(rn))) {
                         /* M99b: the frame is in g_ind_buf - let go of the game
                          * BEFORE the seconds of SD writing (Run AB held it).
                          * DbgDetach is a no-op for dmnt (it owns the handle). */
@@ -8305,8 +8311,8 @@ namespace ams::mitm::applet {
             if (geo != nullptr && !s.SetGeometry(*geo, "uvcraw")) { VicStage("uvcraw:geometry"); return StreamEnd::Failed; }
             if (geo != nullptr) { s.PrepareSlots(dbg, slot_base, "uvcraw"); }
             {
-                u64 rn = 0; u32 sg = 0;
-                if (!s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg))) { LogLine("   uvcraw: %s", SlotReadFailure()); return StreamEnd::GameGone; }
+                u64 rn = 0;
+                if (!s.Capture(dbg, slot_base, std::addressof(rn))) { LogLine("   uvcraw: %s", SlotReadFailure()); return StreamEnd::GameGone; }
                 s.Decide("uvcraw");
             }
             /* the webcams copy as before: in place is untested there */
@@ -8383,8 +8389,8 @@ namespace ams::mitm::applet {
                     g_live_game_fps_x10.store(static_cast<u32>(static_cast<u64>(qn - o_q0) * UINT64_C(10000000000) / (t0 - o_t0)), std::memory_order_relaxed);
                     o_t0 = t0; o_sent0 = sent; o_q0 = qn;
                 }
-                u64 rn = 0; u32 sg = 0;
-                if (!s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg), std::addressof(dropped))) { why = SlotReadFailure(); GameLeft(); end = StreamEnd::GameGone; break; }
+                u64 rn = 0;
+                if (!s.Capture(dbg, slot_base, std::addressof(rn), nullptr, std::addressof(dropped))) { why = SlotReadFailure(); GameLeft(); end = StreamEnd::GameGone; break; }
                 const u64 t1 = armTicksToNs(armGetSystemTick());
                 if (!s.Vic("uvcraw:vic", L.off_cur)) { why = "VIC did not complete"; end = StreamEnd::Failed; break; }
                 if (TakeShotRequest()) { static_cast<void>(ShotFromSession(s)); }
@@ -8479,8 +8485,8 @@ namespace ams::mitm::applet {
              * at native 1080p - M92 Run S measured 10.5 ms of work per 1080p
              * frame. "cap720" in the arm file keeps the old downscale. */
             {
-                u64 rn = 0; u32 sg = 0;
-                if (!s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg))) { LogLine("   nvstream: %s", SlotReadFailure()); return StreamEnd::GameGone; }
+                u64 rn = 0;
+                if (!s.Capture(dbg, slot_base, std::addressof(rn))) { LogLine("   nvstream: %s", SlotReadFailure()); return StreamEnd::GameGone; }
                 s.Decide("nvstream");
             }
             /* v0.7.25 test: later frames converted where the game drew them */
@@ -8917,7 +8923,7 @@ namespace ams::mitm::applet {
             u64 o_t0 = loop_t0;
             u32 o_sent0 = 0, o_q0 = q0;
             for (u32 i = 0; i < nframes; ++i) {
-                u64 rn = 0; u32 sg = 0;
+                u64 rn = 0;
                 const u64 t0 = armTicksToNs(armGetSystemTick());
                 if (live && !g_stream_enabled.load(std::memory_order_relaxed)) { why = "turned off from the overlay"; end = StreamEnd::Disabled; break; }
                 if (live && g_applet_needs_memory.load(std::memory_order_relaxed)) { why = "an applet needs the memory"; end = StreamEnd::Disabled; break; }
@@ -9007,7 +9013,7 @@ namespace ams::mitm::applet {
                     s.idle_work = { [](void *p) -> bool { return (*static_cast<decltype(hook) *>(p))(); }, std::addressof(hook) };
                 }
                 s.ip_hold = live && ShotRequestPending();   /* a screenshot needs the copy */
-                const bool got = s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg), std::addressof(dropped));
+                const bool got = s.Capture(dbg, slot_base, std::addressof(rn), nullptr, std::addressof(dropped));
                 /* A send can block. Never hold the game's slot across it. */
                 if (got && early && !s.pin.handle) { s.idle_work.Poll(); }
                 s.idle_work = {};
@@ -9413,8 +9419,8 @@ namespace ams::mitm::applet {
             u32 hz = 0;
             if (!s.EnsureClock("nvp", std::addressof(hz))) { LogLine("   nvp: NOT submitting - NVENC clock not established"); VicStage("np:no_clock"); return; }
             {
-                u64 rn = 0; u32 sg = 0;
-                if (!s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg))) { LogLine("   nvp: %s", SlotReadFailure()); return; }
+                u64 rn = 0;
+                if (!s.Capture(dbg, slot_base, std::addressof(rn))) { LogLine("   nvp: %s", SlotReadFailure()); return; }
                 s.Decide("nvp");
             }
 
@@ -9435,8 +9441,8 @@ namespace ams::mitm::applet {
                  * offset that read as 19.2 dB of drift. 0x80000 is past the
                  * largest frame seen (314 KB). */
                 if (acc_cap - acc_len < 0x80000) { LogLine("   nvp: accumulator full after %u frames (%zu KB)", i, acc_len / 1024); break; }
-                u64 rn = 0; u32 sg = 0;
-                if (!s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg))) { LogLine("   nvp: %s at frame %u", SlotReadFailure(), i); break; }
+                u64 rn = 0;
+                if (!s.Capture(dbg, slot_base, std::addressof(rn))) { LogLine("   nvp: %s at frame %u", SlotReadFailure(), i); break; }
                 if (!s.Vic("np:vic")) { LogLine("   nvp: VIC did not complete at frame %u", i); break; }
                 NvfJob j;                          /* frame 0: the IDR job */
                 j.ref_out = refs[i & 1];
@@ -9548,8 +9554,8 @@ namespace ams::mitm::applet {
             };
 
             /* ---- frame 0 ---- */
-            u64 rn = 0; u32 sg = 0;
-            if (!s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg))) { LogLine("   nv1080: %s", SlotReadFailure()); VicStage("n1:read_FAILED"); return; }
+            u64 rn = 0;
+            if (!s.Capture(dbg, slot_base, std::addressof(rn))) { LogLine("   nv1080: %s", SlotReadFailure()); VicStage("n1:read_FAILED"); return; }
             s.Decide("nv1080");
             const bool upscaled = s.corner;
             if (upscaled) {
@@ -9628,7 +9634,7 @@ namespace ams::mitm::applet {
             u32 gop_done = 0;
             g_vic_quiet = true;
             for (u32 i = 0; i < GopN; ++i) {
-                if (!s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg))) { LogLine("   nv1080 GOP: %s at frame %u", SlotReadFailure(), i); break; }
+                if (!s.Capture(dbg, slot_base, std::addressof(rn))) { LogLine("   nv1080 GOP: %s at frame %u", SlotReadFailure(), i); break; }
                 if (!s.Vic("n1:gop")) { LogLine("   nv1080 GOP: VIC did not complete at frame %u", i); break; }
                 nvenc_pic_stat_s st = {};
                 u64 en = 0;
@@ -9671,7 +9677,7 @@ namespace ams::mitm::applet {
             g_vic_quiet = true;
             for (u32 i = 0; i < nframes; ++i) {
                 const u64 t0 = armTicksToNs(armGetSystemTick());
-                if (!s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg))) { LogLine("   nv1080: %s at timed frame %u", SlotReadFailure(), i); break; }
+                if (!s.Capture(dbg, slot_base, std::addressof(rn))) { LogLine("   nv1080: %s at timed frame %u", SlotReadFailure(), i); break; }
                 const u64 t1 = armTicksToNs(armGetSystemTick());
                 if (!s.Vic("n1:vic")) { LogLine("   nv1080: VIC did not complete at timed frame %u", i); break; }
                 const u64 t2 = armTicksToNs(armGetSystemTick());
