@@ -48,6 +48,8 @@ run "present wait: wake, pending encode, blocking send and deadline" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/present_wait_test.cpp -o $tmp/present_wait_test && $tmp/present_wait_test"
 run "in-place capture: handle lifetime, slot isolation, zero base and retries" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/frame_pin_test.cpp -o $tmp/frame_pin_test && $tmp/frame_pin_test"
+run "NVENC readiness: late status, fence ordering, driver errors and timeout" \
+    bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/encode_poll_test.cpp -o $tmp/encode_poll_test && $tmp/encode_poll_test"
 run "frame interval percentiles and stall counters" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/frame_intervals_test.cpp -o $tmp/frame_intervals_test && $tmp/frame_intervals_test"
 run "screenshot PNG: de-swizzle + stored-deflate writer, checked with zlib" \

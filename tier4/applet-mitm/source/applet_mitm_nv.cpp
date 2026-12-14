@@ -56,6 +56,7 @@
 #include "applet_mitm_idlework.hpp"
 #include "present_wait.hpp"
 #include "frame_pin.hpp"
+#include "encode_poll.hpp"
 #include "applet_mitm_gop.hpp"
 #include "applet_mitm_ovlprobe.hpp"
 #include "applet_mitm_overlay.hpp"
@@ -6181,6 +6182,7 @@ namespace ams::mitm::applet {
             u32 efd, esyncpt;   /* msenc channel */
             u32 enc;            /* arena IOVA in the msenc channel */
             const NvfLayout *lay = nullptr;   /* M90: nullptr = Layout720() */
+            mutable EncodePoll polls{};      /* single capture worker */
         };
 
         /* Where one job's setup and references live in the arena. The default
@@ -6258,63 +6260,58 @@ namespace ams::mitm::applet {
             return 0;
         }
 
+        constexpr int NvfPending = 3;   /* non-blocking sample only */
+
         /* Wait for a submitted job: 0 done, 2 still incomplete after 1 s.
          * Check completion before the deadline: a descheduled waiter can wake
          * after the deadline even though NVENC completed while it slept. */
-        int NvfWaitDone(const NvfCtx &x, u32 pic_index, u32 fence_val, u64 t0, nvenc_pic_stat_s *st, u64 *enc_ns) {
-            u8 *const a = x.a;
+        int NvfWaitDone(const NvfCtx &x, u32 pic_index, u32 fence_val, u64 t0, nvenc_pic_stat_s *st, u64 *enc_ns, bool poll_only = false) {
             const NvfLayout &L = x.lay != nullptr ? *x.lay : Layout720();
-            const u64 w0 = armTicksToNs(armGetSystemTick());
+            u8 *const status = x.a + L.off_status;
+            const u64 w0 = poll_only ? 0 : armTicksToNs(armGetSystemTick());
             const u32 cfd = CtrlFd();
-            bool fence_done = false, ours = false;
-            auto sample_completion = [&]() {
-                if (cfd != 0 && !fence_done) {
-                    struct { u32 id; u32 value; } r = { x.esyncpt, 0 };
-                    u32 e2 = 0;
-                    const Result rc = NvIoctl(cfd, NvHostIocCtrlSyncptRead, std::addressof(r), sizeof(r), std::addressof(e2));
-                    if (R_SUCCEEDED(rc) && e2 == 0) {
-                        fence_done = (static_cast<s32>(r.value - fence_val) >= 0);
-                    }
-                }
-                armDCacheFlush(a + L.off_status, 0x80);
-                std::memcpy(st, a + L.off_status, sizeof(*st));
-                ours = (st->picture_index == pic_index);
+            bool fence_done = false;
+            auto has_tag = [&]() {
+                /* NvfSubmit poisons this word. While it is still stale, avoid
+                 * an nvdrv round trip and a 128-byte copy on every poll. */
+                static_assert(__builtin_offsetof(nvenc_pic_stat_s, picture_index) == 0);
+                u32 tag;
+                armDCacheFlush(status, sizeof(tag));
+                std::memcpy(std::addressof(tag), status, sizeof(tag));
+                return tag == pic_index;
+            };
+            auto reached = [&]() {
+                if (!cfd) { return false; }
+                struct { u32 id; u32 value; } r = { x.esyncpt, 0 };
+                u32 e2 = 0;
+                const Result rc = NvIoctl(cfd, NvHostIocCtrlSyncptRead, std::addressof(r), sizeof(r), std::addressof(e2));
+                return R_SUCCEEDED(rc) && !e2 && static_cast<s32>(r.value - fence_val) >= 0;
+            };
+            auto read_status = [&]() {
+                armDCacheFlush(status, sizeof(*st));
+                std::memcpy(st, status, sizeof(*st));
+                return st->picture_index == pic_index;
             };
             for (;;) {
-                sample_completion();
-                if (fence_done && ours) { break; }
+                if (x.polls.Sample(fence_done, false, has_tag, reached, read_status)) { break; }
+                if (poll_only) { return NvfPending; }
                 if (armTicksToNs(armGetSystemTick()) - w0 >= UINT64_C(1000000000)) {
                     /* The thread may also be descheduled between the fence
                      * read and the status read. Refresh both at the timeout
                      * boundary instead of declaring a stale read a stall. */
-                    sample_completion();
+                    x.polls.Sample(fence_done, true, has_tag, reached, read_status);
                     break;
                 }
                 os::SleepThread(TimeSpan::FromMicroSeconds(50));
             }
             *enc_ns = armTicksToNs(armGetSystemTick()) - t0;
+            const bool ours = st->picture_index == pic_index;
             /* M91: which half failed - the engine's syncpoint or its status write */
             g_nvf_last_fence_done = fence_done;
             g_nvf_last_ours = ours;
             g_nvf_last_fence = fence_val;
             g_nvf_last_pic = st->picture_index;
             return (fence_done && ours) ? 0 : 2;
-        }
-
-        /* M95: has a submitted job finished? One syncpoint read, one status look,
-         * no waiting - for use inside another wait. */
-        bool NvfPollDone(const NvfCtx &x, u32 pic_index, u32 fence_val) {
-            const u32 cfd = CtrlFd();
-            if (cfd == 0) { return false; }
-            struct { u32 id; u32 value; } r = { x.esyncpt, 0 };
-            u32 e2 = 0;
-            NvIoctl(cfd, NvHostIocCtrlSyncptRead, std::addressof(r), sizeof(r), std::addressof(e2));
-            if (static_cast<s32>(r.value - fence_val) < 0) { return false; }
-            const NvfLayout &L = x.lay != nullptr ? *x.lay : Layout720();
-            armDCacheFlush(x.a + L.off_status, 0x80);
-            u32 pi = 0;
-            std::memcpy(std::addressof(pi), x.a + L.off_status, 4);
-            return pi == pic_index;
         }
 
         int NvfEncode(const NvfCtx &x, u32 pic_index, nvenc_pic_stat_s *st, u64 *enc_ns, const NvfJob &j = NvfJob{}) {
@@ -8737,12 +8734,13 @@ namespace ams::mitm::applet {
             u64 sp_copied = 0, sp_submit = 0, sp_enc = 0, sp_sent = 0;
             u32 sp_n = 0;
             /* true: stop the loop (why/end set) */
-            auto collect = [&](InFlight &f) -> bool {
-                f.active = false;
+            auto collect = [&](InFlight &f, bool poll_only = false) -> bool {
                 const u64 w0 = armTicksToNs(armGetSystemTick());
                 nvenc_pic_stat_s st = {};
                 u64 en = 0;
-                const int r = NvfWaitDone(s.x, f.pic, f.fence, f.t_submit, std::addressof(st), std::addressof(en));
+                const int r = NvfWaitDone(s.x, f.pic, f.fence, f.t_submit, std::addressof(st), std::addressof(en), poll_only);
+                if (r == NvfPending) { return false; }
+                f.active = false;
                 if (r == 2) {
                     g_vic_quiet = false;
                     if (s.Stall("nvstream", f.is_idr ? "stream (IDR)" : "stream (P)")) { why = "NVENC was late - restarting"; end = StreamEnd::Failed; return true; }
@@ -8901,8 +8899,9 @@ namespace ams::mitm::applet {
              * (Run U: fences avg 4.7 ms of otherwise idle waiting) */
             bool hook_stop = false;
             auto hook = [&]() -> bool {
-                if (!fl.active || !NvfPollDone(s.x, fl.pic, fl.fence)) { return false; }
-                if (collect(fl)) { hook_stop = true; }
+                if (!fl.active) { return false; }
+                if (collect(fl, true)) { hook_stop = true; }
+                if (fl.active) { return false; }  /* pending, try again later */
                 ++early_collects;
                 return true;
             };
@@ -9314,6 +9313,8 @@ namespace ams::mitm::applet {
             if (g_stream_inplace) { LogLine("   nvstream: in place: %u frames, %u pin failures", s.ip_frames, s.ip_fails); }
             LogLine("   nvstream: present wait: %u waits, %u encode polls, %u timeouts (50 ms)",
                     s.present_wait.waits, s.present_wait.polls, s.present_wait.timeouts);
+            LogLine("   nvstream: NVENC polls: %u fence reads, %u skipped while waiting for the picture index",
+                    s.x.polls.fence_reads, s.x.polls.tag_misses);
             LogLine("   nvstream: avg %llu B/frame (max %llu) -> %llu Mbps at the achieved rate; %u IDR avg %llu B, %u P avg %llu B; clock re-ensured %u time(s)",
                     static_cast<unsigned long long>(s_bytes / nd), static_cast<unsigned long long>(m_bytes),
                     static_cast<unsigned long long>(wall ? s_bytes * 8 * 1000 / wall : 0),
