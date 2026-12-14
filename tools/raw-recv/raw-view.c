@@ -25,7 +25,7 @@
  *   ./raw-view --file s.sft --paced --seconds 5   # v0.2: a recording through the LIVE
  *                              # pipeline (reader thread, decoder thread, vsync display)
  *                              # game audio (v0.3) plays on the default sound device; M mutes
- *   ./raw-view --file s.sft --paced --seconds 4 --stats full --shot hud.bmp
+ *   ./raw-view --file s.sft --paced --smooth-pacing --seconds 4 --stats full --shot hud.bmp
  *                              # v0.7.2: the stats overlay at a level (off/fps/graphs/full;
  *                              # O or F3 cycles it), and the last frame saved as BMP (tests)
  *   ./raw-view --no-zero-copy  # VAAPI frames are copied to memory and uploaded again
@@ -2956,36 +2956,39 @@ static int app_wait_device(libusb_context *ctx, SDL_Window *win, SDL_Renderer *r
  * the frames IN ORDER, one per display refresh (vsync). Only when more than
  * two are waiting does it drop the oldest - a two-frame latency cap instead
  * of throwing a burst away. Statistics are per second, not since the start. */
+#include "pacing.h"
 #define FQ 6
+typedef struct {
+    int64_t pts;
+    Uint64 rx, ready;
+    double age_ms;
+    uint32_t crop;
+    uint8_t mid, key;
+    float kb, decode_ms;
+} live_info;
 static AVFrame *g_fq[FQ];
+static live_info g_info[FQ];          /* moves with the frame under g_fm */
 static int g_fh = 0, g_fn = 0;
 static SDL_mutex *g_fm = NULL;
 static SDL_cond *g_f_put = NULL;
 static volatile int g_dec_stop = 0;
-static Uint64 g_t_rx[256];           /* header arrival per frame number */
-static double g_age_ms[256];         /* the console's own age of that frame */
-static uint32_t g_crop_wh[256];      /* v0.7.16: its dynamic-resolution crop (w << 16 | h), 0: all of it */
-static uint8_t g_crop_mid[256];      /* v0.7.16: that crop sits in the middle */
 
 /* v0.7.16: dynamic resolution (Super Mario Galaxy) - the console sends the
  * frame 1:1 and says which part the game drew; only that part is stretched
  * over the picture, as the Switch's screen does. Sets the crop for the
  * upscaler and repaints; 1 when this frame has one */
-static int frame_crop(const AVFrame *f, uint32_t W, uint32_t H)
+static int frame_crop(const live_info *info, uint32_t W, uint32_t H)
 {
-    const uint32_t c = g_crop_wh[f->pts & 255];
+    const uint32_t c = info->crop;
     const int cw = (int)(c >> 16) & ~1, ch = (int)(c & 0xFFFF) & ~1;
     const int ok = c != 0 && cw >= 64 && ch >= 64 && cw <= (int)W && ch <= (int)H && (cw < (int)W || ch < (int)H);
-    const int mid = ok && g_crop_mid[f->pts & 255];   /* Kingdom Hearts: the middle */
+    const int mid = ok && info->mid;   /* Kingdom Hearts: the middle */
     const int cx = mid ? (((int)W - cw) / 2) & ~1 : 0, cy = mid ? (((int)H - ch) / 2) & ~1 : 0;
     g_up_crop_w = ok ? cw : 0; g_up_crop_h = ok ? ch : 0;
     g_up_crop_x = cx; g_up_crop_y = cy;
     g_paint_crop = (SDL_Rect){ cx, cy, ok ? cw : 0, ok ? ch : 0 };
     return ok;
 }
-
-static float g_kb_pts[256], g_dec_pts[256];   /* v0.7.2 overlay: its size, its decode time */
-static unsigned char g_key_pts[256];          /* and whether it was a keyframe */
 
 /* counters the decoder writes and the display loop reads (benign races) */
 static volatile long s_packets = 0, s_decoded = 0, s_undecoded = 0, s_lost = 0, s_keyframes = 0, s_sessions = 1;
@@ -3001,6 +3004,9 @@ static int decoder_main(void *arg)
     SDL_SetThreadPriority(SDL_THREAD_PRIORITY_HIGH);   /* perf: decode is on the critical path of every frame */
     uint8_t *payload = NULL; size_t cap = 0;
     uint32_t last_kind = 0; int have_kind = 0;
+    /* Frame-threaded decoders can return an earlier packet. Only the
+     * decoder accesses this table. Never look up PTS again after enqueue. */
+    live_info pending[256] = {0};
     const Uint64 freq = SDL_GetPerformanceFrequency();
     while (!g_quit && !g_dec_stop) {
         sft_hdr_t hdr; Uint64 t_hdr = 0; int left = 0;
@@ -3010,15 +3016,14 @@ static int decoder_main(void *arg)
         if (a->rec) { fwrite(&hdr, 1, sizeof(hdr), a->rec); fwrite(payload, 1, hdr.length, a->rec); }
         if (!(hdr.flags & SFT_FLAG_H264)) { s_undecoded++; continue; }   /* the old raw formats: file replay only */
         if (have_kind && hdr.kind > last_kind + 1) s_lost += hdr.kind - last_kind - 1;
-        if (have_kind && hdr.kind < last_kind) { s_sessions++; fprintf(stderr, "\nnew stream session %ld (the console reattached)\n", (long)s_sessions); }
+        if (have_kind && hdr.kind < last_kind) {
+            memset(pending, 0, sizeof(pending));
+            s_sessions++; fprintf(stderr, "\nnew stream session %ld (the console reattached)\n", (long)s_sessions);
+        }
         last_kind = hdr.kind; have_kind = 1;
         if (a->es) fwrite(payload, 1, hdr.length, a->es);
         rec_video(&hdr, payload, t_hdr);
         if (hdr.flags & SFT_FLAG_KEY) s_keyframes++;
-        g_t_rx[hdr.kind & 255] = t_hdr;
-        g_age_ms[hdr.kind & 255] = (hdr.stride != 0 && hdr.stride < 10000000u) ? hdr.stride / 1000.0 : -1.0;
-        g_crop_wh[hdr.kind & 255] = (hdr.flags & SFT_FLAG_CROP) ? hdr.block_h_log2 : 0;
-        g_crop_mid[hdr.kind & 255] = (hdr.flags & SFT_FLAG_CROP_MID) != 0;
         if (g_dec_reopen) {                    /* v0.7.12: hardware decoding switched in the drawer */
             g_dec_reopen = 0;
             h264_close(a->dec);
@@ -3032,10 +3037,15 @@ static int decoder_main(void *arg)
         }
         const Uint64 d0 = SDL_GetPerformanceCounter();
         const int got = h264_decode(a->dec, payload, (int)hdr.length, (int64_t)hdr.kind);
-        const double dm = (double)(SDL_GetPerformanceCounter() - d0) * 1000.0 / (double)freq;
-        g_kb_pts[hdr.kind & 255] = hdr.length / 1024.0f;
-        g_dec_pts[hdr.kind & 255] = (float)dm;
-        g_key_pts[hdr.kind & 255] = (hdr.flags & SFT_FLAG_KEY) != 0;
+        const Uint64 ready = SDL_GetPerformanceCounter();
+        const double dm = (double)(ready - d0) * 1000.0 / (double)freq;
+        pending[hdr.kind & 255] = (live_info){
+            .pts = hdr.kind, .rx = t_hdr,
+            .age_ms = (hdr.stride != 0 && hdr.stride < 10000000u) ? hdr.stride / 1000.0 : -1.0,
+            .crop = (hdr.flags & SFT_FLAG_CROP) ? hdr.block_h_log2 : 0,
+            .mid = (hdr.flags & SFT_FLAG_CROP_MID) != 0, .key = (hdr.flags & SFT_FLAG_KEY) != 0,
+            .kb = hdr.length / 1024.0f, .decode_ms = (float)dm
+        };
         s_dec_ms += dm;
         if (dm > s_dec_max) s_dec_max = dm;
         /* v0.7.11: one decode thread by default; if this PC cannot keep up
@@ -3079,7 +3089,13 @@ static int decoder_main(void *arg)
             g_fh = (g_fh + 1) % FQ;
             g_fn--;
         }
-        av_frame_move_ref(g_fq[(g_fh + g_fn) % FQ], a->dec->frm);
+        const int tail = (g_fh + g_fn) % FQ;
+        const int64_t pts = a->dec->frm->pts;
+        live_info info = pending[pts & 255];
+        if (info.pts != pts || !info.rx) info = (live_info){ .pts = pts, .rx = ready, .age_ms = -1.0 };
+        info.ready = ready;
+        g_info[tail] = info;
+        av_frame_move_ref(g_fq[tail], a->dec->frm);
         g_fn++;
         SDL_CondSignal(g_f_put);
         SDL_UnlockMutex(g_fm);
@@ -3145,6 +3161,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
     if (SDL_GetRendererInfo(ren, &ri) == 0) {
         fprintf(stderr, "renderer: %s%s\n", ri.name, (ri.flags & SDL_RENDERER_PRESENTVSYNC) ? ", vsync" : ", NO vsync");
     }
+    g_fh = g_fn = 0;
     for (int i = 0; i < FQ; i++) g_fq[i] = av_frame_alloc();
     if (!g_fm) { g_fm = SDL_CreateMutex(); g_f_put = SDL_CreateCond(); }
     rec_init(g_rec_dir, g_mp4);
@@ -3162,6 +3179,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
 
     SDL_Texture *tex = NULL;
     AVFrame *show = av_frame_alloc();
+    sft_pacing pacing = {0};
     uint32_t W = 0, H = 0;
     int tex_nv12 = 0;
     const Uint64 freq = SDL_GetPerformanceFrequency();
@@ -3235,10 +3253,10 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             g_fn--;
             skipped++; w_skipped++;
         }
+        const live_info info = g_info[g_fh];
         av_frame_move_ref(show, g_fq[g_fh]);
         g_fh = (g_fh + 1) % FQ;
         g_fn--;
-        SDL_UnlockMutex(g_fm);
         /* v0.7.24 (#106 Okami HD at 30 fps looked like 24, #57 Mario Odyssey
          * stuttered only on the PC): a frame reaches the screen at the vsync
          * after it is decoded, and the console's time per frame varies (its
@@ -3247,29 +3265,22 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
          * shown at its present time on the console (arrival - the console's
          * age of it) plus a delay most frames make (the 95th percentile of
          * the last ~2 s) - the game's own rhythm, a little later. */
-        if (g_pacing && g_age_ms[show->pts & 255] >= 0) {
-            static double lat[128];
-            static int lat_n = 0, lat_i = 0;
-            const int k = (int)(show->pts & 255);
-            const double now_s = (double)SDL_GetPerformanceCounter() / (double)freq;
-            const double pres = (double)g_t_rx[k] / (double)freq - g_age_ms[k] / 1000.0;
-            const double l = now_s - pres;
-            if (l > 0.0 && l < 0.5) {
-                lat[lat_i] = l; lat_i = (lat_i + 1) % 128; if (lat_n < 128) lat_n++;
-                double sorted[128];
-                memcpy(sorted, lat, sizeof(double) * (size_t)lat_n);
-                for (int i = 1; i < lat_n; i++) { const double v = sorted[i]; int j = i - 1; while (j >= 0 && sorted[j] > v) { sorted[j + 1] = sorted[j]; j--; } sorted[j + 1] = v; }
-                const double d = sorted[(lat_n * 95) / 100 < lat_n ? (lat_n * 95) / 100 : lat_n - 1];
-                const double wait = pres + d - now_s;
-                if (wait > 0.001 && wait < 0.1) SDL_Delay((Uint32)(wait * 1000.0));
-            }
-        }
+        if (g_pacing && info.age_ms >= 0) {
+            const double ms = 1000.0 / (double)freq;
+            const unsigned wait = sft_pace_wait(&pacing, info.pts, info.rx * ms,
+                info.age_ms + (info.ready - info.rx) * ms,
+                info.age_ms + (SDL_GetPerformanceCounter() - info.rx) * ms, g_fn);
+            /* This releases the FIFO lock. Wake as soon as a successor is
+             * decoded, even if a long frame pushed the target age high. */
+            if (wait) SDL_CondWaitTimeout(g_f_put, g_fm, wait);
+        } else sft_pace_reset(&pacing);
+        SDL_UnlockMutex(g_fm);
         /* v0.5: while the game is not on screen (HOME menu, suspended) the
          * console keeps re-sending its last frame, ageing: frames older than
          * 800 ms on the console are not new picture. Live frames are 5-60 ms
          * old; a loading stall that long does not last the 1.5 s the menu
          * waits for. (Recordings from before M85 carry no age: -1.) */
-        if (g_age_ms[show->pts & 255] > 800.0) {
+        if (info.age_ms > 800.0) {
             av_frame_unref(show);
             stale++;
             goto no_picture;
@@ -3286,7 +3297,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
 #ifdef SFT_ZEROCOPY
             if (show->format == AV_PIX_FMT_VAAPI) {   /* zerocopy.h */
                 if (g_zc_ready && pic_neutral() && (uint32_t)show->width == W && (uint32_t)show->height == H && tex
-                    && !frame_crop(show, W, H)) {    /* a dynamic-resolution crop is drawn from the copy */
+                    && !frame_crop(&info, W, H)) {    /* a dynamic-resolution crop is drawn from the copy */
                     SDL_RenderClear(ren);
                     zc_drawn = zc_draw(ren, show, (int)W, (int)H, g_upscaler);
                     if (!zc_drawn) { g_zc_ready = 0; fprintf(stderr, "\ndecode: zero-copy off - %s\n", zc.why); }
@@ -3324,7 +3335,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             if (nv12) SDL_UpdateNVTexture(tex, NULL, pd[0], pl[0], pd[1], pl[1]);
             else SDL_UpdateYUVTexture(tex, NULL, pd[0], pl[0], pd[1], pl[1], pd[2], pl[2]);
             SDL_RenderClear(ren);
-            frame_crop(show, W, H);
+            frame_crop(&info, W, H);
             /* Custom pan/zoom/stretch needs output-space blit; skip GPU upscaler then. */
             if (!view_is_default() || !up_draw(ren, pd, pl, (int)W, (int)H, g_upscaler, nv12))   /* v0.7.11: U */
                 view_video_copy(ren, tex, g_paint_crop.w ? &g_paint_crop : NULL);
@@ -3359,14 +3370,13 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             const Uint64 now = SDL_GetPerformanceCounter();
             w_draw += (double)(now - r0) * 1000.0 / (double)freq;
             shown++; w_shown++;
-            const int k = (int)(show->pts & 255);
-            const double l = (double)(now - g_t_rx[k]) * 1000.0 / (double)freq;
+            const double l = (double)(now - info.rx) * 1000.0 / (double)freq;
             if (l >= 0 && l < 5000) { lat_sum += l; lat_n++; w_lat += l; w_lat_n++; if (l > lat_max) lat_max = l; }
-            if (g_age_ms[k] >= 0) { age_sum += g_age_ms[k]; age_n++; w_age += g_age_ms[k]; w_age_n++; if (g_age_ms[k] > age_max) age_max = g_age_ms[k]; }
+            if (info.age_ms >= 0) { age_sum += info.age_ms; age_n++; w_age += info.age_ms; w_age_n++; if (info.age_ms > age_max) age_max = info.age_ms; }
             {
                 const double gap = t_prev_show ? (double)(now - t_prev_show) * 1000.0 / (double)freq : 0.0;
                 if (gap > w_gap) w_gap = gap;
-                hud_frame((float)gap, (l >= 0 && l < 5000) ? (float)l : 0.0f, (float)g_age_ms[k], g_kb_pts[k], g_key_pts[k], g_dec_pts[k]);
+                hud_frame((float)gap, (l >= 0 && l < 5000) ? (float)l : 0.0f, (float)info.age_ms, info.kb, info.key, info.decode_ms);
             }
             t_prev_show = now;
             av_frame_unref(show);
@@ -3625,6 +3635,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) { threads = atoi(argv[++i]); low_latency = 0; }
         else if (!strcmp(argv[i], "--app")) g_app = 1;
         else if (!strcmp(argv[i], "--paced")) g_paced = 1;
+        else if (!strcmp(argv[i], "--smooth-pacing")) g_pacing = 1;
         else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) g_run_secs = atof(argv[++i]);
         else if (!strcmp(argv[i], "--shot") && i + 1 < argc) g_shot = argv[++i];
         else if (!strcmp(argv[i], "--stats") && i + 1 < argc) {

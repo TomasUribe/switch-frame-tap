@@ -1,0 +1,78 @@
+/* gcc -std=c99 -O2 pacing_test.c -o /tmp/pace && /tmp/pace --bench */
+#include "pacing.h"
+#include <assert.h>
+#include <stdio.h>
+#include <time.h>
+
+/* Original raw-view.c selection, with the same order statistic. */
+static double reference_add(sft_pacing *p, double sample)
+{
+    p->history[p->next] = sample;
+    p->next = (p->next + 1) % SFT_PACE_WINDOW;
+    if (p->n < SFT_PACE_WINDOW) p->n++;
+    double a[SFT_PACE_WINDOW];
+    memcpy(a, p->history, sizeof(*a) * (size_t)p->n);
+    for (int i = 1; i < p->n; i++) {
+        const double v = a[i];
+        int j = i - 1;
+        while (j >= 0 && a[j] > v) { a[j + 1] = a[j]; j--; }
+        a[j + 1] = v;
+    }
+    return a[p->n * 95 / 100];
+}
+
+static double sample_at(uint32_t i)
+{
+    /* Repeated values, ramps in both directions, jitter and bursts. */
+    uint32_t x = i * 2654435761u;
+    x = (x ^ (x >> 16)) * 2246822519u;
+    switch ((i / 512) % 5) {
+        case 0: return 12 + x % 7;
+        case 1: return 6 + (i % 512) / 16.0;
+        case 2: return 40 - (i % 512) / 16.0;
+        case 3: return i % 13 ? 16.125 : 80;
+        default: return 6 + x % 40000 / 1000.0;
+    }
+}
+
+static double bench(double (*add)(sft_pacing *, double), double *total)
+{
+    sft_pacing p = {0};
+    const clock_t start = clock();
+    *total = 0;
+    for (uint32_t i = 0; i < 100000; ++i) *total += add(&p, sample_at(i));
+    return (double)(clock() - start) * 1000.0 / CLOCKS_PER_SEC;
+}
+
+int main(int argc, char **argv)
+{
+    sft_pacing a = {0}, b = {0};
+    for (uint32_t i = 0; i < 16384; ++i) {
+        if (i % 1291 == 0) { sft_pace_reset(&a); sft_pace_reset(&b); }
+        const double sample = sample_at(i);
+        assert(sft_pace_add(&a, sample) == reference_add(&b, sample));
+        for (int j = 1; j < a.n; j++) assert(a.sorted[j - 1] <= a.sorted[j]);
+    }
+    sft_pacing p = {0};
+    for (int i = 0; i < 128; ++i) {
+        /* Repeated render stalls never raise the decode-ready target. */
+        assert(!sft_pace_wait(&p, i, i * 16, 11, i % 4 ? 11 : 89, 0));
+    }
+    assert(sft_pace_wait(&p, 128, 2048, 5, 8, 0) == 3);  /* 3 ms already queued */
+    assert(!sft_pace_wait(&p, 129, 2064, 5, 5, 1));     /* successor waiting */
+    assert(!sft_pace_wait(&p, 0, 2080, 5, 5, 0) && p.n == 1);
+    assert(!sft_pace_wait(&p, 1, 2100, 200, 200, 0));
+    assert(sft_pace_wait(&p, 2, 2116, 8, 8, 0) == 33);
+    assert(!sft_pace_wait(&p, 3, 2616, 4, 4, 0) && p.n == 1);
+    assert(!sft_pace_wait(&p, 4, 2632, 850, 850, 0) && p.n == 0);
+    assert(!sft_pace_wait(&p, 5, 2648, -1, 0, 0) && p.n == 0);
+    puts("Smooth pacing: exact p95, backlogs, stale frames and reconnects OK");
+    if (argc == 2 && !strcmp(argv[1], "--bench")) {
+        double old, now;
+        const double t0 = bench(reference_add, &old);
+        const double t1 = bench(sft_pace_add, &now);
+        assert(old == now);
+        printf("100000 p95 updates (CPU ms): sort %.3f sliding %.3f checksum %.3f\n", t0, t1, now);
+    }
+    return 0;
+}
