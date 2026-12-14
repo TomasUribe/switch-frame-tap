@@ -63,6 +63,7 @@
  *   ./raw-view --app --usb-batch  # ask compatible consoles to send PCM with the picture
  *   ./raw-view --app --gpu-events # experimental USB fence notifications, includes batching
  *   ./raw-view --app --d3d11-direct # Windows D3D11VA -> D3D11 renderer, no CPU readback
+ *   ./raw-view --app --vt-map    # macOS VideoToolbox -> read-only NV12 planes -> SDL
  *   SwitchFrameTap.exe --install-driver DIR  # v0.7.24: what the USB driver button runs elevated (winusb.h)
  *   Fullscreen / maximized picture place:
  *     Alt+drag = pan (clamped in-window), Ctrl+wheel = zoom, Ctrl+click = reset.
@@ -575,6 +576,10 @@ static int g_hwdec = 0;
 #else
 static int g_hwdec = 1;
 #endif
+/* A launch option must survive prefs_load() without becoming a preference
+ * when an unrelated setting is saved. A change in Settings still wins. */
+static int g_hwdec_cli = -1;
+static int hwdec_enabled(void) { return g_hwdec_cli < 0 ? g_hwdec : g_hwdec_cli; }
 
 /* ---- v0.3: game audio ------------------------------------------------------
  * The console sends the sound since the last frame as its own packet before
@@ -656,6 +661,10 @@ static const char *ip_edit_for_menu(void);   /* NULL unless an address is being 
 #include "d3d11_direct.h"
 static int g_direct_requested;
 static SDL_atomic_t g_direct_active;
+#elif defined(__APPLE__) && defined(SFT_H264)
+#include "vt_map.h"
+static int g_vt_requested;
+static SDL_atomic_t g_vt_active;
 #endif
 #include "update.h"            /* v0.7.14: the viewer updates itself from GitHub's releases */
 #include "winusb.h"            /* v0.7.24: the Windows viewer installs the Switch's USB driver */
@@ -1769,6 +1778,8 @@ static int h264_decode(h264_t *d, uint8_t *buf, int len, int64_t pts)
     if (d->hwfmt != AV_PIX_FMT_NONE && d->frm->format == d->hwfmt) {   /* back from the GPU, as NV12 */
 #ifdef _WIN32
         if (d->shared && SDL_AtomicGet(&g_direct_active)) return 1;
+#elif defined(__APPLE__)
+        if (d->hwfmt == AV_PIX_FMT_VIDEOTOOLBOX && SDL_AtomicGet(&g_vt_active)) return 1;
 #endif
         av_frame_unref(d->swfrm);
 #ifdef _WIN32
@@ -2405,7 +2416,8 @@ static void act_volume(int volume)
 
 static void act_hwdec(int on)
 {
-    if (on == g_hwdec) return;         /* v0.7.13: the choice already made - no decoder restart */
+    if (on == hwdec_enabled()) return; /* the choice already made - no decoder restart */
+    g_hwdec_cli = -1;
     g_hwdec = on;
     g_dec_reopen = 1;
     prefs_save();
@@ -3132,7 +3144,7 @@ static int decoder_main(void *arg)
             g_dec_reopen = 0;
             h264_close(a->dec);
             key_request();                     /* v0.7.13: a new decoder starts at a keyframe */
-            if (h264_open(a->dec, 1, 1, g_hwdec) == 0) {
+            if (h264_open(a->dec, 1, 1, hwdec_enabled()) == 0) {
                 if (a->dec->hwname) snprintf(g_dec_name, sizeof(g_dec_name), "GPU (%s)", a->dec->hwname);
                 else snprintf(g_dec_name, sizeof(g_dec_name), "1 thread");
                 g_dec_mode = g_dec_name;
@@ -3232,13 +3244,13 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
     }
 #ifdef _WIN32
     sft_d3d11_blit blit = {0};
-    if (g_direct_requested && g_hwdec && g_upscaler == UP_OFF && pic_neutral()) {
+    if (g_direct_requested && hwdec_enabled() && g_upscaler == UP_OFF && pic_neutral()) {
         dec.render_device = sft_d3d11_device(ren);
         SDL_AtomicSet(&g_direct_active, dec.render_device != NULL);
         if (!dec.render_device) fprintf(stderr, "decode: shared D3D11 unavailable, using readback\n");
     }
 #endif
-    if (h264_open(&dec, low_latency, threads, g_hwdec) != 0) {
+    if (h264_open(&dec, low_latency, threads, hwdec_enabled()) != 0) {
         fprintf(stderr, "libavcodec H.264 decoder unavailable\n");
         h264_close(&dec);
 #ifdef _WIN32
@@ -3297,6 +3309,11 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
         if (g_zc_ready) fprintf(stderr, "decode: zero-copy (VAAPI -> EGL/OpenGL, no copy to memory)\n");
         else fprintf(stderr, "decode: zero-copy unavailable - %s\n", zc.why);
     }
+#endif
+#ifdef __APPLE__
+    AVFrame *vt = g_vt_requested ? av_frame_alloc() : NULL;
+    int vt_logged = 0;
+    SDL_AtomicSet(&g_vt_active, vt != NULL);
 #endif
     dec_args_t da = { &dec, rec, es };
     g_dec_stop = 0;
@@ -3490,6 +3507,24 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
                 }
             }
             if (tex_kind == 2 && !direct) sft_d3d11_close(&blit);
+#elif defined(__APPLE__)
+            if (show->format == AV_PIX_FMT_VIDEOTOOLBOX) {
+                /* Map after pacing and stale-frame rejection. pic_apply
+                 * writes into its own scratch buffer. Metal reads only. */
+                const int mapped = sft_vt_prepare(vt, show, SDL_AtomicGet(&g_vt_active));
+                if (mapped <= 0 && SDL_AtomicSet(&g_vt_active, 0))
+                    fprintf(stderr, "decode: VideoToolbox mapping off, using transfer\n");
+                av_frame_unref(show);
+                if (mapped < 0) {
+                    key_request();
+                    goto no_picture;
+                }
+                if (mapped && !vt_logged) {
+                    vt_logged = 1;
+                    fprintf(stderr, "decode: VideoToolbox mapped NV12\n");
+                }
+                av_frame_move_ref(show, vt);
+            }
 #endif
             const int nv12 = show->format == AV_PIX_FMT_NV12 || show->format == AV_PIX_FMT_VAAPI;   /* v0.7.11: from the GPU decoder */
             const int kind = direct ? 2 : nv12;
@@ -3521,6 +3556,9 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             /* Custom pan/zoom/stretch needs output-space blit; skip GPU upscaler then. */
             if (!view_is_default() || !up_draw(ren, pd, pl, (int)W, (int)H, g_upscaler, nv12))   /* v0.7.11: U */
                 view_video_copy(ren, tex, g_paint_crop.w ? &g_paint_crop : NULL);
+#ifdef __APPLE__
+            av_frame_unref(show);  /* SDL and the Metal upscaler have finished reading the planes */
+#endif
             }
             if (rec_active()) {                /* v0.5: shown while recording (not in the file); v0.7.12: with the time */
                 ui_rec_badge(ren, (int)W, (int)H);
@@ -3655,6 +3693,8 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
 #ifdef _WIN32
     sft_d3d11_close(&blit);
     av_buffer_unref(&dec.render_device);
+#elif defined(__APPLE__)
+    av_frame_free(&vt);
 #endif
     if (rec) fclose(rec);
     if (es) fclose(es);
@@ -3855,18 +3895,22 @@ int main(int argc, char **argv)
             for (int k = 0; k < HUD_MODES; k++) if (!strcmp(m, hud_mode_name[k]) || (k == HUD_FPS && !strcmp(m, "fps"))) g_hud = k;
         }
         else if (!strcmp(argv[i], "--upscaler") && i + 1 < argc) up_set_by_key(argv[++i]);
-        else if (!strcmp(argv[i], "--software")) g_hwdec = 0;
+        else if (!strcmp(argv[i], "--software")) g_hwdec_cli = 0;
         else if (!strcmp(argv[i], "--picture") && i + 1 < argc) pic_parse(argv[++i]);   /* v0.7.12: B,C,S,G,SH as in viewer.ini (tests) */
 #if defined(_WIN32) && defined(SFT_H264)
         else if (!strcmp(argv[i], "--d3d11-direct")) g_direct_requested = 1;
+#elif defined(__APPLE__) && defined(SFT_H264)
+        else if (!strcmp(argv[i], "--vt-map")) g_vt_requested = 1;
 #endif
         else if (!strcmp(argv[i], "--no-zero-copy")) {
             g_zc = 0;
 #if defined(_WIN32) && defined(SFT_H264)
             g_direct_requested = 0;
+#elif defined(__APPLE__) && defined(SFT_H264)
+            g_vt_requested = 0;
 #endif
         }
-        else if (!strcmp(argv[i], "--hwdec")) g_hwdec = 1;
+        else if (!strcmp(argv[i], "--hwdec")) g_hwdec_cli = 1;
         else if (!strcmp(argv[i], "--window") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &g_win_w, &g_win_h);
         else if (!strcmp(argv[i], "--mp4") && i + 1 < argc) g_mp4 = argv[++i];
         else if (!strcmp(argv[i], "--rec-dir") && i + 1 < argc) g_rec_dir = argv[++i];
@@ -3901,6 +3945,9 @@ int main(int argc, char **argv)
     }
 #ifndef SFT_H264
     if (g_trace_path) { fprintf(stderr, "--frame-trace requires H.264 support\n"); return 2; }
+#endif
+#if defined(__APPLE__) && defined(SFT_H264)
+    if (g_vt_requested && g_hwdec_cli < 0) g_hwdec_cli = 1;
 #endif
     if (g_pace_block && g_report_cli) {
         g_report_after_ab = 1;

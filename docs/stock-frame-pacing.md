@@ -340,6 +340,43 @@ timings. Compare the two **first** measurements together and the two **second**
 ones together. The first access may still wait for the decoder. The hidden window
 does not measure scanout, input latency or a physical display.
 
+## VideoToolbox on macOS
+
+The macOS viewer accepts the same USB, timing and frame trace options. Quit
+the app before using `open` so the new process receives the options.
+
+```sh
+open -a "Switch Frame Tap" --args --vt-map
+open -a "Switch Frame Tap" --args --vt-map --gpu-events
+```
+
+`--vt-map` requests VideoToolbox for this launch. The display thread maps
+an NV12 frame for reading only after it has passed the pacing and freshness
+checks. The map replaces FFmpeg's intermediate frame copy. SDL still uploads
+the planes. Picture adjustments use their own buffer and Metal reads the
+planes before the viewer releases the map. A failed map retries that same
+picture with the usual transfer and turns mapping off for the session.
+The existing decoder fallback remains available. `--software` takes priority
+over the mapping request. Changing the decoder in Settings still works.
+Launching the app normally restores the saved decoder preference.
+
+On a Mac with the [build dependencies](../tools/raw-recv/build-macos.sh),
+run the following command from the repository root. It builds for the
+current architecture. No Switch is required.
+
+```sh
+SFT_MACOS_TEST=1 bash tools/raw-recv/build-macos.sh 0.7.26-test1
+```
+
+This checks the bundle and runs the native Core Video buffer test, a mixed
+PCM/H.264 replay and a pacing trace through the packaged viewer. The buffer
+test compares the visible planes at 1920×1080 and 1918×1078, including a
+forced mapping error and release of the source reference. On non-Apple
+hosts the same test uses a memory-backed stand-in. To check real hardware
+decoding, replay a local recording with `--file clip.sft --paced --seconds 10
+--vt-map` and look for `VideoToolbox mapped NV12` on stderr. Report the
+renderer and decoder actually used when comparing timings.
+
 ## Repeat the PC checks
 
 Run from the repository root on Linux with the dependencies in

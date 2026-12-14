@@ -765,13 +765,13 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
             y += h + gap_y;
             ui_row(H_HWDEC, 0, y, h);
             char dec[64];
-            snprintf(dec, sizeof(dec), "Now: %s", g_dec_mode && g_dec_mode[0] ? g_dec_mode : (g_hwdec ? "the graphics card" : "the CPU"));
+            snprintf(dec, sizeof(dec), "Now: %s", g_dec_mode && g_dec_mode[0] ? g_dec_mode : (hwdec_enabled() ? "the graphics card" : "the CPU"));
 #if defined(__APPLE__)
             ui_label(ren, cxi, y, h, "Hardware decoding (beta)", dec, ui_focused(H_HWDEC, 0), cwi);
 #else
             ui_label(ren, cxi, y, h, "Hardware decoding", dec, ui_focused(H_HWDEC, 0), cwi);
 #endif
-            ui_toggle(ren, xri, y + tog_y, g_hwdec, H_HWDEC, 1);
+            ui_toggle(ren, xri, y + tog_y, hwdec_enabled(), H_HWDEC, 1);
             y += h + gap_y;
             /* Dedicated blurb under the title for every mode (not the HUD "-" fallback). */
             char why[120];
@@ -1752,7 +1752,7 @@ static void ui_change(SDL_Window *win, SDL_Renderer *ren, int id, int arg, int d
         act_orient_cycle_set(arg, !(orient_sanitize_cycle(g_orient_cycle) & (1 << (arg & 3))));
         break;
     case H_CHROMELESS: act_chromeless(win, !g_chromeless); break;
-    case H_HWDEC: act_hwdec(!g_hwdec); break;
+    case H_HWDEC: act_hwdec(!hwdec_enabled()); break;
     case H_REC1: act_rec_one_file(!g_rec_one_file); break;
     case H_DOCK: act_dock(win, !g_dock); break;
     case H_PAD: act_pad_send(!g_pad_send); break;
