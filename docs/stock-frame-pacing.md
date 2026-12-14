@@ -2,7 +2,8 @@
 
 The target is lower capture overhead and fewer irregular frame intervals when a game is busy.
 This branch changes no CPU, GPU or memory clock settings. The upstream video-engine clock
-management and optional memory boost are unchanged. Hardware validation is still needed.
+management and optional memory boost are unchanged. Verify stock-clock behavior on the target
+console. A saved profile or a running clock service can change the operating point.
 
 ## What changed
 
@@ -34,6 +35,7 @@ management and optional memory boost are unchanged. Hardware validation is still
 | --- | --- |
 | `11501c8` | Original upstream checkout on the 0.7.26 line |
 | `19ed84c` | Control A, original streaming behavior plus console measurements and the report reader |
+| `f618062` | Console candidate with stage timings, combined USB support and optional present events |
 | `perf/stock-frame-pacing` | Candidate B, including the same console measurements |
 
 Build both modules from separate clean checkouts using the same toolchain. See
@@ -132,6 +134,92 @@ optional pacing setting. These measurements help localize stalls without proving
 A clock sample covers one moment in the run. The setting alone cannot rule out an external
 clock profile. The UVC webcam path has no new cadence snapshot.
 
+## Separate the effect of the worker, USB and viewer
+
+Use one game and repeat a similar route. Keep resolution, quality, audio, display settings
+and clock profiles fixed. Pick a fresh trace filename for each launch. The commands below
+assume the viewer is in the current directory. On Windows use `SwitchFrameTap.exe` in its place.
+
+```sh
+./raw-view --app --no-dock --frame-trace separate.csv --pace-ab 45 --report
+./raw-view --app --no-dock --frame-trace combined.csv --pace-ab 45 --usb-batch --report
+python3 tools/sft_trace.py separate.csv combined.csv
+python3 tools/sft_trace.py --by-phase combined.csv
+python3 tools/test/trace_pace.py combined.csv
+```
+
+- Start with gameplay already visible. The timer starts at the first display pick and
+  continues through loading and reconnects. There are four warmup seconds and four equal
+  blocks with Smooth pacing off, on, on and off. The original preference resumes at the
+  end. The viewer closes the trace, requests one report if specified and keeps streaming.
+  A plain `--frame-trace` without `--pace-ab` records until exit. A trace never replaces
+  an existing file. Use a private writable directory for diagnostics.
+- `--usb-batch` asks a compatible console to send H.264 and stereo 48 kHz PCM in one
+  payload. This takes two USB writes instead of four when both are present. It leaves
+  the video bitstream and PCM samples intact. Negotiation is per connection. A plain
+  key request revokes it. A delayed handoff can also revoke it, so the viewer can retry
+  once after twelve separate audio packets. Confirm the actual combined count in the
+  report. Both separate and combined packets are valid in the same stream. TCP and UVC
+  do not use the extension. Staging the next video while the previous transfer is in
+  flight is independent of this switch.
+- The existing `config/switch-frame-tap/stream-any-core.txt` marker lets the capture
+  worker prefer core 3 and also run on cores 0–2. Try it separately, keeping USB mode
+  fixed. Add the file on the SD card, reboot, repeat the test and check for
+  `VIC worker: may run on any core` in the current boot. A busy game can compete for
+  those cores. Check the **game** interval tail alongside the **post** tail. Remove the
+  marker and reboot to undo the test, assuming `stream_any_core` was originally off.
+- The experimental `config/switch-frame-tap/present-events.txt` marker requests GPU
+  fence notifications. It is off by default. Test it independently. A wait may run
+  after collection of the previous encode, for up to 32 ms. Completion still requires
+  a syncpoint read. An unsupported or failing wait falls back to polling. Inspect
+  `requested`, `active`, `attempts`, `fallback` and total reads per frame. Fewer reads
+  alone say little about frame times. Remove the marker and reboot to revert.
+
+### Interpreting the extra measurements
+
+The console's `delays` line covers post intervals in (50, 500] ms. Longer interruptions
+are counted separately. The full histogram includes both. `selected50` compares selected
+game frames and can include deliberate skips. `capture50` counts high age at capture.
+`wake5` counts intervals in which at least one 250 µs polling sleep took over 5 ms.
+`vic25`, `encode25` and `transfer25` count elapsed windows longer than 25 ms. Counters
+overlap. The worst and most recent intervals include time spent in the previous USB
+drain, audio processing and send, reporting, header and post. Encode time includes
+other work and time waiting to be scheduled. The final NVENC wait only measures the
+remaining wait. A fence can belong to a frame replaced by a fresher selection.
+
+The CSV contains **shown** frames. The local reader excludes warmup and restoration
+when comparing blocks, and breaks interval series at sequence resets, display setting
+changes and phase boundaries. It keeps gaps above 500 ms and reports their count.
+Header gaps describe the packets of the shown frames. Sequence holes can also result
+from queue drops. Durations run from header arrival to payload completion, decoder entry,
+decoder completion, display pick, draw start and return from SDL. The separate console
+age ends near header send. `age_plus_pc` is a partial estimate. It omits input, game
+simulation, part of transport and monitor scanout.
+
+The optional replay needs a C99 compiler. It feeds the same decoded frames and measured
+render costs through the actual viewer pacing function in both modes. Its results are
+predictions. It cannot recover missing frames or reproduce scheduling or a monitor's
+refresh phase. Use a continuous stream without resolution or viewer menu changes.
+
+### Codec size and quality experiment
+
+Run `python3 tools/test/bench_codecs.py --fps 30` and repeat at 60. This optional test
+requires FFmpeg with libx264, libx265, MJPEG, SSIM and ffprobe. It uses the checked-in
+720p clip, verifies frame counts and a lossless timing control, and reports packet
+sizes and SSIM against the decoded YUV reference. Example software results follow.
+
+| Codec | Setting | 30 fps Mb/s | 30 fps SSIM | 60 fps Mb/s | 60 fps SSIM |
+| --- | --- | ---: | ---: | ---: | ---: |
+| AVC | QP 20 | 11.89 | 0.9843 | 18.70 | 0.9870 |
+| HEVC | QP 20 | 6.61 | 0.9836 | 10.55 | 0.9873 |
+| Intra AVC | QP 20 | 68.34 | 0.9931 | 136.79 | 0.9930 |
+| MJPEG | q 4 | 32.47 | 0.9765 | 64.99 | 0.9765 |
+
+These are individual operating points on one scene. QP values across encoders are
+not equivalent quality targets. The experiment measures neither hardware encoder speed
+nor the performance of a different codec on a Switch. The current console commands,
+negotiation, decoding and recording paths use H.264.
+
 ## Repeat the PC checks
 
 Run from the repository root on Linux with the dependencies in
@@ -155,6 +243,6 @@ The test alternates order, prints one JSON record per trial and measures wall ti
 host. It exercises the PC pipeline. It cannot measure a physical Switch, USB bus, Wi-Fi,
 GPU decoder or display.
 
-Omit `--after` to measure the current commit. The default PC suite passed 30 checks on
-the control and 35 on the candidate. The separate AddressSanitizer and UBSan runs covered
+Omit `--after` to measure the current commit. The initial PC suite passed 30 checks on
+the control and 35 on `d1d4bbe`. The separate AddressSanitizer and UBSan runs covered
 the new capture helpers, viewer pacing, threaded playback and H.264 replay on the host.
