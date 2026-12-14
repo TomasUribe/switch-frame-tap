@@ -7,7 +7,19 @@
  * into one text file, switch-frame-tap-report-<when>.txt, in the recordings
  * folder, and the folder opens. A console older than 0.7.24 does not answer:
  * after 8 s the file holds the viewer's side alone, and says so. */
+#include "pacing.h"
 #define SFT_FLAG_REPORT  256u
+
+static sft_view_intervals g_view_intervals, g_report_intervals;
+
+static void report_intervals(FILE *out, const sft_view_intervals *v)
+{
+    if (v->count) {
+        fprintf(out, "viewer cadence: smooth=%d gaps/p95ms/p99ms/>50ms/>100ms/maxus (p capped at 100 ms): %u/%u/%u/%u/%u/%llu\n",
+                v->smooth, v->count, sft_view_percentile(v, 95), sft_view_percentile(v, 99),
+                v->over50, v->over100, (unsigned long long)(v->max_ns / 1000));
+    }
+}
 
 enum { REP_IDLE = 0, REP_ASKING, REP_SAVED, REP_FAILED };
 static SDL_atomic_t g_rep_state;
@@ -157,6 +169,7 @@ static void report_save(void)
     if (clen) fprintf(f, "console: %s (%zu bytes)\n", complete ? "its log follows" : "part of its log follows - it stopped answering", clen);
     else if (g_sock != SOCK_BAD || g_usb) fprintf(f, "console: did not answer - Switch Frame Tap on the console is older than 0.7.24, or it is busy\n");
     else fprintf(f, "console: not connected - copy config/switch-frame-tap/log.txt from the SD card if you can\n");
+    report_intervals(f, &g_report_intervals);
     if (clen) fwrite(console, 1, clen, f);
     free(console);
     fflush(stderr);
@@ -199,6 +212,7 @@ static void report_save(void)
 static void report_start(void)
 {
     if (SDL_AtomicGet(&g_rep_state) == REP_ASKING) return;
+    g_report_intervals = g_view_intervals;
     SDL_AtomicLock(&g_rep_lock);
     free(g_rep_buf);
     g_rep_buf = NULL; g_rep_len = g_rep_cap = 0; g_rep_done = 0;

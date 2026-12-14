@@ -68,7 +68,23 @@ int main(int argc, char **argv)
     assert(!sft_pace_wait(&p, 3, 2616, 4, 4, 0) && p.n == 1);
     assert(!sft_pace_wait(&p, 4, 2632, 850, 850, 0) && p.n == 0);
     assert(!sft_pace_wait(&p, 5, 2648, -1, 0, 0) && p.n == 0);
-    puts("Smooth pacing: exact p95, backlogs, stale frames and reconnects OK");
+    sft_view_intervals v = {0};
+    sft_view_add(&v, 1, 1, 0);
+    for (int i = 2; i <= 96; i++) sft_view_add(&v, i, 1, 16.66667);
+    sft_view_add(&v, 97, 1, 50);
+    sft_view_add(&v, 98, 1, 50.001);
+    sft_view_add(&v, 99, 1, 90);
+    sft_view_add(&v, 100, 1, 100);
+    sft_view_add(&v, 101, 1, 271.01);
+    assert(v.count == 100 && v.over50 == 4 && v.over100 == 1 && v.max_ns == 271010000);
+    assert(sft_view_percentile(&v, 95) == 17 && sft_view_percentile(&v, 99) == 100);
+    sft_view_add(&v, 102, 0, 17);
+    assert(!v.count && !v.smooth);
+    sft_view_add(&v, 103, 0, 50);
+    assert(v.count == 1);
+    sft_view_add(&v, 0, 0, 233);
+    assert(!v.count);
+    puts("Smooth pacing, display intervals, backlogs, stale frames and reconnects OK");
     if (argc == 2 && !strcmp(argv[1], "--bench")) {
         double old, now;
         const double t0 = bench(reference_add, &old);

@@ -36,11 +36,14 @@ def main():
     end = ("nvstream: 588 frames sent in 10000 ms -> 58.8 fps (game presented 60.0 fps, "
            "12 presents skipped), 0 encodes with errors\n" + snapshot("session")
            + "nvstream: NVENC polls: 31 fence reads, 89 skipped while waiting for the picture index\n")
-    report = "===== config.ini =====\nprivate_text=hidden\n" + live + end + snapshot("report", start=823)
+    view = "viewer cadence: smooth=1 gaps/p95ms/p99ms/>50ms/>100ms/maxus (p capped at 100 ms): 578/22/64/7/1/119000\n"
+    report = view + "===== config.ini =====\nprivate_text=hidden\n" + live + end + snapshot("report", start=823)
     report += "===== log.prev.txt (the end of the last boot's log) =====\n" + end
     rows = parse(report.splitlines())
     assert len(rows) == 2 and rows[0]["phase"] == "session" and rows[0]["tag_misses"] == 89
     assert rows[1]["phase"] == "report" and rows[1]["start_ms"] == 823
+    assert "view" not in rows[0] and rows[1]["view"]["smooth"] and rows[1]["view"]["max_us"] == 119000
+    assert "view" not in parse((view + end).splitlines())[0]
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / "private_name.txt"
         path.write_text(report, encoding="utf-8-sig")

@@ -2956,7 +2956,6 @@ static int app_wait_device(libusb_context *ctx, SDL_Window *win, SDL_Renderer *r
  * the frames IN ORDER, one per display refresh (vsync). Only when more than
  * two are waiting does it drop the oldest - a two-frame latency cap instead
  * of throwing a burst away. Statistics are per second, not since the start. */
-#include "pacing.h"
 #define FQ 6
 typedef struct {
     int64_t pts;
@@ -3162,6 +3161,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
         fprintf(stderr, "renderer: %s%s\n", ri.name, (ri.flags & SDL_RENDERER_PRESENTVSYNC) ? ", vsync" : ", NO vsync");
     }
     g_fh = g_fn = 0;
+    g_view_intervals = (sft_view_intervals){0};
     for (int i = 0; i < FQ; i++) g_fq[i] = av_frame_alloc();
     if (!g_fm) { g_fm = SDL_CreateMutex(); g_f_put = SDL_CreateCond(); }
     rec_init(g_rec_dir, g_mp4);
@@ -3387,6 +3387,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             {
                 const double gap = t_prev_show ? (double)(now - t_prev_show) * 1000.0 / (double)freq : 0.0;
                 if (gap > w_gap) w_gap = gap;
+                sft_view_add(&g_view_intervals, info.pts, g_pacing, gap);
                 hud_frame((float)gap, (l >= 0 && l < 5000) ? (float)l : 0.0f, (float)info.age_ms, info.kb, info.key, info.decode_ms);
             }
             t_prev_show = now;
@@ -3458,6 +3459,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
     const double secs = (double)(SDL_GetPerformanceCounter() - t_start) / (double)freq;
     fprintf(stderr, "\n%ld packets, %ld decoded, %ld shown, %ld skipped (latency cap), %ld not decoded, %ld lost, %.1f MB in %.0f s\n",
             (long)s_packets, (long)s_decoded, shown, skipped, (long)s_undecoded, (long)s_lost, s_bytes / 1e6, secs);
+    report_intervals(stderr, &g_view_intervals);
     if (stale) fprintf(stderr, "%ld re-sent frames not shown (the game was not on screen)\n", stale);
     if (s_keyframes) fprintf(stderr, "%ld keyframes (IDR)\n", (long)s_keyframes);
     if (lat_n) fprintf(stderr, "PC latency (header arrival -> on screen): avg %.1f ms, max %.1f ms\n", lat_sum / lat_n, lat_max);

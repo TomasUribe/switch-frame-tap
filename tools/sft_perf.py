@@ -12,6 +12,7 @@ SUMMARY = re.compile(
 CADENCE = re.compile(
     r"nvstream cadence (progress|report|session): (control|perf\d+) (USB|TCP) (\d+x\d+) "
     r"((?:[a-z0-9_]+=\d+ )+)gaps/.*?: game ((?:\d+/){5}\d+) post ((?:\d+/){5}\d+)\b")
+VIEW = re.compile(r"viewer cadence: smooth=([01]) gaps/.*?: ((?:\d+/){5}\d+)\b")
 COUNTERS = ("start_ms", "ms", "sent", "presented", "skipped", "errors", "direct",
             "pin_fail", "read_us", "age_us", "work50")
 INTERVALS = ("gaps", "p95_ms", "p99_ms", "over50", "over100", "max_us")
@@ -45,11 +46,14 @@ def parse(lines):
     rows = []
     details = None
     size = None
+    view = None
     for line in lines:
         # The report appends the previous boot and the viewer's own logs.
         # Neither is another session from this boot.
         if line.startswith(("===== last.txt", "===== log.prev", "===== end", "===== viewer.")):
             break
+        if m := VIEW.match(line):
+            view = dict(zip(INTERVALS, map(int, m[2].split("/"))), smooth=bool(int(m[1])))
         if "nvstream" not in line:
             continue
         if m := re.search(r"nvstream: encoding (\d+x\d+)", line):
@@ -78,6 +82,10 @@ def parse(lines):
                 if m := re.search("nvstream: " + pattern, line):
                     details.update(zip(keys, map(int, m.groups())))
                     break
+    # Do not assign the viewer's current measurement to a previous session
+    # if the console only sent a partial log or is running older firmware.
+    if rows and view and rows[-1]["phase"] == "report":
+        rows[-1]["view"] = view
     return rows
 
 
@@ -98,7 +106,7 @@ def show(rows):
         return
     print("\nRun     Stage      Gaps   p95 ms   p99 ms   >50 ms   >100 ms   >50/1k   >100/1k    Max ms")
     for r in rows:
-        for stage in ("game", "post"):
+        for stage in ("game", "post", "view"):
             if stage not in r:
                 continue
             d = r[stage]
@@ -106,10 +114,13 @@ def show(rows):
             p95, p99 = (str(d[k]) if d[k] < 100 else "100*" for k in ("p95_ms", "p99_ms"))
             rate50 = fmt(d["over50"], 1000 / n) if n else "-"
             rate100 = fmt(d["over100"], 1000 / n) if n else "-"
-            print(f"{r['run']:<7} {stage:<5} {n:9} {p95 if n else '-':>8} {p99 if n else '-':>8} "
+            label = "view+" if d.get("smooth") else stage
+            print(f"{r['run']:<7} {label:<5} {n:9} {p95 if n else '-':>8} {p99 if n else '-':>8} "
                   f"{d['over50']:8} {d['over100']:9} {rate50:>8} {rate100:>9} "
                   f"{fmt(d['max_us'], .001) if n else '-':>9}")
     print("Post measures console submission. Percentiles use 1 ms bins. 100* includes all gaps above 99 ms.")
+    if any("view" in r for r in rows):
+        print("View measures returns from SDL_RenderPresent. View+ means Smooth pacing was enabled.")
     if len({(r.get("size"), r.get("link")) for r in rows}) > 1:
         print("Check the resolution and connection before comparing these runs.")
 

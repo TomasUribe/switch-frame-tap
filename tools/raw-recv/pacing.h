@@ -76,4 +76,44 @@ static inline unsigned sft_pace_wait(sft_pacing *p, int64_t pts, double rx,
     if (queued >= SFT_PACE_AHEAD || wait <= 1) return 0;
     return wait < SFT_PACE_LIMIT_MS ? (unsigned)wait : SFT_PACE_LIMIT_MS;
 }
+
+/* A separate, cumulative view of the intervals after SDL_RenderPresent
+ * returns. Use the console's 1 ms bins and keep uncapped stall counters.
+ * Owned by the display thread, including the copy at report_start(). */
+typedef struct {
+    uint32_t bins[100], count, over50, over100;
+    uint64_t max_ns;
+    int have_pts, smooth;
+    int64_t last_pts;
+} sft_view_intervals;
+
+static inline void sft_view_add(sft_view_intervals *v, int64_t pts, int smooth, double gap_ms)
+{
+    if (!v->have_pts || v->smooth != smooth || pts < v->last_pts) {
+        *v = (sft_view_intervals){ .last_pts = pts, .have_pts = 1, .smooth = smooth };
+        return;
+    }
+    v->last_pts = pts;
+    if (!(gap_ms > 0)) return;
+    const uint64_t ns = (uint64_t)(gap_ms * 1000000.0 + 0.5);
+    if (!ns) return;
+    const uint64_t bin = (ns - 1) / 1000000;
+    ++v->bins[bin < 100 ? bin : 99];
+    ++v->count;
+    if (ns > 50000000) ++v->over50;
+    if (ns > 100000000) ++v->over100;
+    if (ns > v->max_ns) v->max_ns = ns;
+}
+
+static inline uint32_t sft_view_percentile(const sft_view_intervals *v, unsigned pct)
+{
+    if (!v->count || !pct || pct > 100) return 0;
+    const uint64_t rank = ((uint64_t)v->count * pct + 99) / 100;
+    uint32_t sum = 0;
+    for (unsigned i = 0; i < 100; i++) {
+        sum += v->bins[i];
+        if (sum >= rank) return i + 1;
+    }
+    return 100;
+}
 #endif
