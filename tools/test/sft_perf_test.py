@@ -1,0 +1,59 @@
+"""Check both the module's actual log format and older reports."""
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from sft_perf import parse
+
+
+def snapshot(phase, elapsed=10000, sent=588, start=123):
+    source = (ROOT / "tier4/applet-mitm/source/applet_mitm_nv.cpp").read_text(encoding="utf-8")
+    log = source.split('LogLine("   nvstream cadence ', 1)[1].split('",\n', 1)[0]
+    fmt = "nvstream cadence " + re.sub(r'"\s*"', '', log).replace("%llu", "%d")
+    line = fmt % (phase, "USB", 1280, 720, start, elapsed, sent, 600, 12, 0, 572, 1,
+                  430, 12345, 1, 599, 17, 20, 0, 0, 20100, 587, 23, 100, 8, 2, 111789)
+    assert len(line) < 480
+    return "[    23.456]    " + line + "\n"
+
+
+def main():
+    old = ROOT / "logs/m96-runX-applet-mitm.log"
+    with old.open(encoding="utf-8", errors="replace") as f:
+        rows = parse(f)
+    assert len(rows) == 4 and rows[1]["sent"] == 8253 and rows[1]["skipped"] == 2864
+    assert rows[1]["work50"] == 347 and "post" not in rows[1]
+    live = snapshot("progress", 5000, 290) + snapshot("report")
+    rows = parse(live.splitlines())
+    assert len(rows) == 1 and rows[0]["phase"] == "report"
+    assert rows[0]["sent_fps"] == 58.8 and rows[0]["game_fps"] == 60
+    assert rows[0]["post"]["p99_ms"] == 100 and rows[0]["post"]["max_us"] == 111789
+    assert rows[0]["game"]["over50"] == 0 and rows[0]["post"]["over100"] == 2
+    end = ("nvstream: 588 frames sent in 10000 ms -> 58.8 fps (game presented 60.0 fps, "
+           "12 presents skipped), 0 encodes with errors\n" + snapshot("session")
+           + "nvstream: NVENC polls: 31 fence reads, 89 skipped while waiting for the picture index\n")
+    report = "===== config.ini =====\nprivate_text=hidden\n" + live + end + snapshot("report", start=823)
+    report += "===== log.prev.txt (the end of the last boot's log) =====\n" + end
+    rows = parse(report.splitlines())
+    assert len(rows) == 2 and rows[0]["phase"] == "session" and rows[0]["tag_misses"] == 89
+    assert rows[1]["phase"] == "report" and rows[1]["start_ms"] == 823
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "private_name.txt"
+        path.write_text(report, encoding="utf-8-sig")
+        cmd = [sys.executable, str(ROOT / "tools/sft_perf.py"), str(path)]
+        output = subprocess.check_output(cmd + ["--json"], text=True)
+        assert "private" not in output and "hidden" not in output
+        assert len(json.loads(output)) == 1 and json.loads(output)[0]["run"] == "1.2"
+        table = subprocess.check_output(cmd + ["--all"], text=True)
+        assert "1.1" in table and "1.2" in table and "100*" in table
+        path.write_text(snapshot("session", 0, 0).split(" post ")[0], encoding="utf-8")
+        assert subprocess.run(cmd, capture_output=True).returncode != 0
+    print("Current and legacy cadence logs, cumulative snapshots, previous boot and JSON OK")
+
+
+if __name__ == "__main__":
+    main()

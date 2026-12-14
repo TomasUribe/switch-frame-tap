@@ -8665,6 +8665,30 @@ namespace ams::mitm::applet {
             const u64 loop_t0 = armTicksToNs(armGetSystemTick());
             u32 q_window = q0;
             u64 t_window = loop_t0;
+            /* Count all source presents, including ones capture could not
+             * keep up with. Post time is the console handing the payload to
+             * USB/TCP, not its arrival at the viewer. Snapshots are cumulative. */
+            const bool timing = live && !uvc;
+            FrameIntervals posts;
+            if (timing) { BeginPresentTiming(); }
+            auto log_intervals = [&](const char *phase, const FrameIntervals &game, u64 elapsed, u32 presented) {
+                const u32 samples = done ? done : 1;
+                LogLine("   nvstream cadence %s: control %s %ux%u start_ms=%llu ms=%llu sent=%u presented=%u skipped=%u errors=%u direct=%u pin_fail=%u"
+                        " read_us=%llu age_us=%llu work50=%u gaps/p95ms/p99ms/>50ms/>100ms/maxus (p capped at 100 ms): game %u/%u/%u/%u/%u/%llu post %u/%u/%u/%u/%u/%llu",
+                        phase, g_tx_net ? "TCP" : "USB", L.w, L.h,
+                        static_cast<unsigned long long>(loop_t0 / 1000000), static_cast<unsigned long long>(elapsed / 1000000),
+                        sent, presented, dropped, errs, s.ip_frames, s.ip_fails,
+                        static_cast<unsigned long long>(s_read / samples / 1000), static_cast<unsigned long long>(s_age / samples / 1000), n_stalls,
+                        game.count, game.PercentileMs(95), game.PercentileMs(99), game.over50, game.over100,
+                        static_cast<unsigned long long>(game.max_gap / 1000),
+                        posts.count, posts.PercentileMs(95), posts.PercentileMs(99), posts.over50, posts.over100,
+                        static_cast<unsigned long long>(posts.max_gap / 1000));
+            };
+            auto snapshot = [&](const char *phase) {
+                if (!timing) { return; }
+                log_intervals(phase, PresentTiming(false), armTicksToNs(armGetSystemTick()) - loop_t0,
+                              g_queue_count.load(std::memory_order_relaxed) - q0);
+            };
             /* One encode "in flight": submitted, not yet collected. Collecting
              * it waits for NVENC, then sends the frame exactly as before. */
             struct InFlight { bool active; u32 i; u32 pic; u32 fence; u64 t_submit; bool is_idr; u32 pos; u64 present_ns, rn, vic_ns, t0, t1, flush_ns; u32 crop = 0; bool center = false; };
@@ -8791,7 +8815,11 @@ namespace ams::mitm::applet {
                     }
                 }
                 /* v0.7.24: Report a problem - a piece of the log a frame, while asked */
-                if (!ViewerReportPump(ReportLink::Stream, 1)) { why = "USB report send failed (viewer gone?)"; end = StreamEnd::ViewerGone; return true; }
+                if (!ViewerReportPump(ReportLink::Stream, 1, [](void *p) {
+                        (*static_cast<decltype(snapshot) *>(p))("report");
+                    }, std::addressof(snapshot))) {
+                    why = "USB report send failed (viewer gone?)"; end = StreamEnd::ViewerGone; return true;
+                }
                 const u64 t4 = armTicksToNs(armGetSystemTick());
                 armDCacheFlush(s.x.a + L.off_bits, bytes);
                 std::memcpy(g_stream_stage[parity] + HdrsLen, s.x.a + L.off_bits, bytes);
@@ -8822,6 +8850,7 @@ namespace ams::mitm::applet {
                 parity ^= 1;
                 last_sent = f.i;
                 const u64 t6 = armTicksToNs(armGetSystemTick());
+                if (timing) { posts.Add(t6); }
                 /* M86b: a USB wait this long means the reader changed (Run L:
                  * a viewer reopened inside the 5 s timeout and joined mid-GOP).
                  * Start the next frame from an IDR so it decodes at once. */
@@ -9105,6 +9134,7 @@ namespace ams::mitm::applet {
                  * far it got */
                 if ((i + 1) % progress_every == 0) {
                     log_stalls();
+                    snapshot("progress");
                     {
                         const u64 wn = armTicksToNs(armGetSystemTick());
                         const u32 wd = w_n ? w_n : 1;
@@ -9215,6 +9245,7 @@ namespace ams::mitm::applet {
             g_vic_quiet = false;
             const u64 wall = armTicksToNs(armGetSystemTick()) - loop_t0;
             const u32 presented = g_queue_count.load(std::memory_order_relaxed) - q0;
+            const auto final_game = timing ? PresentTiming(true) : FrameIntervals{};
             const u32 nd = done ? done : 1;
             const u64 fps_x10 = wall ? static_cast<u64>(sent) * UINT64_C(10000000000) / wall : 0;
             const u64 game_x10 = wall ? static_cast<u64>(presented) * UINT64_C(10000000000) / wall : 0;
@@ -9262,6 +9293,7 @@ namespace ams::mitm::applet {
                     static_cast<unsigned long long>(fps_x10 / 10), static_cast<unsigned long long>(fps_x10 % 10),
                     static_cast<unsigned long long>(game_x10 / 10), static_cast<unsigned long long>(game_x10 % 10),
                     dropped, errs);
+            if (timing) { log_intervals("session", final_game, wall, presented); }
             LogLine("   nvstream: per frame avg us: read+flush %llu  VIC %llu  NVENC %llu  copy %llu  usb %llu; worst work %llu us",
                     static_cast<unsigned long long>(s_read / nd / 1000), static_cast<unsigned long long>(s_vic / nd / 1000),
                     static_cast<unsigned long long>(s_enc / nd / 1000), static_cast<unsigned long long>(s_copy / nd / 1000),

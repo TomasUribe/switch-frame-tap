@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Compare console pacing logs locally. Only numeric metrics and known labels leave the parser."""
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+SUMMARY = re.compile(
+    r"nvstream: (\d+) frames sent in (\d+) ms -> ([\d.]+) fps "
+    r"\(game presented ([\d.]+) fps, (\d+) presents skipped\), (\d+) encodes with errors")
+CADENCE = re.compile(
+    r"nvstream cadence (progress|report|session): (control|perf\d+) (USB|TCP) (\d+x\d+) "
+    r"((?:[a-z0-9_]+=\d+ )+)gaps/.*?: game ((?:\d+/){5}\d+) post ((?:\d+/){5}\d+)\b")
+COUNTERS = ("start_ms", "ms", "sent", "presented", "skipped", "errors", "direct",
+            "pin_fail", "read_us", "age_us", "work50")
+INTERVALS = ("gaps", "p95_ms", "p99_ms", "over50", "over100", "max_us")
+DETAILS = (
+    (r"per frame avg us: read\+flush (\d+)\s+VIC (\d+)\s+NVENC (\d+)\s+copy (\d+)\s+usb (\d+)",
+     ("read_us", "vic_us", "nvenc_us", "copy_us", "transport_us")),
+    (r"in place: (\d+) frames, (\d+) pin failures", ("direct", "pin_fail")),
+    (r"console latency, .*?avg (\d+) us, max (\d+) us", ("age_us", "max_age_us")),
+    (r"per-stage max us: .*?; (\d+) frame\(s\) over 50 ms", ("work50",)),
+    (r"NVENC polls: (\d+) fence reads, (\d+) skipped", ("fence_reads", "tag_misses")),
+    (r"present wait: (\d+) waits, (\d+) encode polls, (\d+) timeouts .*?, (\d+) fresher picks",
+     ("waits", "polls", "timeouts", "refreshed")),
+)
+
+
+def cadence(m):
+    phase, build, link, size, fields, game, post = m.groups()
+    items = dict(pair.split("=") for pair in fields.split())
+    row = {key: int(items[key]) for key in COUNTERS}
+    row.update(phase=phase, build=build, link=link, size=size)
+    for name, values in (("game", game), ("post", post)):
+        row[name] = dict(zip(INTERVALS, map(int, values.split("/"))))
+    if row["ms"]:
+        row["game_fps"] = row["presented"] * 1000 / row["ms"]
+        row["sent_fps"] = row["sent"] * 1000 / row["ms"]
+    return row
+
+
+def parse(lines):
+    """Return one observation per session. Progress snapshots are cumulative."""
+    rows = []
+    details = None
+    size = None
+    for line in lines:
+        # The report appends the previous boot and the viewer's own logs.
+        # Neither is another session from this boot.
+        if line.startswith(("===== last.txt", "===== log.prev", "===== end", "===== viewer.")):
+            break
+        if "nvstream" not in line:
+            continue
+        if m := re.search(r"nvstream: encoding (\d+x\d+)", line):
+            size = m[1]
+            details = None
+        elif m := SUMMARY.search(line):
+            details = dict(phase="session", build="legacy", sent=int(m[1]), ms=int(m[2]),
+                           sent_fps=float(m[3]), game_fps=float(m[4]), skipped=int(m[5]), errors=int(m[6]))
+            if size:
+                details["size"] = size
+                size = None
+            rows.append(details)
+        elif m := CADENCE.search(line):
+            row = cadence(m)
+            # An instrumented session ends with the upstream summary followed
+            # by the final histogram. Replace it, then replace its last sample.
+            if (row["phase"] == "session" and details and details["build"] == "legacy"
+                    and (details["sent"], details["ms"]) == (row["sent"], row["ms"])):
+                rows.pop()
+            if rows and rows[-1].get("start_ms") == row["start_ms"] and rows[-1]["build"] == row["build"]:
+                rows.pop()
+            rows.append(row)
+            details = row if row["phase"] == "session" else None
+        elif details is not None and "nvstream: " in line:
+            for pattern, keys in DETAILS:
+                if m := re.search("nvstream: " + pattern, line):
+                    details.update(zip(keys, map(int, m.groups())))
+                    break
+    return rows
+
+
+def show(rows):
+    def fmt(x, scale=1):
+        return "-" if x is None else f"{x * scale:.2f}"
+
+    print("Run     Build    Sample    Link Size          s   Game/s   Sent/s  Skip/min   Errors  Read ms   Age ms   Direct  PinFail")
+    for r in rows:
+        skips = r["skipped"] * 60000 / r["ms"] if r["ms"] else None
+        print(f"{r['run']:<7} {r['build']:<8} {r['phase']:<9} {r.get('link', '-'):<4} "
+              f"{r.get('size', '-'):<9} {r['ms']/1000:6.1f} {fmt(r.get('game_fps')):>8} "
+              f"{fmt(r.get('sent_fps')):>8} {fmt(skips):>9} {r['errors']:8} "
+              f"{fmt(r.get('read_us'), .001):>8} {fmt(r.get('age_us'), .001):>8} "
+              f"{r.get('direct', '-'):>8} {r.get('pin_fail', '-'):>8}")
+    if not any("game" in r for r in rows):
+        print("Legacy summaries do not measure gaps. A work stall is not a frame interval.")
+        return
+    print("\nRun     Stage      Gaps   p95 ms   p99 ms   >50 ms   >100 ms   >50/1k   >100/1k    Max ms")
+    for r in rows:
+        for stage in ("game", "post"):
+            if stage not in r:
+                continue
+            d = r[stage]
+            n = d["gaps"]
+            p95, p99 = (str(d[k]) if d[k] < 100 else "100*" for k in ("p95_ms", "p99_ms"))
+            rate50 = fmt(d["over50"], 1000 / n) if n else "-"
+            rate100 = fmt(d["over100"], 1000 / n) if n else "-"
+            print(f"{r['run']:<7} {stage:<5} {n:9} {p95 if n else '-':>8} {p99 if n else '-':>8} "
+                  f"{d['over50']:8} {d['over100']:9} {rate50:>8} {rate100:>9} "
+                  f"{fmt(d['max_us'], .001) if n else '-':>9}")
+    print("Post measures console submission. Percentiles use 1 ms bins. 100* includes all gaps above 99 ms.")
+    if len({(r.get("size"), r.get("link")) for r in rows}) > 1:
+        print("Check the resolution and connection before comparing these runs.")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("logs", type=Path, nargs="+", help="log.txt or saved viewer reports, in run order")
+    ap.add_argument("--all", action="store_true", help="show all sessions per log instead of the most recent")
+    ap.add_argument("--json", action="store_true", help="include raw counters in JSON")
+    args = ap.parse_args()
+    rows = []
+    for i, path in enumerate(args.logs, 1):
+        try:
+            with path.open(encoding="utf-8-sig", errors="replace") as stream:
+                runs = parse(stream)
+        except (OSError, ValueError, KeyError):
+            ap.error(f"cannot read performance data from input {i}")
+        if not runs:
+            ap.error(f"input {i} has no nvstream summary or cadence snapshot")
+        for j, row in enumerate(runs, 1):
+            if args.all or j == len(runs):
+                rows.append(dict(run=f"{i}.{j}", **row))
+    if args.json:
+        json.dump(rows, sys.stdout, indent=2)
+        print()
+    else:
+        show(rows)
+
+
+if __name__ == "__main__":
+    main()

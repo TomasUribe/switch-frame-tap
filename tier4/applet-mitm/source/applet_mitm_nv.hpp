@@ -14,6 +14,7 @@
 #include <stratosphere.hpp>
 #include <atomic>
 #include "applet_mitm_gbuf.hpp"
+#include "frame_intervals.hpp"
 
 namespace ams::hos {
     /* v0.7.23: set by patch_libstrat.py's hos_version_api.cpp in place of the
@@ -222,6 +223,9 @@ namespace ams::mitm::applet {
     };
     constexpr u32 PresentRingSize = 8;
     extern PresentRec g_present_ring[PresentRingSize];
+
+    void BeginPresentTiming();
+    FrameIntervals PresentTiming(bool finish);
 
     /* v0.7.14: one present into the records above - the game's queueBuffer
      * (applet_mitm_service.cpp) or the HOME menu's (applet_mitm_uisource.cpp) */

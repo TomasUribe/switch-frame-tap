@@ -1576,9 +1576,10 @@ namespace ams::mitm::applet {
 
     void ViewerWantsReport() { g_report_want.store(true, std::memory_order_relaxed); }
 
-    bool ViewerReportPump(ReportLink link, u32 max_pieces) {
+    bool ViewerReportPump(ReportLink link, u32 max_pieces, void (*snapshot)(void *), void *ctx) {
         if (!g_report_on && !g_report_want.load(std::memory_order_relaxed)) { return true; }   /* every frame: one load */
         if (g_report_want.exchange(false, std::memory_order_relaxed)) {
+            if (snapshot) { snapshot(ctx); }
             ReportBegin();
             g_report_on = true;
             LogLine("report: the viewer asked for the log");

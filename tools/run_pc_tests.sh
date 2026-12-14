@@ -44,6 +44,8 @@ run "six-channel narrator folding, clipping, unchanged stereo/mono" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/audio_downmix_test.cpp -o $tmp/audio_downmix_test && $tmp/audio_downmix_test"
 run "early encode collection: pending, ready, once only, cancelled (PR #12)" \
     bash -c "g++ -std=c++20 -Itier4/applet-mitm/source tier4/applet-mitm/test/idlework_test.cpp -o $tmp/idlework_test && $tmp/idlework_test"
+run "frame interval percentiles and stall counters" \
+    bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/frame_intervals_test.cpp -o $tmp/frame_intervals_test && $tmp/frame_intervals_test"
 run "screenshot PNG: de-swizzle + stored-deflate writer, checked with zlib" \
     bash -c "g++ -std=c++20 -O2 -Itier4/applet-mitm/source tier4/applet-mitm/test/png_test.cpp -lz -o $tmp/png_test && $tmp/png_test >/dev/null"
 run "slot candidates: reject duplicate and overlapping ranges, retain adjacent slots" \
@@ -66,6 +68,7 @@ run "stream end to end: console packets -> raw-view -> H.264" python3 tools/sft_
 run "recording: console H.264 + audio -> MP4 (every frame decodes, AAC at 440 Hz)" bash tools/raw-recv/mp4_record_test.sh
 run "controller: raw-view -> a fake console (virtual controller, keepalive, only when asked; v0.7.20)" python3 tools/raw-recv/pad_test.py
 run "sft_tool: stats, gaps, decode check, head, drift test, artifact detector" python3 tools/sft_tool.py selftest
+run "console performance: reports, snapshots and legacy summaries" python3 tools/test/sft_perf_test.py
 run "nvrec: Run E's grc scan decodes as committed" \
     bash -c "python3 tools/nvrec.py logs/m79-runE-grc-scan.bin --out $tmp/setups > $tmp/scan.txt && diff <(grep -v -- '-> ' logs/m79-runE-grc-scan.txt | sed 's/[[:space:]]*\$//') <(grep -v -- '-> ' $tmp/scan.txt | sed 's/[[:space:]]*\$//') >/dev/null"
 if [ $fail -eq 0 ]; then echo "all PC-side checks passed"; else echo "SOME CHECKS FAILED"; fi

@@ -20,6 +20,9 @@ namespace ams::mitm::applet {
         constinit std::atomic<u32> g_txn_per_code[32] = {};
         /* the VIC blit fires exactly once, ever - never per-frame */
         constinit std::atomic<bool> g_blit_attempted{false};
+        constinit FrameIntervals g_present_intervals;
+        bool g_timing_presents = false;  // protected by the present writer's mutex
+        constinit os::SdkMutex g_record_lock;
 
         /* queueBuffer's parcel begins with writeInterfaceToken, not with the
          * arguments: [u32 strict_mode_policy][u32 len][UTF-16 name, len+1 units,
@@ -141,9 +144,20 @@ namespace ams::mitm::applet {
         return static_cast<u32>(cw) << 16 | static_cast<u32>(chh);
     }
 
+    void BeginPresentTiming() {
+        std::scoped_lock lk(g_record_lock);
+        g_present_intervals = {};
+        g_timing_presents = true;
+    }
+
+    FrameIntervals PresentTiming(bool finish) {
+        std::scoped_lock lk(g_record_lock);
+        if (finish) { g_timing_presents = false; }
+        return g_present_intervals;
+    }
+
     void RecordPresent(s32 qs, bool have_fence, u32 fn, const u64 fv[4], u32 xf, const s32 crop[4]) {
-        static constinit os::SdkMutex s_record_lock;   /* the vi server threads and the UI feeder */
-        std::scoped_lock lk(s_record_lock);
+        std::scoped_lock lk(g_record_lock);
         g_queue_transform.store(xf, std::memory_order_relaxed);
         {
             const s32 cw = crop[2] - crop[0], chh = crop[3] - crop[1];
@@ -173,6 +187,7 @@ namespace ams::mitm::applet {
             g_queue_fence_n.store(0, std::memory_order_relaxed);
         }
         const u64 qtick = armGetSystemTick();
+        if (g_timing_presents) { g_present_intervals.Add(armTicksToNs(qtick)); }
         g_queue_tick.store(qtick, std::memory_order_relaxed);
         {
             /* M96: this present's record, complete before the count moves */
