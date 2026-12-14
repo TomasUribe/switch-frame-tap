@@ -1,5 +1,9 @@
 # Switch Frame Tap
 
+> **Experimental stock-clock branch.** See [Frame pacing and A/B testing](docs/stock-frame-pacing.md)
+> for the control revision, measurements, test procedure and rollback.
+> The release links below belong to the upstream project.
+
 [![Latest release](https://img.shields.io/github/v/release/TomasUribe/switch-frame-tap)](https://github.com/TomasUribe/switch-frame-tap/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/TomasUribe/switch-frame-tap/total)](https://github.com/TomasUribe/switch-frame-tap/releases)
 [![Buy Me a Coffee](https://img.shields.io/badge/support-buy%20me%20a%20coffee-ffdd00?logo=buymeacoffee&logoColor=black)](https://www.buymeacoffee.com/papux200)
