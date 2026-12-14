@@ -1,0 +1,60 @@
+#include "present_wait.hpp"
+#include <algorithm>
+#include <cassert>
+#include <cstdio>
+
+using ams::mitm::applet::EncodeIdleWork;
+using ams::mitm::applet::PresentWait;
+
+/* Fake clock with no scheduler or syscall cost. The publisher can run
+ * before the wait, during the wait, or in the middle of a blocking send. */
+struct Timeline {
+    uint64_t present, now = 0, ready = 0, send = 0;
+    unsigned sends = 0;
+    PresentWait stats{};
+
+    static bool Collect(void *ctx) {
+        auto &t = *static_cast<Timeline *>(ctx);
+        if (t.now < t.ready) { return false; }
+        ++t.sends;
+        t.now += t.send;
+        return true;
+    }
+
+    void Run(bool pending = false, uint64_t spurious = UINT64_MAX) {
+        EncodeIdleWork work{Collect, this};
+        stats.Run(pending ? &work : nullptr, [&] { return now >= present; }, [&] { return now; },
+            [&](uint64_t ns) {
+                assert(ns > 0 && ns <= PresentWait::TimeoutNs);
+                now = std::min(present, now + std::min(ns, spurious));
+            });
+    }
+};
+
+int main() {
+    Timeline queued{0};
+    queued.Run(true);
+    assert(!queued.stats.waits && !queued.stats.polls);  // Capture polls again before selecting
+    Timeline game{16'666'667};
+    game.Run();
+    assert(game.now == game.present && game.stats.waits == 1 && !game.stats.timeouts);
+    Timeline pipe{33'333'333, 0, 5'250'000, 150'000};
+    pipe.Run(true);
+    assert(pipe.sends == 1 && pipe.now == pipe.present && pipe.stats.waits == 7 && pipe.stats.polls == 7);
+    Timeline during_send{4'500'000, 0, 4'000'000, 700'000};
+    during_send.Run(true);
+    assert(during_send.now == 4'700'000 && during_send.sends == 1);
+    Timeline still_encoding{2'400'000, 0, 5'000'000};
+    still_encoding.Run(true);
+    assert(!still_encoding.sends && still_encoding.now == still_encoding.present);
+    Timeline stalled{UINT64_MAX};
+    stalled.Run(false, 7'100'000);
+    assert(stalled.now == PresentWait::TimeoutNs && stalled.stats.waits == 8 && stalled.stats.timeouts == 1);
+    Timeline late{UINT64_MAX, 0, 0, 72'000'000};
+    late.Run(true);
+    assert(late.sends == 1 && late.now == late.send && !late.stats.waits && late.stats.timeouts == 1);
+    Timeline no_encode{UINT64_MAX, 0, UINT64_MAX};
+    no_encode.Run(true);
+    assert(!no_encode.sends && no_encode.now == PresentWait::TimeoutNs && no_encode.stats.waits == 50);
+    puts("Present wake, pending encode, blocking send, spurious wake and timeout OK");
+}

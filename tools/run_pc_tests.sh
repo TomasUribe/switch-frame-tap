@@ -44,6 +44,8 @@ run "six-channel narrator folding, clipping, unchanged stereo/mono" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/audio_downmix_test.cpp -o $tmp/audio_downmix_test && $tmp/audio_downmix_test"
 run "early encode collection: pending, ready, once only, cancelled (PR #12)" \
     bash -c "g++ -std=c++20 -Itier4/applet-mitm/source tier4/applet-mitm/test/idlework_test.cpp -o $tmp/idlework_test && $tmp/idlework_test"
+run "present wait: wake, pending encode, blocking send and deadline" \
+    bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/present_wait_test.cpp -o $tmp/present_wait_test && $tmp/present_wait_test"
 run "frame interval percentiles and stall counters" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/frame_intervals_test.cpp -o $tmp/frame_intervals_test && $tmp/frame_intervals_test"
 run "screenshot PNG: de-swizzle + stored-deflate writer, checked with zlib" \

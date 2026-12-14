@@ -22,7 +22,11 @@ namespace ams::mitm::applet {
         constinit std::atomic<bool> g_blit_attempted{false};
         constinit FrameIntervals g_present_intervals;
         bool g_timing_presents = false;  // protected by the present writer's mutex
+        /* Serializes the vi servers and the UI feeder. Only the capture
+         * worker waits, and only when it has drained the present ring. */
         constinit os::SdkMutex g_record_lock;
+        constinit os::SdkConditionVariable g_present_cv;
+        bool g_present_waiting = false;  // protected by g_record_lock
 
         /* queueBuffer's parcel begins with writeInterfaceToken, not with the
          * arguments: [u32 strict_mode_policy][u32 len][UTF-16 name, len+1 units,
@@ -156,6 +160,14 @@ namespace ams::mitm::applet {
         return g_present_intervals;
     }
 
+    void WaitForPresent(u32 seen, u64 timeout_ns) {
+        std::scoped_lock lk(g_record_lock);
+        if (g_queue_count.load(std::memory_order_acquire) != seen) { return; }
+        g_present_waiting = true;
+        g_present_cv.TimedWait(g_record_lock, TimeSpan::FromNanoSeconds(static_cast<s64>(timeout_ns)));
+        g_present_waiting = false;
+    }
+
     void RecordPresent(s32 qs, bool have_fence, u32 fn, const u64 fv[4], u32 xf, const s32 crop[4]) {
         std::scoped_lock lk(g_record_lock);
         g_queue_transform.store(xf, std::memory_order_relaxed);
@@ -214,6 +226,7 @@ namespace ams::mitm::applet {
         }
         g_queue_count.fetch_add(1, std::memory_order_release);
         g_queue_seq.fetch_add(1, std::memory_order_release);
+        if (g_present_waiting) { g_present_cv.Signal(); }
     }
 
     /* ---- IHOSBinderDriver: the frame pipeline -------------------------- */

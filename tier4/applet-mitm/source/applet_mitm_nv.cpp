@@ -54,6 +54,7 @@
 #include "applet_mitm_net.hpp"
 #include "applet_mitm_slotmatch.hpp"
 #include "applet_mitm_idlework.hpp"
+#include "present_wait.hpp"
 #include "applet_mitm_gop.hpp"
 #include "applet_mitm_ovlprobe.hpp"
 #include "applet_mitm_overlay.hpp"
@@ -7216,6 +7217,7 @@ namespace ams::mitm::applet {
             /* M95: something to do while the GPU finishes (collecting the
              * previous encode); called between polls until it returns true */
             EncodeIdleWork idle_work;
+            PresentWait present_wait;
             bool early_poll = false;   /* v0.7.12 (PR #12): poll it while waiting for a present too */
             /* v0.7.21: poll it between the 2 MB pieces of a long read too. Run v0713-test3 (a heavy scene):
              * the read took 14 ms and the previous frame's encode, done after ~8, waited for the end of
@@ -7360,10 +7362,10 @@ namespace ams::mitm::applet {
 
             bool Capture(::ams::svc::Handle dbg, u64 slot_base, u64 *read_ns, u32 *sig, u32 *dropped = nullptr) {
                 this->HoldForMatch(dbg);
-                for (u32 spins = 0; g_queue_count.load(std::memory_order_acquire) == seen && spins < 50; ++spins) {
-                    if (early_poll) { idle_work.Poll(); }
-                    os::SleepThread(TimeSpan::FromMilliSeconds(1));
-                }
+                present_wait.Run(early_poll ? std::addressof(idle_work) : nullptr,
+                    [&] { return g_queue_count.load(std::memory_order_acquire) != seen; },
+                    [] { return armTicksToNs(armGetSystemTick()); },
+                    [&](u64 ns) { WaitForPresent(seen, ns); });
                 for (u32 retry = 0; ; ) {
                 /* collect before picking a slot: the USB send can block, so
                  * never in the middle of a framebuffer copy (PR #12) */
@@ -8673,7 +8675,7 @@ namespace ams::mitm::applet {
             if (timing) { BeginPresentTiming(); }
             auto log_intervals = [&](const char *phase, const FrameIntervals &game, u64 elapsed, u32 presented) {
                 const u32 samples = done ? done : 1;
-                LogLine("   nvstream cadence %s: control %s %ux%u start_ms=%llu ms=%llu sent=%u presented=%u skipped=%u errors=%u direct=%u pin_fail=%u"
+                LogLine("   nvstream cadence %s: perf1 %s %ux%u start_ms=%llu ms=%llu sent=%u presented=%u skipped=%u errors=%u direct=%u pin_fail=%u"
                         " read_us=%llu age_us=%llu work50=%u gaps/p95ms/p99ms/>50ms/>100ms/maxus (p capped at 100 ms): game %u/%u/%u/%u/%u/%llu post %u/%u/%u/%u/%u/%llu",
                         phase, g_tx_net ? "TCP" : "USB", L.w, L.h,
                         static_cast<unsigned long long>(loop_t0 / 1000000), static_cast<unsigned long long>(elapsed / 1000000),
@@ -9299,6 +9301,8 @@ namespace ams::mitm::applet {
                     static_cast<unsigned long long>(s_enc / nd / 1000), static_cast<unsigned long long>(s_copy / nd / 1000),
                     static_cast<unsigned long long>(s_usb / nd / 1000), static_cast<unsigned long long>(m_work / 1000));
             if (g_stream_inplace) { LogLine("   nvstream: in place: %u frames, %u pin failures", s.ip_frames, s.ip_fails); }
+            LogLine("   nvstream: present wait: %u waits, %u encode polls, %u timeouts (50 ms)",
+                    s.present_wait.waits, s.present_wait.polls, s.present_wait.timeouts);
             LogLine("   nvstream: avg %llu B/frame (max %llu) -> %llu Mbps at the achieved rate; %u IDR avg %llu B, %u P avg %llu B; clock re-ensured %u time(s)",
                     static_cast<unsigned long long>(s_bytes / nd), static_cast<unsigned long long>(m_bytes),
                     static_cast<unsigned long long>(wall ? s_bytes * 8 * 1000 / wall : 0),

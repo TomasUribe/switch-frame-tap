@@ -230,6 +230,7 @@ namespace ams::mitm::applet {
     /* v0.7.14: one present into the records above - the game's queueBuffer
      * (applet_mitm_service.cpp) or the HOME menu's (applet_mitm_uisource.cpp) */
     void RecordPresent(s32 slot, bool have_fence, u32 fence_n, const u64 fence[4], u32 transform, const s32 crop[4]);
+    void WaitForPresent(u32 seen, u64 timeout_ns);
     /* true while the HOME menu / an applet is the stream's source: the
      * game's presents are not recorded, only noted (the session ends) */
     extern std::atomic<bool> g_ui_session_active;
