@@ -58,6 +58,8 @@
  *   ./raw-view --video-driver wayland       # force wayland (or x11) for this run
  *   ./raw-view --ui-debug      # log drag/focus/chrome hits to viewer.log (viewer.ini ui_debug=1)
  *   ./raw-view --app --report  # v0.7.24 (tests): Settings -> Report a problem once connected (4 s without)
+ *   ./raw-view --app --fullscreen --frame-trace timings.csv --pace-ab 45 --report
+ *     optional per-picture timings, off/on/on/off blocks, then normal play
  *   SwitchFrameTap.exe --install-driver DIR  # v0.7.24: what the USB driver button runs elevated (winusb.h)
  *   Fullscreen / maximized picture place:
  *     Alt+drag = pan (clamped in-window), Ctrl+wheel = zoom, Ctrl+click = reset.
@@ -1318,7 +1320,11 @@ static int read_exact(uint8_t *dst, size_t n, int ms)
  * nothing but read packets into this queue, so the cable is always drained;
  * the main thread decodes every packet and draws only the newest frame. */
 #define QN 8
-typedef struct { sft_hdr_t hdr; uint8_t *data; size_t cap; Uint64 t_hdr; } pkt_t;
+static const char *g_trace_path;
+static unsigned g_pace_block;
+static int g_start_fullscreen, g_report_after_ab;
+typedef struct { Uint64 audio, body; long underflows, resyncs; } wire_timing;
+typedef struct { sft_hdr_t hdr; uint8_t *data; size_t cap; Uint64 t_hdr; wire_timing timing; } pkt_t;
 static pkt_t g_q[QN];
 static int g_qh = 0, g_qn = 0, g_qmax = 0;
 static SDL_mutex *g_qm = NULL;
@@ -1425,7 +1431,7 @@ static int reader_main(void *arg)
      * waiting/paused menu is up. Over the network the console sends nothing
      * with no game on screen (status packets are USB-only today), so arming
      * on the HOME menu would reconnect every 5 s. */
-    Uint64 idle_since = 0;
+    Uint64 idle_since = 0, last_audio = 0;
     const Uint64 freq = SDL_GetPerformanceFrequency();
     while (!g_quit && !g_rd_stop && !g_lost) {
         key_send_pending();
@@ -1466,6 +1472,7 @@ static int reader_main(void *arg)
             if (read_exact(abuf, hdr.length, 5000) != (int)hdr.length) continue;
             if (hdr.flags & SFT_FLAG_REPORT) { report_packet(abuf, hdr.length, hdr.height == 1); continue; }   /* v0.7.24 */
             if (hdr.flags & SFT_FLAG_STATUS) { status_packet(abuf, hdr.length); continue; }
+            last_audio = t;
             audio_packet(abuf, hdr.length, hdr.width, hdr.height);
             rec_audio(abuf, hdr.length, hdr.width, hdr.height, t);
             continue;
@@ -1485,6 +1492,10 @@ static int reader_main(void *arg)
             p->data = d; p->cap = hdr.length;
         }
         if (read_exact(p->data, hdr.length, 5000) != (int)hdr.length) continue;
+        if (g_trace_path) {
+            p->timing = (wire_timing){last_audio, SDL_GetPerformanceCounter(), g_a_underruns, g_a_resyncs};
+            last_audio = 0;
+        }
         memset(p->data + hdr.length, 0, 64);
         p->hdr = hdr;
         p->t_hdr = t;
@@ -1521,7 +1532,7 @@ static void reader_stop(void)
 }
 
 /* the oldest queued packet, copied out (waits up to ms); *left = still queued */
-static int reader_pop(sft_hdr_t *hdr, uint8_t **payload, size_t *cap, Uint64 *t_hdr, int ms, int *left)
+static int reader_pop(sft_hdr_t *hdr, uint8_t **payload, size_t *cap, Uint64 *t_hdr, int ms, int *left, wire_timing *timing)
 {
     SDL_LockMutex(g_qm);
     if (g_qn == 0) SDL_CondWaitTimeout(g_q_get, g_qm, (Uint32)ms);
@@ -1539,6 +1550,7 @@ static int reader_pop(sft_hdr_t *hdr, uint8_t **payload, size_t *cap, Uint64 *t_
     }
     *hdr = p->hdr;
     *t_hdr = p->t_hdr;
+    if (timing) *timing = p->timing;
     g_qh = (g_qh + 1) % QN;
     g_qn--;
     *left = g_qn;
@@ -1676,7 +1688,7 @@ static int h264_decode(h264_t *d, uint8_t *buf, int len, int64_t pts)
 {
     d->pkt->data = buf;
     d->pkt->size = len;
-    d->pkt->pts = pts;   /* the console's frame number, to pair output with arrival */
+    d->pkt->pts = pts;   /* pair decoder output with its input packet */
     int rc = avcodec_send_packet(d->c, d->pkt);
     if (rc < 0 && rc != AVERROR(EAGAIN)) return rc;
     rc = avcodec_receive_frame(d->c, d->frm);
@@ -2958,16 +2970,19 @@ static int app_wait_device(libusb_context *ctx, SDL_Window *win, SDL_Renderer *r
  * of throwing a burst away. Statistics are per second, not since the start. */
 #define FQ (SFT_PACE_AHEAD + 2)
 typedef struct {
-    int64_t pts;
-    Uint64 rx, ready;
+    int64_t pts, token;
+    Uint64 rx, ready, decode;
+    wire_timing timing;
     double age_ms;
     uint32_t crop;
     uint8_t mid, key;
     float kb, decode_ms;
 } live_info;
+#include "frame_trace.h"
 static AVFrame *g_fq[FQ];
 static live_info g_info[FQ];          /* moves with the frame under g_fm */
 static int g_fh = 0, g_fn = 0;
+static long g_fifo_drops;             /* decoder evictions since last display pick, under g_fm */
 static SDL_mutex *g_fm = NULL;
 static SDL_cond *g_f_put = NULL;
 static volatile int g_dec_stop = 0;
@@ -3003,20 +3018,22 @@ static int decoder_main(void *arg)
     SDL_SetThreadPriority(SDL_THREAD_PRIORITY_HIGH);   /* perf: decode is on the critical path of every frame */
     uint8_t *payload = NULL; size_t cap = 0;
     uint32_t last_kind = 0; int have_kind = 0;
-    /* Frame-threaded decoders can return an earlier packet. Only the
-     * decoder accesses this table. Never look up PTS again after enqueue. */
+    /* A frame-threaded decoder can return the last picture of the previous
+     * stream after a sequence reset. Use a local token so the new stream
+     * cannot overwrite its metadata by reusing the same console number. */
+    int64_t token = 0;
     live_info pending[256] = {0};
     const Uint64 freq = SDL_GetPerformanceFrequency();
     while (!g_quit && !g_dec_stop) {
         sft_hdr_t hdr; Uint64 t_hdr = 0; int left = 0;
-        if (!reader_pop(&hdr, &payload, &cap, &t_hdr, 50, &left)) continue;
+        wire_timing timing;
+        if (!reader_pop(&hdr, &payload, &cap, &t_hdr, 50, &left, &timing)) continue;
         s_packets++;
         s_bytes += hdr.length;
         if (a->rec) { fwrite(&hdr, 1, sizeof(hdr), a->rec); fwrite(payload, 1, hdr.length, a->rec); }
         if (!(hdr.flags & SFT_FLAG_H264)) { s_undecoded++; continue; }   /* the old raw formats: file replay only */
         if (have_kind && hdr.kind > last_kind + 1) s_lost += hdr.kind - last_kind - 1;
         if (have_kind && hdr.kind < last_kind) {
-            memset(pending, 0, sizeof(pending));
             s_sessions++; fprintf(stderr, "\nnew stream session %ld (the console reattached)\n", (long)s_sessions);
         }
         last_kind = hdr.kind; have_kind = 1;
@@ -3035,11 +3052,11 @@ static int decoder_main(void *arg)
             }
         }
         const Uint64 d0 = SDL_GetPerformanceCounter();
-        const int got = h264_decode(a->dec, payload, (int)hdr.length, (int64_t)hdr.kind);
+        const int got = h264_decode(a->dec, payload, (int)hdr.length, ++token);
         const Uint64 ready = SDL_GetPerformanceCounter();
         const double dm = (double)(ready - d0) * 1000.0 / (double)freq;
-        pending[hdr.kind & 255] = (live_info){
-            .pts = hdr.kind, .rx = t_hdr,
+        pending[token & 255] = (live_info){
+            .pts = hdr.kind, .token = token, .rx = t_hdr, .decode = d0, .timing = timing,
             .age_ms = (hdr.stride != 0 && hdr.stride < 10000000u) ? hdr.stride / 1000.0 : -1.0,
             .crop = (hdr.flags & SFT_FLAG_CROP) ? hdr.block_h_log2 : 0,
             .mid = (hdr.flags & SFT_FLAG_CROP_MID) != 0, .key = (hdr.flags & SFT_FLAG_KEY) != 0,
@@ -3087,11 +3104,13 @@ static int decoder_main(void *arg)
             av_frame_unref(g_fq[g_fh]);
             g_fh = (g_fh + 1) % FQ;
             g_fn--;
+            g_fifo_drops++;
         }
         const int tail = (g_fh + g_fn) % FQ;
-        const int64_t pts = a->dec->frm->pts;
-        live_info info = pending[pts & 255];
-        if (info.pts != pts || !info.rx) info = (live_info){ .pts = pts, .rx = ready, .age_ms = -1.0 };
+        const int64_t output = a->dec->frm->pts;
+        live_info info = pending[output & 255];
+        if (info.token != output || !info.rx) info = (live_info){ .pts = -1, .rx = ready, .age_ms = -1.0 };
+        a->dec->frm->pts = info.pts;
         info.ready = ready;
         g_info[tail] = info;
         av_frame_move_ref(g_fq[tail], a->dec->frm);
@@ -3161,6 +3180,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
         fprintf(stderr, "renderer: %s%s\n", ri.name, (ri.flags & SDL_RENDERER_PRESENTVSYNC) ? ", vsync" : ", NO vsync");
     }
     g_fh = g_fn = 0;
+    g_fifo_drops = 0;
     g_view_intervals = (sft_view_intervals){0};
     for (int i = 0; i < FQ; i++) g_fq[i] = av_frame_alloc();
     if (!g_fm) { g_fm = SDL_CreateMutex(); g_f_put = SDL_CreateCond(); }
@@ -3180,6 +3200,13 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
     SDL_Texture *tex = NULL;
     AVFrame *show = av_frame_alloc();
     sft_pacing pacing = {0};
+    frame_trace trace = {0};
+    if (!trace_begin(&trace, g_trace_path, g_pace_block, SDL_GetPerformanceFrequency())) {
+        fprintf(stderr, "frame trace disabled, keeping saved pacing\n");
+        if (g_report_after_ab) { g_report_after_ab = 0; g_report_cli = 1; }
+    }
+    if (g_start_fullscreen && !(SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN_DESKTOP))
+        act_fullscreen(win);
     uint32_t W = 0, H = 0;
     int tex_nv12 = 0;
     const Uint64 freq = SDL_GetPerformanceFrequency();
@@ -3247,8 +3274,13 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             }
             goto stats;
         }
+        const Uint64 pick = trace.file ? SDL_GetPerformanceCounter() : 0;
+        const int smooth = trace_mode(&trace, pick, g_pacing);
+        skipped += g_fifo_drops;
+        w_skipped += g_fifo_drops;
+        g_fifo_drops = 0;
         /* Keep one free slot for the decoder even at the pacing limit. */
-        while (g_fn > (g_pacing ? SFT_PACE_AHEAD + 1 : 2)) {
+        while (g_fn > (smooth ? SFT_PACE_AHEAD + 1 : 2)) {
             av_frame_unref(g_fq[g_fh]);
             g_fh = (g_fh + 1) % FQ;
             g_fn--;
@@ -3258,6 +3290,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
         av_frame_move_ref(show, g_fq[g_fh]);
         g_fh = (g_fh + 1) % FQ;
         g_fn--;
+        const int depth = g_fn;
         /* v0.7.24 (#106 Okami HD at 30 fps looked like 24, #57 Mario Odyssey
          * stuttered only on the PC): a frame reaches the screen at the vsync
          * after it is decoded, and the console's time per frame varies (its
@@ -3265,7 +3298,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
          * stayed 1 refresh, others 3. With "Smooth pacing" each frame is
          * shown at its present time on the console (arrival - the console's
          * age of it) plus a bounded margin learned at decode time. */
-        if (g_pacing && info.age_ms >= 0) {
+        if (smooth && info.age_ms >= 0) {
             const double ms = 1000.0 / (double)freq;
             const unsigned wait = sft_pace_wait(&pacing, info.pts, info.rx * ms,
                 info.age_ms + (info.ready - info.rx) * ms,
@@ -3385,7 +3418,16 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             {
                 const double gap = t_prev_show ? (double)(now - t_prev_show) * 1000.0 / (double)freq : 0.0;
                 if (gap > w_gap) w_gap = gap;
-                sft_view_add(&g_view_intervals, info.pts, g_pacing, gap);
+                trace_frame(&trace, &info, smooth, W, H, pick, r0, now, depth, skipped);
+                if (trace.file && trace.phase == 5)
+                    trace_end(&trace);
+                if (!trace.file && g_report_after_ab) {
+                    /* Snapshot the last complete block before a return to
+                     * the saved preference resets its interval history. */
+                    g_report_after_ab = 0;
+                    report_start();
+                }
+                sft_view_add(&g_view_intervals, info.pts, smooth, gap);
                 hud_frame((float)gap, (l >= 0 && l < 5000) ? (float)l : 0.0f, (float)info.age_ms, info.kb, info.key, info.decode_ms);
             }
             t_prev_show = now;
@@ -3450,9 +3492,11 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
         }
     }
 
+    trace_end(&trace);
     reader_stop();
     g_dec_stop = 1;
     SDL_WaitThread(dth, NULL);
+    skipped += g_fifo_drops;
     rec_join();                               /* v0.5: finish and close a recording */
     const double secs = (double)(SDL_GetPerformanceCounter() - t_start) / (double)freq;
     fprintf(stderr, "\n%ld packets, %ld decoded, %ld shown, %ld skipped (latency cap), %ld not decoded, %ld lost, %.1f MB in %.0f s\n",
@@ -3647,6 +3691,17 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--app")) g_app = 1;
         else if (!strcmp(argv[i], "--paced")) g_paced = 1;
         else if (!strcmp(argv[i], "--smooth-pacing")) g_pacing = 1;
+        else if (!strcmp(argv[i], "--frame-trace") && i + 1 < argc) g_trace_path = argv[++i];
+        else if (!strcmp(argv[i], "--pace-ab") && i + 1 < argc) {
+            char *end;
+            const long seconds = strtol(argv[++i], &end, 10);
+            if (*end || seconds < 1 || seconds > 600) {
+                fprintf(stderr, "--pace-ab requires a block length of 1 to 600 seconds\n");
+                return 2;
+            }
+            g_pace_block = (unsigned)seconds;
+        }
+        else if (!strcmp(argv[i], "--fullscreen")) g_start_fullscreen = 1;
         else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) g_run_secs = atof(argv[++i]);
         else if (!strcmp(argv[i], "--shot") && i + 1 < argc) g_shot = argv[++i];
         else if (!strcmp(argv[i], "--stats") && i + 1 < argc) {
@@ -3681,6 +3736,21 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--video-driver") && i + 1 < argc) g_video_driver = argv[++i];
         else if (!strcmp(argv[i], "--check") || !strcmp(argv[i], "--doctor")) check = 1;
         else { fprintf(stderr, "unknown option %s (see the comment at the top of raw-view.c)\n", argv[i]); return 2; }
+    }
+    if (g_pace_block && !g_trace_path) {
+        fprintf(stderr, "--pace-ab requires --frame-trace FILE\n");
+        return 2;
+    }
+    if (g_trace_path && (!g_trace_path[0] || (file && !g_paced))) {
+        fprintf(stderr, "--frame-trace requires a new filename and live or --paced input\n");
+        return 2;
+    }
+#ifndef SFT_H264
+    if (g_trace_path) { fprintf(stderr, "--frame-trace requires H.264 support\n"); return 2; }
+#endif
+    if (g_pace_block && g_report_cli) {
+        g_report_after_ab = 1;
+        g_report_cli = 0;
     }
     if (scale < 1) scale = 1;
     if (g_lock_aspect_cli >= 0) g_lock_aspect = g_lock_aspect_cli;
@@ -3762,7 +3832,12 @@ int main(int argc, char **argv)
         SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
         /* prefs already loaded above for app mode (includes pad_* from viewer.ini) */
         pad_pick();                        /* v0.7.20: the controller the menu names */
-        if (!headless && !file) upd_init(argv);   /* v0.7.14: where this viewer is, and (update_check) the start-up check */
+        if (!headless && !file) {
+            const int check_at_start = g_upd_check;
+            if (g_trace_path) g_upd_check = 0;  /* skip the startup fetch during measurements */
+            upd_init(argv);
+            g_upd_check = check_at_start;
+        }
         if (g_lock_aspect_cli >= 0) g_lock_aspect = g_lock_aspect_cli;
         up_pick_renderer();
         if (g_chromeless_cli >= 0) g_chromeless = g_chromeless_cli;
@@ -3926,7 +4001,7 @@ int main(int argc, char **argv)
             memset(payload + hdr.length, 0, 64);
             if (g_mp4) t_hdr = t_synth;
             if (hdr.flags & SFT_FLAG_AUDIO) { rec_audio(payload, hdr.length, hdr.width, hdr.height, t_hdr); continue; }   /* v0.3: sound is the live pipeline's */
-        } else if (!reader_pop(&hdr, &payload, &cap, &t_hdr, g_app ? 50 : 200, &left)) {
+        } else if (!reader_pop(&hdr, &payload, &cap, &t_hdr, g_app ? 50 : 200, &left, NULL)) {
             continue;
         }
         packets++;
