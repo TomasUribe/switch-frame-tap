@@ -2956,7 +2956,7 @@ static int app_wait_device(libusb_context *ctx, SDL_Window *win, SDL_Renderer *r
  * the frames IN ORDER, one per display refresh (vsync). Only when more than
  * two are waiting does it drop the oldest - a two-frame latency cap instead
  * of throwing a burst away. Statistics are per second, not since the start. */
-#define FQ 6
+#define FQ (SFT_PACE_AHEAD + 2)
 typedef struct {
     int64_t pts;
     Uint64 rx, ready;
@@ -3247,8 +3247,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             }
             goto stats;
         }
-        /* Allow one extra burst frame when pacing. The decoder always
-         * has a free slot once this frame leaves the queue. */
+        /* Keep one free slot for the decoder even at the pacing limit. */
         while (g_fn > (g_pacing ? SFT_PACE_AHEAD + 1 : 2)) {
             av_frame_unref(g_fq[g_fh]);
             g_fh = (g_fh + 1) % FQ;
@@ -3265,8 +3264,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
          * copy, the encoder, USB), so at 30 fps on a 60 Hz screen some frames
          * stayed 1 refresh, others 3. With "Smooth pacing" each frame is
          * shown at its present time on the console (arrival - the console's
-         * age of it) plus a delay most frames make (the 95th percentile of
-         * the last ~2 s) - the game's own rhythm, a little later. */
+         * age of it) plus a bounded margin learned at decode time. */
         if (g_pacing && info.age_ms >= 0) {
             const double ms = 1000.0 / (double)freq;
             const unsigned wait = sft_pace_wait(&pacing, info.pts, info.rx * ms,

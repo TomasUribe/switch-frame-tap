@@ -6,9 +6,9 @@
 #include <stdint.h>
 #include <string.h>
 
-/* Four display refreshes at 60 Hz, or two frames from a 30 fps game.
- * Both caps are ceilings. A steady stream adds no deliberate wait. */
-enum { SFT_PACE_WINDOW = 128, SFT_PACE_AHEAD = 4, SFT_PACE_LIMIT_MS = 67 };
+/* Bound the optional buffer by both elapsed time and decoded successors.
+ * A steady stream adds no deliberate wait. */
+enum { SFT_PACE_WINDOW = 128, SFT_PACE_AHEAD = 5, SFT_PACE_LIMIT_MS = 80 };
 typedef struct {
     double history[SFT_PACE_WINDOW], sorted[SFT_PACE_WINDOW];
     int n, next;
@@ -68,9 +68,11 @@ static inline unsigned sft_pace_wait(sft_pacing *p, int64_t pts, double rx,
         sft_pace_reset(p);
     p->last_pts = pts;
     p->last_rx = rx;
-    const double target = sft_pace_add(p, ready_age);
-    /* A cluster of stalls can dominate p95 for two seconds. Bound its
-     * margin over the typical decode age as well as any single wait. */
+    const double p95 = sft_pace_add(p, ready_age);
+    /* Start conservatively. Once there are enough samples to ignore
+     * two isolated stalls, cover recurring bursts up to the 98th percentile.
+     * Bound the margin over the median as well as any single wait. */
+    const double target = p->n >= 100 ? p->sorted[p->n * 98 / 100] : p95;
     const double limit = p->sorted[p->n / 2] + SFT_PACE_LIMIT_MS;
     const double wait = (target < limit ? target : limit) - current_age;
     if (queued >= SFT_PACE_AHEAD || wait <= 1) return 0;

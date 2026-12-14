@@ -60,14 +60,19 @@ int main(int argc, char **argv)
     }
     assert(sft_pace_wait(&p, 128, 2048, 5, 8, 0) == 3);  /* 3 ms already queued */
     assert(sft_pace_wait(&p, 129, 2064, 5, 5, 1) == 6); /* small burst */
-    assert(!sft_pace_wait(&p, 130, 2070, 5, 5, 4));     /* pressure */
+    assert(!sft_pace_wait(&p, 130, 2070, 5, 5, SFT_PACE_AHEAD));  /* pressure */
     assert(!sft_pace_wait(&p, 0, 2080, 5, 5, 0) && p.n == 1);
     assert(!sft_pace_wait(&p, 1, 2100, 200, 200, 0));
     assert(sft_pace_wait(&p, 2, 2116, 8, 8, 0) == SFT_PACE_LIMIT_MS);
-    assert(sft_pace_wait(&p, 3, 2116, 8, 65, 0) == 10); /* cap relative to median */
+    assert(sft_pace_wait(&p, 3, 2116, 8, 65, 0) == 23); /* cap relative to median */
     assert(!sft_pace_wait(&p, 3, 2616, 4, 4, 0) && p.n == 1);
     assert(!sft_pace_wait(&p, 4, 2632, 850, 850, 0) && p.n == 0);
     assert(!sft_pace_wait(&p, 5, 2648, -1, 0, 0) && p.n == 0);
+    for (int i = 0; i < 128; ++i) assert(!sft_pace_wait(&p, i, i * 16, 10, 10, 0));
+    for (int i = 128; i < 130; ++i) assert(!sft_pace_wait(&p, i, i * 16, 60, 60, 0));
+    assert(!sft_pace_wait(&p, 130, 2080, 10, 10, 0));  /* two isolated delays */
+    assert(!sft_pace_wait(&p, 131, 2096, 60, 60, 0));
+    assert(sft_pace_wait(&p, 132, 2112, 10, 10, 0) == 50);  /* recurring burst */
     sft_view_intervals v = {0};
     sft_view_add(&v, 1, 1, 0);
     for (int i = 2; i <= 96; i++) sft_view_add(&v, i, 1, 16.66667);
