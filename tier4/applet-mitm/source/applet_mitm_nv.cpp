@@ -1425,10 +1425,18 @@ namespace ams::mitm::applet {
             /* Prefill with a poison pattern rather than zero. "All zero" cannot
              * distinguish "engine wrote zeros" from "engine never touched our
              * memory"; surviving 0xAB proves the latter outright. */
-            if (!g_vic_quiet && c.out_is_dst_buf) { std::memset(g_vic_dst_buf, 0xAB, DstSize); }
-            armDCacheFlush(g_vic_dst_buf, DstSize);
-            armDCacheFlush(g_vic_cfg_buf, VicCfgSize);
-            armDCacheFlush(g_vic_cmd_buf, VicCmdSize);
+            /* The stream writes straight into the NVENC arena. The 64 KiB
+             * diagnostic destination is unrelated to that job. Keep both
+             * cache operations for jobs which actually use it. */
+            if (c.out_is_dst_buf) {
+                if (!g_vic_quiet) { std::memset(g_vic_dst_buf, 0xAB, DstSize); }
+                armDCacheFlush(g_vic_dst_buf, DstSize);
+            }
+            /* Same lengths as SET_CONTROL_PARAMS and the submission below.
+             * libnx flushes every intersecting cache line, including the tail. */
+            static_assert(sizeof(*cfg) <= VicCfgSize);
+            armDCacheFlush(cfg, sizeof(*cfg));
+            armDCacheFlush(w, words * sizeof(*w));
             const u64 job_t0 = armTicksToNs(armGetSystemTick());
 
             const u32 nr = 0u;   /* relocs are inert on Horizon - always inline the addresses */
@@ -1457,12 +1465,14 @@ namespace ams::mitm::applet {
 
             /* Read the cmdbuf back: nvservices patches reloc targets in place,
              * so these words now hold the addresses the engine would be given. */
-            armDCacheFlush(g_vic_cmd_buf, VicCmdSize);
-            if (!g_vic_quiet) LogLine("   [%s] resolved addrs: cfg=0x%08x dst=0x%08x src=0x%08x (<<8: 0x%x 0x%x 0x%x)",
+            if (!g_vic_quiet) {
+                armDCacheFlush(w, words * sizeof(*w));
+                LogLine("   [%s] resolved addrs: cfg=0x%08x dst=0x%08x src=0x%08x (<<8: 0x%x 0x%x 0x%x)",
                     stage, w[CfgAddrWord + rw], w[DstAddrWord + rw],
                     (job == VicJob::Fill) ? 0u : w[SrcAddrWord + rw],
                     w[CfgAddrWord + rw] << 8, w[DstAddrWord + rw] << 8,
                     (job == VicJob::Fill) ? 0u : (w[SrcAddrWord + rw] << 8));
+            }
 
             bool completed = false;
             const u32 cfd = CtrlFd();       /* opened once, never closed per job */
@@ -1536,7 +1546,7 @@ namespace ams::mitm::applet {
             /* The VIC wrote through the device side; our cache still holds the
              * zeros we just stored. Without this invalidate the read-back is
              * guaranteed to look empty no matter what the engine did. */
-            armDCacheFlush(g_vic_dst_buf, DstSize);
+            if (c.out_is_dst_buf) { armDCacheFlush(g_vic_dst_buf, DstSize); }
             if (g_vic_quiet) { return completed; }
             if (!c.out_is_dst_buf) {
                 LogLine("   [%s] output went to a caller-owned buffer at %#x - the caller checks and saves it", stage, c.dst_addr);
@@ -6226,7 +6236,7 @@ namespace ams::mitm::applet {
             }
             m(0x300, 0x100);                          /* EXECUTE                   */
             n = AppendIncrSyncpt(w, n, x.esyncpt, true);
-            armDCacheFlush(w, 0x1000);
+            armDCacheFlush(w, n * sizeof(*w));
 
             alignas(8) u8 sb[16 + 12 + 20 + 4] = {};
             u32 off = 0;
