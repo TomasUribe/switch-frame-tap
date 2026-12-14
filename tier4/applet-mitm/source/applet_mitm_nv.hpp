@@ -149,6 +149,7 @@ namespace ams::mitm::applet {
      * thread may run on an idle core 0-2 when core 3 is busy, instead of only
      * on core 3 at the lowest priority of the system's threads there */
     extern bool g_stream_any_core;
+    extern bool g_present_events;    /* experimental, off without present-events.txt */
     extern bool g_stream_inplace;   /* v0.7.25: the VIC reads the game's buffers in place (off: stream-copy.txt) */
     extern bool g_nv1080_armed;   /* M90: 1080p encoder probe (frame 0, GOP, timed) */
     extern u32  g_nv1080_n;

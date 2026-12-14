@@ -56,6 +56,7 @@
 #include "applet_mitm_slotmatch.hpp"
 #include "applet_mitm_idlework.hpp"
 #include "present_wait.hpp"
+#include "present_notify.hpp"
 #include "stream_delays.hpp"
 #include "frame_pin.hpp"
 #include "encode_poll.hpp"
@@ -124,6 +125,7 @@ namespace ams::mitm::applet {
      * detach_on_home=0 (arm "nodethome") to keep showing the suspended game. */
     constinit std::atomic<bool> g_detach_on_home{true};
     constinit bool g_stream_any_core = false;
+    constinit bool g_present_events = false;
     constinit bool g_stream_inplace = true;
     /* Present stall is a probe only (loads pause queueBuffer too). Confirm with
      * HOME button / Album / applet, else free after this fallback (v0.7.16: 5 s). */
@@ -580,10 +582,10 @@ namespace ams::mitm::applet {
             if (!g_vic_quiet) { LogMark(s); }
         }
 
-        ::Result NvIoctl(u32 fd, u32 request, void *argp, size_t argsz, u32 *out_err) {
+        ::Result NvIoctl(u32 fd, u32 request, void *argp, size_t argsz, u32 *out_err, ::Service *session = std::addressof(g_nv_srv)) {
             const struct { u32 fd; u32 request; } in = { fd, request };
             u32 error = 0;
-            const ::Result rc = serviceDispatchInOut(std::addressof(g_nv_srv), 1, in, error,
+            const ::Result rc = serviceDispatchInOut(session, 1, in, error,
                 .buffer_attrs = {
                     SfBufferAttr_HipcAutoSelect | SfBufferAttr_In,
                     SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out,
@@ -633,6 +635,59 @@ namespace ams::mitm::applet {
             u32 e = 0;
             serviceDispatchInOut(std::addressof(g_nv_srv), 2, in, e);
         }
+
+        /* Use libnx's nvFenceWait protocol on this module's existing nvdrv
+         * service. libnx's global nv service would require its own transfer
+         * memory. Keep the event on a private ctrl fd and use the session
+         * clone for EventWaitAsync / EventSignal, as in libnx services/nv.c.
+         * An unsupported operation simply leaves the polling path in use. */
+        struct PresentEvent {
+            static constexpr u32 EventId = 0x10000000;  /* private fd, slot zero */
+            ::Service clone{};
+            ::Event event{};
+            u32 fd = ~0u;
+            bool registered = false;
+
+            bool Open() {
+                u32 e = 0, ctrl = 0;
+                if (R_FAILED(serviceCloneEx(std::addressof(g_nv_srv), 1, std::addressof(clone)))) { return false; }
+                if (R_FAILED(NvOpen("/dev/nvhost-ctrl", std::addressof(ctrl), std::addressof(e))) || e) { return false; }
+                fd = ctrl;
+                u32 slot = 0;
+                if (R_FAILED(NvIoctl(fd, MakeIowr(0, 0x1f, 4), std::addressof(slot), 4, std::addressof(e))) || e) { return false; }
+                registered = true;
+                const struct { u32 ctrl_fd; u32 id; } in = { fd, EventId };
+                ::Handle handle = INVALID_HANDLE;
+                const ::Result rc = serviceDispatchInOut(std::addressof(g_nv_srv), 4, in, e,
+                    .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = std::addressof(handle));
+                if (R_FAILED(rc) || handle == INVALID_HANDLE) { return false; }
+                eventLoadRemote(std::addressof(event), handle, true);
+                return e == 0;
+            }
+            bool Wait(u32 id, u32 value, u32 us) {
+                struct { u32 syncpt; u32 threshold; u32 timeout; u32 slot; } request = { id, value, us, 0 };
+                u32 e = 0;
+                if (R_FAILED(NvIoctl(fd, MakeIowr(0, 0x1e, sizeof(request)), std::addressof(request),
+                                     sizeof(request), std::addressof(e), std::addressof(clone)))) { return false; }
+                if (!e) { return true; }    /* already reached */
+                if (e != 5) { return false; }   /* nvdrv Timeout means the event was armed */
+                if (R_SUCCEEDED(eventWait(std::addressof(event), static_cast<u64>(us) * 1000))) { return true; }
+                u32 cancel = EventId;
+                static_cast<void>(NvIoctl(fd, MakeIowr(0, 0x1c, 4), std::addressof(cancel), 4,
+                                          std::addressof(e), std::addressof(clone)));
+                return false;
+            }
+            void Close() {
+                if (eventActive(std::addressof(event))) { eventClose(std::addressof(event)); }
+                if (registered) {
+                    u32 e = 0, slot = 0;
+                    static_cast<void>(NvIoctl(fd, MakeIowr(0, 0x20, 4), std::addressof(slot), 4, std::addressof(e)));
+                    registered = false;
+                }
+                if (fd != ~0u) { NvClose(fd); fd = ~0u; }
+                if (serviceIsActive(std::addressof(clone))) { serviceClose(std::addressof(clone)); }
+            }
+        };
 
         /* Pin one nvmap handle into the channel and get its device physical
          * address. Each call is breadcrumbed by the caller so that if this ever
@@ -6627,6 +6682,8 @@ namespace ams::mitm::applet {
             u32 reread = 0;            /* v0.7.1: reads thrown away - the slot may have been reused mid-read */
             u64 fence_wait_sum = 0, fence_wait_max = 0;
             u64 capture_sleep_max = 0;   /* longest actual 250 us sleep in this capture */
+            PresentNotify notify{};
+            PresentEvent present_event{};
             size_t arena_base = NvfArenaBase;
             u32 arena_size = NvfArenaSize;
             const NvfLayout *lay = nullptr;    /* M90: nullptr = 720p */
@@ -7264,13 +7321,18 @@ namespace ams::mitm::applet {
                     const u64 f = fence[k];
                     const u32 id = static_cast<u32>(f >> 32), want = static_cast<u32>(f);
                     if (id == 0xFFFFFFFFu || id >= 192) { continue; }   /* an unused entry */
+                    bool tried = false;
                     for (;;) {
                         struct { u32 id; u32 value; } r = { id, 0 };
                         u32 e = 0;
+                        ++notify.polls;
                         if (R_FAILED(NvIoctl(cfd, NvHostIocCtrlSyncptRead, std::addressof(r), sizeof(r), std::addressof(e))) || e != 0) { break; }
                         if (static_cast<s32>(r.value - want) >= 0) { break; }
-                        if (armTicksToNs(armGetSystemTick()) - t0 > FenceTimeoutNs) { timed_out = true; break; }
+                        const u64 elapsed = armTicksToNs(armGetSystemTick()) - t0;
+                        if (elapsed >= FenceTimeoutNs) { timed_out = true; break; }
                         if (idle_work.Poll()) { continue; }
+                        if (notify.Try(tried, idle_work.fn != nullptr, FenceTimeoutNs - elapsed,
+                                       [&](u32 us) { return present_event.Wait(id, want, us); })) { continue; }
                         const u64 sleep_start = armGetSystemTick();
                         os::SleepThread(TimeSpan::FromMicroSeconds(250));
                         const u64 slept = armTicksToNs(armGetSystemTick() - sleep_start);
@@ -8485,6 +8547,12 @@ namespace ams::mitm::applet {
             ON_SCOPE_EXIT { ClockWatchStop(); };
             NvfSession s;
             if (geo != nullptr && !s.SetGeometry(*geo, "nvstream")) { VicStage("ns:geometry"); return StreamEnd::Failed; }
+            const bool try_events = live && !g_uvc_mode && g_present_events;
+            ON_SCOPE_EXIT { if (try_events) { s.present_event.Close(); } };
+            if (try_events) {
+                s.notify.enabled = s.present_event.Open();
+                LogLine("   nvstream: present events %s", s.notify.enabled ? "ready" : "unavailable, using polling");
+            }
             if (geo != nullptr) { s.PrepareSlots(dbg, slot_base, "nvstream"); }
             /* M93: the first frame decides the size. A 1280x720 picture in the
              * corner of the 1920x1080 surface (handheld) streams at 720p; full
@@ -8730,6 +8798,9 @@ namespace ams::mitm::applet {
                             delays.encode_late, delays.transfer_late, audio_seq, batched);
                     log_spike("worst", delays.worst);
                     if (delays.worst.frame != delays.latest.frame) { log_spike("latest", delays.latest); }
+                    LogLine("   nvstream notify start_ms=%llu requested=%u active=%u polls=%u attempts=%u fallback=%u",
+                            static_cast<unsigned long long>(loop_t0 / 1000000), try_events ? 1u : 0u,
+                            s.notify.enabled ? 1u : 0u, s.notify.polls, s.notify.attempts, s.notify.fallback);
                 }
             };
             auto snapshot = [&](const char *phase) {

@@ -1253,6 +1253,8 @@ namespace ams {
              * 2026-12-03: MK8 and the HOME menu, every frame, relaunches fine);
              * an empty config/switch-frame-tap/stream-copy.txt copies them as before */
             mitm::applet::g_stream_inplace = R_FAILED(fs::GetEntryType(std::addressof(t), "sdmc:/config/switch-frame-tap/stream-copy.txt"));
+            mitm::applet::g_present_events = R_SUCCEEDED(fs::GetEntryType(std::addressof(t),
+                "sdmc:/config/switch-frame-tap/present-events.txt")) && t == fs::DirectoryEntryType_File;
             mitm::applet::LogLine("frames: %s", mitm::applet::g_stream_inplace ? "read in place by the VIC (stream-copy.txt copies them instead)"
                                                                                : "copied (stream-copy.txt)");
         }
