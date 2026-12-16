@@ -50,6 +50,8 @@ run "present wait: wake, pending encode, blocking send and deadline" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/present_wait_test.cpp -o $tmp/present_wait_test && $tmp/present_wait_test"
 run "HOME taps, layer selection and overlays on a paused game" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/home_transition_test.cpp -o $tmp/home_transition_test && $tmp/home_transition_test"
+run "overlay orientation for Ultrahand, quick settings and volume on flipped games" \
+    bash -c "g++ -O2 -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/overlay_transform_test.cpp -o $tmp/overlay_transform_test && $tmp/overlay_transform_test"
 run "in-place capture: handle lifetime, slot isolation, zero base and retries" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/frame_pin_test.cpp -o $tmp/frame_pin_test && $tmp/frame_pin_test"
 run "NVENC readiness: late status, fence ordering, driver errors and timeout" \

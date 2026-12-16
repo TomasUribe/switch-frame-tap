@@ -266,6 +266,11 @@ namespace ams::mitm::applet {
 
     void ClearHomeTap() { g_home_button_tick.store(0, std::memory_order_relaxed); }
 
+    bool HomeTapDue() {
+        const u64 tick = g_home_button_tick.load(std::memory_order_relaxed);
+        return tick && ProbeUnderGame(armTicksToNs(armGetSystemTick() - tick) / UINT64_C(1000000));
+    }
+
     bool HomeButtonRecent(u32 within_ms) {
         const u64 t = g_home_button_tick.load(std::memory_order_relaxed);
         if (t == 0 || within_ms == 0) { return false; }

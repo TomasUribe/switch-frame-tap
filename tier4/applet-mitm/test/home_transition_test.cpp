@@ -4,6 +4,16 @@
 using namespace ams::mitm::applet;
 
 int main() {
+    static_assert(!ProbeUnderGame(119) && ProbeUnderGame(120) && !ProbeUnderGame(1201));
+    // Continuous background game presents, a second tap, resume via A,
+    // a stopped game and an Album activation respectively.
+    static_assert(!UiShouldYield(true, false, 16, 16, false));
+    static_assert(UiShouldYield(true, true, 16, 16, false));
+    static_assert(UiShouldYield(true, false, 1200, 16, false));
+    static_assert(!UiShouldYield(true, false, 1400, 600, false));
+    static_assert(UiShouldYield(true, false, 16, 16, true));
+    static_assert(UiShouldYield(false, false, 16, 16, false));
+
     HomeGesture home;
     assert(!home.Update(false, 0));
     assert(!home.Update(true, 25'000'000));

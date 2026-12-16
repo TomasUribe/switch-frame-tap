@@ -18,6 +18,20 @@ namespace ams::mitm::applet {
         }
     };
 
+    // A game can still queue the same picture at 60 Hz under HOME.
+    // Allow the app time to suspend before probing on the tap alone.
+    constexpr bool ProbeUnderGame(uint64_t tap_age_ms) {
+        return tap_age_ms >= 120 && tap_age_ms <= HomeGesture::RecentMs;
+    }
+
+    // Only a validated UI session over a still-presenting game gives the
+    // menu priority. Return on another tap or when the menu stops drawing
+    // while the game continues to present. An applet takeover always wins.
+    constexpr bool UiShouldYield(bool background, bool tapped, uint64_t menu_age_ms,
+                                 uint64_t game_age_ms, bool applet) {
+        return !background || applet || (game_age_ms < 200 && (tapped || menu_age_ms >= 1200));
+    }
+
     // A static game can have a live panel on top. Only suppress the
     // unconfirmed stall fallback, never a tap or an applet memory request.
     constexpr bool HomeStallFallback(uint64_t age_ms, uint32_t limit_ms, bool panel) {

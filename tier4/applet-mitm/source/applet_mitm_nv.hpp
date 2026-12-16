@@ -242,6 +242,7 @@ namespace ams::mitm::applet {
      * game's presents are not recorded, only noted (the session ends) */
     extern std::atomic<bool> g_ui_session_active;
     extern std::atomic<bool> g_game_presented_in_ui;
+    extern std::atomic<bool> g_album_presented_in_ui;
 
     /* M97: the overlay's view of live mode (sftap service). g_stream_enabled
      * is the overlay's switch: off, live mode ends any session, detaches from

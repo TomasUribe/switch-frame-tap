@@ -124,6 +124,7 @@ namespace ams::mitm::applet {
      * or v0.7.14's HOME-menu feeder) ------------------------------------- */
     constinit std::atomic<bool> g_ui_session_active{false};
     constinit std::atomic<bool> g_game_presented_in_ui{false};
+    constinit std::atomic<bool> g_album_presented_in_ui{false};
 
     /* v0.7.16: a crop in the middle of the game's surface (2 px either way), w << 16 | h; 0: not */
     static u32 CenteredCrop(const s32 crop[4]) {
@@ -386,6 +387,7 @@ namespace ams::mitm::applet {
             if (album) { g_applet_target_pid.store(ci.process_id.value, std::memory_order_relaxed); }
             else if (ci.process_id.value == g_app_pid.load(std::memory_order_relaxed)) { g_app_present_tick.store(armGetSystemTick(), std::memory_order_relaxed); }
             if (g_ui_session_active.load(std::memory_order_relaxed)) {
+                if (album) { g_album_presented_in_ui.store(true, std::memory_order_relaxed); }
                 g_game_presented_in_ui.store(true, std::memory_order_relaxed);
             } else {
                 g_present_pid.store(ci.process_id.value, std::memory_order_relaxed);

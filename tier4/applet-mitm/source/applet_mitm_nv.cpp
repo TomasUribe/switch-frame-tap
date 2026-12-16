@@ -57,6 +57,7 @@
 #include "applet_mitm_idlework.hpp"
 #include "present_wait.hpp"
 #include "home_transition.hpp"
+#include "overlay_transform.hpp"
 #include "present_notify.hpp"
 #include "stream_delays.hpp"
 #include "frame_pin.hpp"
@@ -1249,7 +1250,7 @@ namespace ams::mitm::applet {
         u32 OverlaySlotsFor(const OutDesc &out, u32 vx, u32 vy, u32 vw, u32 vh, BlendSlot *ov, bool &panel) {
             if (vw == 0 || vh == 0 || vx + vw > out.w || vy + vh > out.h) { vx = vy = 0; vw = out.w; vh = out.h; }
             OverlayPlane p[MaxOverlaySlots];
-            const u32 n = OverlayPlanes(p, MaxOverlaySlots, panel);
+            const u32 n = OverlayPlanes(p, MaxOverlaySlots, panel, g_strip_flip);
             for (u32 i = 0; i < n; ++i) {
                 BlendSlot &b = ov[i];
                 b = {};
@@ -1260,6 +1261,8 @@ namespace ams::mitm::applet {
                 b.dst_t = vy + p[i].y * vh / 720;
                 b.dst_r = (r > vx + vw ? vx + vw : r) - 1;
                 b.dst_b = (bt > vy + vh ? vy + vh : bt) - 1;
+                if (g_strip_flip & 1) { overlay::MirrorRect(b.dst_l, b.dst_r, out.w); }
+                if (g_strip_flip & 2) { overlay::MirrorRect(b.dst_t, b.dst_b, out.h); }
                 b.k1 = 1023;
             }
             return n;
@@ -3638,7 +3641,28 @@ namespace ams::mitm::applet {
 
         /* v0.7.14: the HOME menu or an applet, read out of vi (applet_mitm_uisource.hpp).
          * false: nothing was streamed (no shared buffer, no memory, no attach) */
-        bool RunUiSession(u32 vfd, u32 nvmap_fd, u32 cmd_handle, u32 syncpt, u32 cfg_addr, u32 &sessions) {
+        // Only the capture worker reads or writes this during a UI session.
+        constinit bool g_ui_over_game = false;
+
+        bool UiGameReturned() {
+            if (!g_ui_session_active.load(std::memory_order_relaxed) ||
+                !g_game_presented_in_ui.load(std::memory_order_relaxed)) { return false; }
+            if (!g_ui_over_game) { return true; }
+            const u64 menu = g_queue_tick.load(std::memory_order_relaxed);
+            const u64 game = g_app_present_tick.load(std::memory_order_relaxed);
+            const u64 now = armGetSystemTick();
+            return UiShouldYield(true, HomeTapDue(), armTicksToNs(now - menu) / UINT64_C(1000000),
+                                 armTicksToNs(now - game) / UINT64_C(1000000),
+                                 g_album_presented_in_ui.load(std::memory_order_relaxed));
+        }
+
+        bool TapOverGame() {
+            return g_ui_stream_armed && g_session_surface == std::addressof(g_game_surface) &&
+                   HomeTapDue() && !SwitchUOpen() && !WebAppletOpen();
+        }
+
+        bool RunUiSession(u32 vfd, u32 nvmap_fd, u32 cmd_handle, u32 syncpt, u32 cfg_addr, u32 &sessions,
+                          bool background = false) {
             /* v0.7.16: not while a web applet is open - Super Mario 3D
              * All-Stars runs its games with OfflineWeb open; pressing "-"
              * moved its menu onto a layer of its own, this session followed
@@ -3718,6 +3742,7 @@ namespace ams::mitm::applet {
             LogLine("   live[%u]: the HOME menu / applets - attached to vi (pid %llu), held %llu us, %u attach events", sessions,
                     static_cast<unsigned long long>(vpid), static_cast<unsigned long long>(held_us), nev);
             g_game_presented_in_ui.store(false, std::memory_order_relaxed);
+            g_album_presented_in_ui.store(false, std::memory_order_relaxed);
             g_session_surface = std::addressof(g_game_surface);   /* ug's generation is the game's */
             g_ui_session_active.store(true, std::memory_order_relaxed);
             StreamEnd end = StreamEnd::Failed;
@@ -3731,11 +3756,15 @@ namespace ams::mitm::applet {
                 return false;
             }
             if (ui_started) {
+                g_ui_over_game = background;
+                ClearHomeTap();
+                if (background) { LogLine("   live-ui: verified HOME over an application still presenting"); }
                 g_reconfig_request.store(false, std::memory_order_relaxed);
                 end = g_uvc_raw ? TryUvcRawStream(dbg, base, vfd, nvmap_fd, cmd_handle, syncpt, cfg_addr, std::addressof(ug))
                                 : TryNvencStream(dbg, base, vfd, nvmap_fd, cmd_handle, syncpt, cfg_addr, true, std::addressof(ug));
             }
             UiSourceStop();
+            g_ui_over_game = false;
             // The tap that resumed a game must not detach it again during
             // the first loading pause after leaving the menu.
             if (g_game_presented_in_ui.load(std::memory_order_relaxed)) { ClearHomeTap(); }
@@ -3966,6 +3995,16 @@ namespace ams::mitm::applet {
                     if (!said_wait_game) { LogLine("   live: %016llx is excluded - not attaching", static_cast<unsigned long long>(g_app_tid.load())); VicStage("live:excluded"); said_wait_game = true; }
                     CaptureRelease("live");
                     os::SleepThread(TimeSpan::FromMilliSeconds(500));
+                    continue;
+                }
+                // A fresh short tap warrants one bounded VI check even if
+                // the game kept queueing buffers throughout the 200 ms check.
+                if (presenting && have_app && !applet_target && pid.value != skip_pid &&
+                    g_ui_stream_armed && g_detach_on_home && HomeButtonRecent(HomeGesture::RecentMs) &&
+                    !SwitchUOpen() && !WebAppletOpen()) {
+                    const bool ran = RunUiSession(vfd, nvmap_fd, cmd_handle, syncpt, cfg_addr, sessions, true);
+                    ClearHomeTap();
+                    if (!ran) { LogLine("   live-ui: no live HOME over the game - resuming game capture"); }
                     continue;
                 }
                 if (!have_target || pid.value == skip_pid || !presenting) {
@@ -7937,8 +7976,7 @@ namespace ams::mitm::applet {
                 CropCentered(g_strip_src, g_strip_out);             /* v0.7.16 */
                 CropOffset(g_strip_src);                            /* v0.7.20 */
                 g_strip_flip = present_flip;
-                /* v0.7.14: the overlays showing now, over the game (not on a
-                 * flipped present: the output flip would mirror them) */
+                // Extra slots are counter-flipped by the overlay worker.
                 BlendSlot ov[MaxOverlaySlots];
                 u32 vx = 0, vy = 0, vw = g_strip_out.w, vh = g_strip_out.h;
                 if (dyn_out != 0) {
@@ -7948,7 +7986,7 @@ namespace ams::mitm::applet {
                     if (dyn_center) { vx = ((g_strip_out.w - vw) / 2) & ~1u; vy = ((g_strip_out.h - vh) / 2) & ~1u; }   /* as the viewer's frame_crop */
                 }
                 bool panel = false;
-                g_ovl_nslots = present_flip == 0 ? OverlaySlotsFor(g_strip_out, vx, vy, vw, vh, ov, panel) : 0;
+                g_ovl_nslots = OverlaySlotsFor(g_strip_out, vx, vy, vw, vh, ov, panel);
                 blended = g_ovl_nslots != 0;
                 if (blended) { ++blended_frames; }
                 panel_hold.Update(panel);
@@ -8444,7 +8482,7 @@ namespace ams::mitm::applet {
                 if (!g_stream_enabled.load(std::memory_order_relaxed)) { why = "turned off from the overlay"; end = StreamEnd::Disabled; break; }
                 if (g_reconfig_request.exchange(false, std::memory_order_relaxed)) { why = "new settings from the manager app"; end = StreamEnd::Reconfigure; break; }
                 if (g_app_excluded.load(std::memory_order_relaxed)) { why = "this app was excluded"; end = StreamEnd::Disabled; break; }
-                if (g_ui_session_active.load(std::memory_order_relaxed) && g_game_presented_in_ui.load(std::memory_order_relaxed)) { why = "a game is on screen"; end = StreamEnd::GameGone; break; }   /* v0.7.14 */
+                if (UiGameReturned()) { why = "a game is on screen"; end = StreamEnd::GameGone; break; }   /* v0.7.14 */
                 if (g_detach_on_home && !g_ui_session_active.load(std::memory_order_relaxed)) {
                     const u64 qt = g_queue_tick.load(std::memory_order_relaxed);
                     if (qt != 0) {
@@ -8452,7 +8490,9 @@ namespace ams::mitm::applet {
                         const char *home_why = nullptr;
                         /* v0.7.17: 0.5 s with a web applet's menu over the game */
                         const bool web_fast = age_ms >= 500 && WebMenuUp();
-                        if (web_fast || HomeDetachShouldFire(age_ms, g_home_detach_ms, g_home_fallback_ms, std::addressof(home_why), s.panel_hold.Active())) {
+                        if (web_fast || HomeDetachShouldFire(age_ms, g_home_detach_ms, g_home_fallback_ms, std::addressof(home_why), s.panel_hold.Active()) ||
+                            (age_ms < 50 && TapOverGame())) {
+                            if (!web_fast && !home_why) { home_why = "HOME button"; }
                             why = "HOME / game stopped presenting";
                             if (web_fast && home_why == nullptr) { home_why = "web menu over game"; }
                             LogLine("home: detach (%s) after present stall %llu ms (probe %u, fallback %u)",
@@ -9117,7 +9157,7 @@ namespace ams::mitm::applet {
                  * pause queueBuffer. Detach when HOME button / Album / applet
                  * confirms, or after home_fallback_ms (5 s, same as v0.7.16). */
                 /* v0.7.14: streaming the HOME menu and a game comes to the front */
-                if (live && g_ui_session_active.load(std::memory_order_relaxed) && g_game_presented_in_ui.load(std::memory_order_relaxed)) {
+                if (live && UiGameReturned()) {
                     why = "a game is on screen"; end = StreamEnd::GameGone; break;
                 }
                 if (live && g_detach_on_home && !g_ui_session_active.load(std::memory_order_relaxed)) {
@@ -9127,7 +9167,9 @@ namespace ams::mitm::applet {
                         const char *home_why = nullptr;
                         /* v0.7.17: 0.5 s with a web applet's menu over the game */
                         const bool web_fast = age_ms >= 500 && WebMenuUp();
-                        if (web_fast || HomeDetachShouldFire(age_ms, g_home_detach_ms, g_home_fallback_ms, std::addressof(home_why), s.panel_hold.Active())) {
+                        if (web_fast || HomeDetachShouldFire(age_ms, g_home_detach_ms, g_home_fallback_ms, std::addressof(home_why), s.panel_hold.Active()) ||
+                            (age_ms < 50 && TapOverGame())) {
+                            if (!web_fast && !home_why) { home_why = "HOME button"; }
                             why = "HOME / game stopped presenting";
                             if (web_fast && home_why == nullptr) { home_why = "web menu over game"; }
                             LogLine("home: detach (%s) after present stall %llu ms (probe %u, fallback %u)",

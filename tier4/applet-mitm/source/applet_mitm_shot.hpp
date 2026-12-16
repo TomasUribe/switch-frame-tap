@@ -34,6 +34,7 @@ namespace ams::mitm::applet {
      * from the last short release; false if never / too old. Read-only hid shm only. */
     bool HomeButtonRecent(u32 within_ms);
     void ClearHomeTap();
+    bool HomeTapDue();
 
     /* a fresh (< 3 s old) request, consumed; stale ones are dropped */
     bool TakeShotRequest();
