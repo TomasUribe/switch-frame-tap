@@ -56,6 +56,7 @@
 #include "applet_mitm_slotmatch.hpp"
 #include "applet_mitm_idlework.hpp"
 #include "present_wait.hpp"
+#include "home_transition.hpp"
 #include "present_notify.hpp"
 #include "stream_delays.hpp"
 #include "frame_pin.hpp"
@@ -1245,10 +1246,10 @@ namespace ams::mitm::applet {
          * of its 1920x1080 surface and the viewer shows only that; Ultrahand,
          * placed over the whole surface, came out zoomed 1.5x with its left
          * half outside the picture. */
-        u32 OverlaySlotsFor(const OutDesc &out, u32 vx, u32 vy, u32 vw, u32 vh, BlendSlot *ov) {
+        u32 OverlaySlotsFor(const OutDesc &out, u32 vx, u32 vy, u32 vw, u32 vh, BlendSlot *ov, bool &panel) {
             if (vw == 0 || vh == 0 || vx + vw > out.w || vy + vh > out.h) { vx = vy = 0; vw = out.w; vh = out.h; }
             OverlayPlane p[MaxOverlaySlots];
-            const u32 n = OverlayPlanes(p, MaxOverlaySlots);
+            const u32 n = OverlayPlanes(p, MaxOverlaySlots, panel);
             for (u32 i = 0; i < n; ++i) {
                 BlendSlot &b = ov[i];
                 b = {};
@@ -3735,6 +3736,9 @@ namespace ams::mitm::applet {
                                 : TryNvencStream(dbg, base, vfd, nvmap_fd, cmd_handle, syncpt, cfg_addr, true, std::addressof(ug));
             }
             UiSourceStop();
+            // The tap that resumed a game must not detach it again during
+            // the first loading pause after leaving the menu.
+            if (g_game_presented_in_ui.load(std::memory_order_relaxed)) { ClearHomeTap(); }
             g_ui_session_active.store(false, std::memory_order_relaxed);
             DebugPumpStop();
             DbgDetach(dbg);
@@ -3970,11 +3974,19 @@ namespace ams::mitm::applet {
                      * nothing of the HOME menu drew: not again for a second */
                     static u64 s_ui_look_ns = 0;
                     const u64 look_now = armTicksToNs(armGetSystemTick());
-                    const bool look = !have_app || !UiSourceIdle() || look_now - s_ui_look_ns >= UINT64_C(1000000000);
+                    const bool tapped = have_app && g_ui_stream_armed && HomeButtonRecent(HomeGesture::RecentMs);
+                    const bool look = tapped || !have_app || !UiSourceIdle() || look_now - s_ui_look_ns >= UINT64_C(1000000000);
                     if (g_ui_stream_armed && look) {
                         s_ui_look_ns = look_now;
                         if (RunUiSession(vfd, nvmap_fd, cmd_handle, syncpt, cfg_addr, sessions)) {
                             said_wait_game = false;
+                            continue;
+                        }
+                        // A tap may precede the first menu present. Retry through the
+                        // normal 200 ms game check, without the 5 s memory hold.
+                        if (tapped && UiSourceIdle() && !g_applet_needs_memory.load(std::memory_order_relaxed) &&
+                            !WebMenuUp() && !SwitchUMenuClosed() && applet_pid == 0) {
+                            LogLine("   live: HOME tap before menu was ready - retrying");
                             continue;
                         }
                         /* home_menu on but UI could not start: free now on confirm
@@ -4174,7 +4186,11 @@ namespace ams::mitm::applet {
                 /* v0.7.14: with the HOME menu streaming, its session follows a
                  * game's at once - the 1 s pause was most of the 1.35 s the
                  * viewer stood still when a game was quit (ovl3d) */
-                else if (end == StreamEnd::GameGone && g_ui_stream_armed) { os::SleepThread(TimeSpan::FromMilliSeconds(300)); }
+                else if (end == StreamEnd::GameGone && g_ui_stream_armed) {
+                    // The next pass also watches the game for 200 ms. Catch
+                    // HOME while it is still animating after a confirmed tap.
+                    os::SleepThread(TimeSpan::FromMilliSeconds(HomeButtonRecent(HomeGesture::RecentMs) ? 50 : 300));
+                }
                 else if (end != StreamEnd::Reconfigure && end != StreamEnd::Disabled && end != StreamEnd::Regrow) { os::SleepThread(TimeSpan::FromSeconds(1)); }
                 else if (end == StreamEnd::Reconfigure && g_size_restart_gen != ~0u && g_size_restart_gen == g_game_surface.generation) {
                     /* v0.7.24 (#114, #98): only the picture size changed, in the
@@ -6679,6 +6695,9 @@ namespace ams::mitm::applet {
             bool corner = false;       /* handheld: read and convert the 1280x720 corner 1:1 */
             u32 seen = 0;              /* g_queue_count at the last capture */
             u64 present_tick = 0;      /* M85: g_queue_tick of the present the last capture took */
+            PanelHold panel_hold;
+            bool blended = false;
+            u32 blended_frames = 0;
             u32 present_flip = 0;      /* v0.4.1: its transform: bit 0 flip H, bit 1 flip V */
             /* M88: waits on the present's acquire fence before reading */
             u32 fence_waits = 0, fence_timeouts = 0, fence_unknown = 0;
@@ -7928,7 +7947,11 @@ namespace ams::mitm::applet {
                     vh = dyn_out & 0xFFFF;
                     if (dyn_center) { vx = ((g_strip_out.w - vw) / 2) & ~1u; vy = ((g_strip_out.h - vh) / 2) & ~1u; }   /* as the viewer's frame_crop */
                 }
-                g_ovl_nslots = present_flip == 0 ? OverlaySlotsFor(g_strip_out, vx, vy, vw, vh, ov) : 0;
+                bool panel = false;
+                g_ovl_nslots = present_flip == 0 ? OverlaySlotsFor(g_strip_out, vx, vy, vw, vh, ov, panel) : 0;
+                blended = g_ovl_nslots != 0;
+                if (blended) { ++blended_frames; }
+                panel_hold.Update(panel);
                 g_ovl_slots = g_ovl_nslots != 0 ? ov : nullptr;
                 ON_SCOPE_EXIT { g_strip_flip = 0; g_ovl_slots = nullptr; g_ovl_nslots = 0; };
                 JobCtx vc{ vfd, cmd_handle, vsyncpt, cfg_addr, arena_vic + (cur != 0 ? cur : Lay().off_cur), slot_vic, 0, 0, 0, 0, SelfSrc };
@@ -8429,7 +8452,7 @@ namespace ams::mitm::applet {
                         const char *home_why = nullptr;
                         /* v0.7.17: 0.5 s with a web applet's menu over the game */
                         const bool web_fast = age_ms >= 500 && WebMenuUp();
-                        if (web_fast || HomeDetachShouldFire(age_ms, g_home_detach_ms, g_home_fallback_ms, std::addressof(home_why))) {
+                        if (web_fast || HomeDetachShouldFire(age_ms, g_home_detach_ms, g_home_fallback_ms, std::addressof(home_why), s.panel_hold.Active())) {
                             why = "HOME / game stopped presenting";
                             if (web_fast && home_why == nullptr) { home_why = "web menu over game"; }
                             LogLine("home: detach (%s) after present stall %llu ms (probe %u, fallback %u)",
@@ -8821,17 +8844,22 @@ namespace ams::mitm::applet {
                 }
             };
             auto snapshot = [&](const char *phase) {
+                LogLine("   nvstream %s: HOME enabled %u, detach %u, UI session %u, overlays %u, flip %u, blended frames %u, Tesla presents since boot %u",
+                        phase, static_cast<u32>(g_ui_stream_armed), static_cast<u32>(g_detach_on_home),
+                        static_cast<u32>(g_ui_session_active.load(std::memory_order_relaxed)), static_cast<u32>(OverlaysArmed()),
+                        s.present_flip, s.blended_frames, g_tesla_presents.load(std::memory_order_relaxed));
                 if (!timing) { return; }
                 log_intervals(phase, PresentTiming(false), armTicksToNs(armGetSystemTick()) - loop_t0,
                               g_queue_count.load(std::memory_order_relaxed) - q0);
             };
+            CompositeClock composite;
             /* One encode "in flight": submitted, not yet collected. Collecting
              * it waits for NVENC, then sends the frame exactly as before. */
             struct InFlight {
                 bool active; u32 i; u32 pic; u32 fence; u64 t_submit; bool is_idr; u32 pos;
                 u64 present_ns, rn, vic_ns, t0, t1, flush_ns;
                 u32 crop = 0; bool center = false;
-                u64 fence_ns = 0, sleep_ns = 0;
+                u64 fence_ns = 0, sleep_ns = 0, viewer_ns = 0;
             };
             u64 w_read = 0, w_flush = 0, w_vic = 0, w_enc = 0, w_fence0 = 0;
             u64 w_u_wait = 0, w_u_audio = 0, w_u_hdr = 0, w_u_post = 0;   /* v0.7.21: where the USB time of a frame goes */
@@ -8998,7 +9026,9 @@ namespace ams::mitm::applet {
                 h.flags = static_cast<u16>((payload == video ? 2u : SFT_FLAG_AV) | (f.is_idr ? 4 : 0) |
                                          (f.crop != 0 ? 32 : 0) | (f.crop != 0 && f.center ? 64 : 0) | VPadHdrFlag());
                 h.width = L.w; h.height = L.h;
-                h.stride = static_cast<u32>(age / 1000);               /* M85: console-side age, us */
+                // The wire age describes this composite, even if the game stopped
+                // drawing. The diagnostic counters above still measure the game.
+                h.stride = f.viewer_ns && t5 > f.viewer_ns ? static_cast<u32>((t5 - f.viewer_ns) / 1000) : 0;
                 h.length = payload;
                 h.block_h_log2 = f.crop;      /* v0.7.16: with bit 5, the part of the picture to show (w << 16 | h, from the top left) */
                 h.kind = f.i;                 /* frame number */
@@ -9097,7 +9127,7 @@ namespace ams::mitm::applet {
                         const char *home_why = nullptr;
                         /* v0.7.17: 0.5 s with a web applet's menu over the game */
                         const bool web_fast = age_ms >= 500 && WebMenuUp();
-                        if (web_fast || HomeDetachShouldFire(age_ms, g_home_detach_ms, g_home_fallback_ms, std::addressof(home_why))) {
+                        if (web_fast || HomeDetachShouldFire(age_ms, g_home_detach_ms, g_home_fallback_ms, std::addressof(home_why), s.panel_hold.Active())) {
                             why = "HOME / game stopped presenting";
                             if (web_fast && home_why == nullptr) { home_why = "web menu over game"; }
                             LogLine("home: detach (%s) after present stall %llu ms (probe %u, fallback %u)",
@@ -9297,7 +9327,8 @@ namespace ams::mitm::applet {
                     j.me_out = mes[pos & 1];
                 }
                 fl = InFlight{ true, i, pic++, 0, 0, pos == 0, pos, present_ns, rn, t2 - t1, t0, t1, s.last_flush_ns,
-                               s.dyn_out, s.dyn_center, s.fence_wait_sum - fence_before, s.capture_sleep_max };
+                               s.dyn_out, s.dyn_center, s.fence_wait_sum - fence_before, s.capture_sleep_max,
+                               composite.ForViewer(present_ns, t1, s.blended) };
                 if (NvfSubmit(s.x, fl.pic, j, std::addressof(fl.fence), std::addressof(fl.t_submit)) != 0) {
                     fl.active = false; why = "NVENC submit rejected"; end = StreamEnd::Failed; break;
                 }

@@ -48,6 +48,6 @@ namespace ams::mitm::applet {
         u32 dw, dh;                      /* and how big it is there (w, h unless it was copied smaller) */
     };
     /* the overlays showing now, bottom first (0..max) */
-    u32 OverlayPlanes(OverlayPlane *out, u32 max);
+    u32 OverlayPlanes(OverlayPlane *out, u32 max, bool &panel);
 
 }

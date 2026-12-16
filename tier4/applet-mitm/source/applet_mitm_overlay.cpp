@@ -715,6 +715,10 @@ namespace ams::mitm::applet {
                         return;
                     }
                 }
+                // An invisible Tesla surface can keep presenting after close.
+                // Don't publish an empty plane or let it suppress HOME detection.
+                g_tesla_pub.store(0, std::memory_order_release);
+                return;
             } else { g_tesla_empty = 0; }
             const u32 pub = g_tesla_pub.load(std::memory_order_relaxed);
             if (!mode_changed && (pub & 2) && h == g_tesla_hash) { return; }
@@ -868,7 +872,8 @@ namespace ams::mitm::applet {
         g_fs_active.store(false, std::memory_order_relaxed);
     }
 
-    u32 OverlayPlanes(OverlayPlane *out, u32 max) {
+    u32 OverlayPlanes(OverlayPlane *out, u32 max, bool &panel) {
+        panel = false;
         if (!g_calibrated.load(std::memory_order_relaxed) || !g_area_up.load(std::memory_order_acquire)) { return 0; }
         const u32 dev = g_area_dev.load(std::memory_order_relaxed);
         if (dev == 0) { return 0; }
@@ -890,6 +895,7 @@ namespace ams::mitm::applet {
             static bool said = false;
             if (!said) { said = true; LogLine("overlays: Tesla is in the stream (first frame)"); }
         }
+        panel = n != 0;  // the transient volume bar alone must not hold a game session
         const u32 bp = g_bar_pub.load(std::memory_order_acquire);
         if (n < max && (bp & 2) && AgoNs(g_bar_change_tick.load(std::memory_order_relaxed)) < BarHoldNs) {
             out[n++] = { dev + static_cast<u32>(OffBar[bp & 1]), BarW, BarH, vic::PIXFMT_A8R8G8B8, 0, 0, BarW, BarH };

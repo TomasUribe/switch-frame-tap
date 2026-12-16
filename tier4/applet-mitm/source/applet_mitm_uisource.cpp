@@ -1,4 +1,6 @@
 #include "applet_mitm_uisource.hpp"
+#include "applet_mitm_shot.hpp"
+#include "home_transition.hpp"
 #include "applet_mitm_featmem.hpp"
 #include <cstdio>
 #include <cstring>
@@ -255,6 +257,7 @@ namespace ams::mitm::applet {
 
     bool UiSourceStart(::ams::svc::Handle dbg, u64 pid, u64 base) {
         AMS_UNUSED(pid);
+        g_ui_idle = false;
         if (g_work == nullptr) {
             static_assert(alignof(Work) <= os::MemoryPageSize);
             void *mem = FeatureMemory(sizeof(Work), "home menu: the present scan");
@@ -266,35 +269,37 @@ namespace ams::mitm::applet {
         g_fed = g_switches = g_rescans = 0;
         FindRegions();
         const u64 t0 = NowNs();
+        // Scan preserves the follower during a running session only. A new
+        // session can use another message address (or reuse it for a new layer).
+        g_active = -1;
         Scan();
-        /* the live one: its fence moves within a few frames */
-        os::SleepThread(TimeSpan::FromMilliSeconds(60));
-        for (u32 k = 0; k < g_nmsgs; ++k) {
-            Msg m;
-            if (ReadMsg(k, std::addressof(m)) && m.fence_value != g_work->msgs[k].fence_value) {
-                m.va = g_work->msgs[k].va;
-                m.changed_ns = NowNs();
-                g_work->msgs[k] = m;
-                if (g_active < 0) { g_active = static_cast<s32>(k); }
-            }
-        }
-        /* v0.7.16: is it really drawing? A game's loading pause ends its
-         * session too (Duke Nukem: ~5 s) - the layer found then moved once
-         * and never again, and its old picture was all the viewer got in
-         * place of the loading screen. The HOME menu, there for real, draws
-         * frame after frame: two more moves within 160 ms. */
-        g_ui_idle = false;
-        if (g_active >= 0) {
-            u32 moves = 0;
-            u32 fv = g_work->msgs[g_active].fence_value;
-            for (u32 i = 0; i < 8 && moves < 2; ++i) {
-                os::SleepThread(TimeSpan::FromMilliSeconds(20));
+        const bool tapped = HomeButtonRecent(HomeGesture::RecentMs);
+        HomeLayers<MaxMsgs> layers;
+        // Same 60 + 160 ms budget as before. Observe all candidates so that
+        // one late present cannot hide a continuously updating HOME menu.
+        for (u32 round = 0; round < 9 && g_nmsgs; ++round) {
+            os::SleepThread(TimeSpan::FromMilliSeconds(round == 0 ? 60 : 20));
+            for (u32 k = 0; k < g_nmsgs; ++k) {
                 Msg m;
-                if (ReadMsg(static_cast<u32>(g_active), std::addressof(m)) && m.fence_value != fv) { fv = m.fence_value; ++moves; }
+                if (!ReadMsg(k, std::addressof(m))) { continue; }
+                Msg &prev = g_work->msgs[k];
+                const bool same = m.layer == prev.layer && m.fence_id == prev.fence_id;
+                const bool moved = m.fence_value != prev.fence_value;
+                layers.Observe(k, same, moved);
+                if (same && !moved) { continue; }
+                m.va = prev.va;
+                m.changed_ns = same ? NowNs() : 0;
+                prev = m;  // seed the stream with the newest validated slot
             }
-            if (moves < 2) { g_ui_idle = true; }
-        } else {
-            g_ui_idle = true;
+            if (layers.Select(g_nmsgs, false)) { break; }
+        }
+        // A load pause still needs sustained activity (v0.7.16). On a
+        // confirmed tap a menu may settle after a single fresh update.
+        g_ui_idle = !layers.Select(g_nmsgs, tapped);
+        g_active = layers.best;
+        if (tapped) {
+            LogLine("   ui: HOME tap, %u candidates, best moved %u times", g_nmsgs,
+                    g_active < 0 ? 0u : static_cast<u32>(layers.moves[g_active]));
         }
         if (g_ui_idle) {
             static u32 said = 0;

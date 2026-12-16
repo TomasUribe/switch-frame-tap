@@ -4,6 +4,7 @@
 #include "applet_mitm_log.hpp"
 #include <cstdio>
 #include "shot_buttons.hpp"
+#include "home_transition.hpp"
 
 namespace ams::mitm::applet {
 
@@ -17,7 +18,7 @@ namespace ams::mitm::applet {
     namespace {
 
         constinit std::atomic<u64> g_shot_request_tick{0};
-        /* arm tick of the last HOME-button rising edge (0 = none this boot) */
+        /* arm tick of the last short HOME release (0 = none this boot) */
         constinit std::atomic<u64> g_home_button_tick{0};
 
         constexpr const char ShotDir[] = "sdmc:/switch/switch-frame-tap/screenshots";
@@ -69,7 +70,9 @@ namespace ams::mitm::applet {
             bool said_live = false, said_dead = false;
             u64 t0 = 0;
 
-            bool PressedEdge() {
+            HomeGesture gesture;
+
+            bool ReleasedTap() {
                 const auto *shm = static_cast<const HidSharedMemory *>(hidGetSharedmemAddr());
                 if (shm == nullptr) { return false; }
                 const HidHomeButtonLifo &lifo = shm->home_button.lifo;
@@ -86,9 +89,10 @@ namespace ams::mitm::applet {
                     LogLine("homebtn: HOME shm never changed in 60 s - detach will use Album/fallback only");
                 }
                 const bool held = st.buttons != 0;
-                const bool edge = held && last_buttons == 0;
+                if (!st.sampling_number) { return false; }
+                if (held && !gesture.down) { g_home_button_tick.store(0, std::memory_order_relaxed); }
                 last_buttons = st.buttons;
-                return edge;
+                return gesture.Update(held, armTicksToNs(armGetSystemTick()));
             }
         };
 
@@ -109,7 +113,7 @@ namespace ams::mitm::applet {
                      * gated to screenshots (same as upstream). */
                     SmUse sm_hid;
                     const ::Result rh = hidInitialize();
-                    LogLine("input: hid up (read-only) rc=0x%x - HOME watch always on (shm only, 100 ms poll when shot off)", rh);
+                    LogLine("input: hid up (read-only) rc=0x%x - HOME watch always on (shm only, 25 ms poll)", rh);
                     if (R_FAILED(rh)) {
                         hid_failed = true;
                         LogLine("input: no hid - HOME-button detach confirm unavailable this boot");
@@ -120,9 +124,9 @@ namespace ams::mitm::applet {
                 }
                 const bool shot_on = g_shot_enabled.load(std::memory_order_relaxed);
                 if (ready) {
-                    if (home.PressedEdge()) {
+                    if (home.ReleasedTap()) {
                         g_home_button_tick.store(armGetSystemTick(), std::memory_order_relaxed);
-                        LogLine("homebtn: HOME pressed");
+                        LogLine("homebtn: short HOME tap released");
                     }
                     if (shot_on) {
                         /* Filename timestamps only - not needed for HOME confirm. */
@@ -146,10 +150,8 @@ namespace ams::mitm::applet {
                         prev = false;
                     }
                 }
-                /* HOME-only: 100 ms is enough for a button edge (confirm window
-                 * is seconds). Screenshots keep 25 ms so combos stay snappy.
-                 * Core 3 is shared with the display-IPC thread. */
-                os::SleepThread(TimeSpan::FromMilliSeconds(shot_on ? 25 : 100));
+                /* A short tap can start and end within a 100 ms poll. */
+                os::SleepThread(TimeSpan::FromMilliSeconds(ready ? 25 : 100));
             }
         }
 
@@ -261,6 +263,8 @@ namespace ams::mitm::applet {
         os::StartThread(std::addressof(g_input_thread));
         NoteThread(std::addressof(g_input_thread));
     }
+
+    void ClearHomeTap() { g_home_button_tick.store(0, std::memory_order_relaxed); }
 
     bool HomeButtonRecent(u32 within_ms) {
         const u64 t = g_home_button_tick.load(std::memory_order_relaxed);
