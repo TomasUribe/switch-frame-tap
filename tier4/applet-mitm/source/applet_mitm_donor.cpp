@@ -3,6 +3,7 @@
 #include "applet_mitm_sm.hpp"
 #include "applet_mitm_log.hpp"
 #include "applet_mitm_shot.hpp"
+#include "home_transition.hpp"
 #include "applet_mitm_service.hpp"
 #include "applet_mitm_nv.hpp"
 #include "applet_mitm_uisource.hpp"
@@ -641,13 +642,13 @@ namespace ams::mitm::applet {
         return true;
     }
 
-    bool HomeDetachShouldFire(u64 stall_age_ms, u32 probe_ms, u32 fallback_ms, const char **out_reason) {
+    bool HomeDetachShouldFire(u64 stall_age_ms, u32 probe_ms, u32 fallback_ms, const char **out_reason, bool panel) {
         if (probe_ms < 50) { probe_ms = 50; }
         if (fallback_ms < probe_ms) { fallback_ms = probe_ms; }
 
         /* Explicit HOME button (hid shm) - snappy path. Need a tiny present
          * gap so we do not tear down mid-frame; loads never press HOME. */
-        if (HomeButtonRecent(3000) && stall_age_ms >= 50) {
+        if (stall_age_ms >= 50 && HomeButtonRecent(HomeGesture::RecentMs)) {
             if (out_reason != nullptr) { *out_reason = "HOME button"; }
             return true;
         }
@@ -702,7 +703,7 @@ namespace ams::mitm::applet {
             return true;
         }
         /* Stock HOME with no Album yet / HOME shm dead: wait out load gaps */
-        if (stall_age_ms >= fallback_ms) {
+        if (HomeStallFallback(stall_age_ms, fallback_ms, panel)) {
             if (out_reason != nullptr) { *out_reason = "present stall fallback"; }
             return true;
         }

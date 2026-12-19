@@ -29,6 +29,7 @@
  * request = _NV_IOWR(0, 0x01, sizeof) -> 0xC0??0001 with ?? = total size.
  */
 #include "applet_mitm_nv.hpp"
+#include "sft_batch.h"
 #include "slot_candidates.hpp"
 #include "applet_mitm_sm.hpp"
 #include "applet_mitm_log.hpp"
@@ -54,6 +55,13 @@
 #include "applet_mitm_net.hpp"
 #include "applet_mitm_slotmatch.hpp"
 #include "applet_mitm_idlework.hpp"
+#include "present_wait.hpp"
+#include "home_transition.hpp"
+#include "overlay_transform.hpp"
+#include "present_notify.hpp"
+#include "stream_delays.hpp"
+#include "frame_pin.hpp"
+#include "encode_poll.hpp"
 #include "applet_mitm_gop.hpp"
 #include "applet_mitm_ovlprobe.hpp"
 #include "applet_mitm_overlay.hpp"
@@ -119,6 +127,7 @@ namespace ams::mitm::applet {
      * detach_on_home=0 (arm "nodethome") to keep showing the suspended game. */
     constinit std::atomic<bool> g_detach_on_home{true};
     constinit bool g_stream_any_core = false;
+    constinit bool g_present_events = false;
     constinit bool g_stream_inplace = true;
     /* Present stall is a probe only (loads pause queueBuffer too). Confirm with
      * HOME button / Album / applet, else free after this fallback (v0.7.16: 5 s). */
@@ -575,10 +584,10 @@ namespace ams::mitm::applet {
             if (!g_vic_quiet) { LogMark(s); }
         }
 
-        ::Result NvIoctl(u32 fd, u32 request, void *argp, size_t argsz, u32 *out_err) {
+        ::Result NvIoctl(u32 fd, u32 request, void *argp, size_t argsz, u32 *out_err, ::Service *session = std::addressof(g_nv_srv)) {
             const struct { u32 fd; u32 request; } in = { fd, request };
             u32 error = 0;
-            const ::Result rc = serviceDispatchInOut(std::addressof(g_nv_srv), 1, in, error,
+            const ::Result rc = serviceDispatchInOut(session, 1, in, error,
                 .buffer_attrs = {
                     SfBufferAttr_HipcAutoSelect | SfBufferAttr_In,
                     SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out,
@@ -629,6 +638,59 @@ namespace ams::mitm::applet {
             serviceDispatchInOut(std::addressof(g_nv_srv), 2, in, e);
         }
 
+        /* Use libnx's nvFenceWait protocol on this module's existing nvdrv
+         * service. libnx's global nv service would require its own transfer
+         * memory. Keep the event on a private ctrl fd and use the session
+         * clone for EventWaitAsync / EventSignal, as in libnx services/nv.c.
+         * An unsupported operation simply leaves the polling path in use. */
+        struct PresentEvent {
+            static constexpr u32 EventId = 0x10000000;  /* private fd, slot zero */
+            ::Service clone{};
+            ::Event event{};
+            u32 fd = ~0u;
+            bool registered = false;
+
+            bool Open() {
+                u32 e = 0, ctrl = 0;
+                if (R_FAILED(serviceCloneEx(std::addressof(g_nv_srv), 1, std::addressof(clone)))) { return false; }
+                if (R_FAILED(NvOpen("/dev/nvhost-ctrl", std::addressof(ctrl), std::addressof(e))) || e) { return false; }
+                fd = ctrl;
+                u32 slot = 0;
+                if (R_FAILED(NvIoctl(fd, MakeIowr(0, 0x1f, 4), std::addressof(slot), 4, std::addressof(e))) || e) { return false; }
+                registered = true;
+                const struct { u32 ctrl_fd; u32 id; } in = { fd, EventId };
+                ::Handle handle = INVALID_HANDLE;
+                const ::Result rc = serviceDispatchInOut(std::addressof(g_nv_srv), 4, in, e,
+                    .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = std::addressof(handle));
+                if (R_FAILED(rc) || handle == INVALID_HANDLE) { return false; }
+                eventLoadRemote(std::addressof(event), handle, true);
+                return e == 0;
+            }
+            bool Wait(u32 id, u32 value, u32 us) {
+                struct { u32 syncpt; u32 threshold; u32 timeout; u32 slot; } request = { id, value, us, 0 };
+                u32 e = 0;
+                if (R_FAILED(NvIoctl(fd, MakeIowr(0, 0x1e, sizeof(request)), std::addressof(request),
+                                     sizeof(request), std::addressof(e), std::addressof(clone)))) { return false; }
+                if (!e) { return true; }    /* already reached */
+                if (e != 5) { return false; }   /* nvdrv Timeout means the event was armed */
+                if (R_SUCCEEDED(eventWait(std::addressof(event), static_cast<u64>(us) * 1000))) { return true; }
+                u32 cancel = EventId;
+                static_cast<void>(NvIoctl(fd, MakeIowr(0, 0x1c, 4), std::addressof(cancel), 4,
+                                          std::addressof(e), std::addressof(clone)));
+                return false;
+            }
+            void Close() {
+                if (eventActive(std::addressof(event))) { eventClose(std::addressof(event)); }
+                if (registered) {
+                    u32 e = 0, slot = 0;
+                    static_cast<void>(NvIoctl(fd, MakeIowr(0, 0x20, 4), std::addressof(slot), 4, std::addressof(e)));
+                    registered = false;
+                }
+                if (fd != ~0u) { NvClose(fd); fd = ~0u; }
+                if (serviceIsActive(std::addressof(clone))) { serviceClose(std::addressof(clone)); }
+            }
+        };
+
         /* Pin one nvmap handle into the channel and get its device physical
          * address. Each call is breadcrumbed by the caller so that if this ever
          * takes nvservices down again we know exactly which handle did it. */
@@ -644,7 +706,9 @@ namespace ams::mitm::applet {
         constinit u32 g_guard_nvmap_fd = 0;
         constinit u32 g_guard_next = 0x9000;      /* 0x9000..0xF000: the gap between cmd and dst */
 
-        bool MapCmdBuffer(u32 chan_fd, u32 handle, u32 *out_addr, const char *what, u8 is_compr = 0, u32 req = 0);
+        enum class MapBase { Standalone, WithSlotOffset };
+        bool MapCmdBuffer(u32 chan_fd, u32 handle, u32 *out_addr, const char *what,
+                          u8 is_compr = 0, u32 req = 0, MapBase usage = MapBase::Standalone);
 
         bool AbsorbDeviceZero(u32 chan_fd, u32 req) {
             if (g_guard_nvmap_fd == 0 || g_vic_heap == 0 || g_guard_next >= 0x10000) { return false; }
@@ -660,7 +724,7 @@ namespace ams::mitm::applet {
             return R_SUCCEEDED(rc) && nverr == 0 && a.phys_addr_out == 0;
         }
 
-        bool MapCmdBuffer(u32 chan_fd, u32 handle, u32 *out_addr, const char *what, u8 is_compr, u32 req) {
+        bool MapCmdBuffer(u32 chan_fd, u32 handle, u32 *out_addr, const char *what, u8 is_compr, u32 req, MapBase usage) {
             MapCmdBufArgs a = {};
             a.num_handles  = 1;
             a.is_compr     = is_compr;
@@ -674,7 +738,9 @@ namespace ams::mitm::applet {
                         what != nullptr ? what : "in place", handle, is_compr, req, rc, nverr, a.phys_addr_out);
             }
             if (R_FAILED(rc) || nverr != 0) { return false; }
-            if (a.phys_addr_out == 0 && AbsorbDeviceZero(chan_fd, req)) {
+            /* As in upstream 105d00b (#57), a borrowed game object may live at
+             * zero. Check each slot's final address instead of moving it. */
+            if (a.phys_addr_out == 0 && usage == MapBase::Standalone && AbsorbDeviceZero(chan_fd, req)) {
                 /* ours was at 0: move it off */
                 MapCmdBufArgs u = {};
                 u.num_handles  = 1;
@@ -1181,10 +1247,10 @@ namespace ams::mitm::applet {
          * of its 1920x1080 surface and the viewer shows only that; Ultrahand,
          * placed over the whole surface, came out zoomed 1.5x with its left
          * half outside the picture. */
-        u32 OverlaySlotsFor(const OutDesc &out, u32 vx, u32 vy, u32 vw, u32 vh, BlendSlot *ov) {
+        u32 OverlaySlotsFor(const OutDesc &out, u32 vx, u32 vy, u32 vw, u32 vh, BlendSlot *ov, bool &panel) {
             if (vw == 0 || vh == 0 || vx + vw > out.w || vy + vh > out.h) { vx = vy = 0; vw = out.w; vh = out.h; }
             OverlayPlane p[MaxOverlaySlots];
-            const u32 n = OverlayPlanes(p, MaxOverlaySlots);
+            const u32 n = OverlayPlanes(p, MaxOverlaySlots, panel, g_strip_flip);
             for (u32 i = 0; i < n; ++i) {
                 BlendSlot &b = ov[i];
                 b = {};
@@ -1195,6 +1261,8 @@ namespace ams::mitm::applet {
                 b.dst_t = vy + p[i].y * vh / 720;
                 b.dst_r = (r > vx + vw ? vx + vw : r) - 1;
                 b.dst_b = (bt > vy + vh ? vy + vh : bt) - 1;
+                if (g_strip_flip & 1) { overlay::MirrorRect(b.dst_l, b.dst_r, out.w); }
+                if (g_strip_flip & 2) { overlay::MirrorRect(b.dst_t, b.dst_b, out.h); }
                 b.k1 = 1023;
             }
             return n;
@@ -1421,10 +1489,18 @@ namespace ams::mitm::applet {
             /* Prefill with a poison pattern rather than zero. "All zero" cannot
              * distinguish "engine wrote zeros" from "engine never touched our
              * memory"; surviving 0xAB proves the latter outright. */
-            if (!g_vic_quiet && c.out_is_dst_buf) { std::memset(g_vic_dst_buf, 0xAB, DstSize); }
-            armDCacheFlush(g_vic_dst_buf, DstSize);
-            armDCacheFlush(g_vic_cfg_buf, VicCfgSize);
-            armDCacheFlush(g_vic_cmd_buf, VicCmdSize);
+            /* The stream writes straight into the NVENC arena. The 64 KiB
+             * diagnostic destination is unrelated to that job. Keep both
+             * cache operations for jobs which actually use it. */
+            if (c.out_is_dst_buf) {
+                if (!g_vic_quiet) { std::memset(g_vic_dst_buf, 0xAB, DstSize); }
+                armDCacheFlush(g_vic_dst_buf, DstSize);
+            }
+            /* Same lengths as SET_CONTROL_PARAMS and the submission below.
+             * libnx flushes every intersecting cache line, including the tail. */
+            static_assert(sizeof(*cfg) <= VicCfgSize);
+            armDCacheFlush(cfg, sizeof(*cfg));
+            armDCacheFlush(w, words * sizeof(*w));
             const u64 job_t0 = armTicksToNs(armGetSystemTick());
 
             const u32 nr = 0u;   /* relocs are inert on Horizon - always inline the addresses */
@@ -1453,12 +1529,14 @@ namespace ams::mitm::applet {
 
             /* Read the cmdbuf back: nvservices patches reloc targets in place,
              * so these words now hold the addresses the engine would be given. */
-            armDCacheFlush(g_vic_cmd_buf, VicCmdSize);
-            if (!g_vic_quiet) LogLine("   [%s] resolved addrs: cfg=0x%08x dst=0x%08x src=0x%08x (<<8: 0x%x 0x%x 0x%x)",
+            if (!g_vic_quiet) {
+                armDCacheFlush(w, words * sizeof(*w));
+                LogLine("   [%s] resolved addrs: cfg=0x%08x dst=0x%08x src=0x%08x (<<8: 0x%x 0x%x 0x%x)",
                     stage, w[CfgAddrWord + rw], w[DstAddrWord + rw],
                     (job == VicJob::Fill) ? 0u : w[SrcAddrWord + rw],
                     w[CfgAddrWord + rw] << 8, w[DstAddrWord + rw] << 8,
                     (job == VicJob::Fill) ? 0u : (w[SrcAddrWord + rw] << 8));
+            }
 
             bool completed = false;
             const u32 cfd = CtrlFd();       /* opened once, never closed per job */
@@ -1532,7 +1610,7 @@ namespace ams::mitm::applet {
             /* The VIC wrote through the device side; our cache still holds the
              * zeros we just stored. Without this invalidate the read-back is
              * guaranteed to look empty no matter what the engine did. */
-            armDCacheFlush(g_vic_dst_buf, DstSize);
+            if (c.out_is_dst_buf) { armDCacheFlush(g_vic_dst_buf, DstSize); }
             if (g_vic_quiet) { return completed; }
             if (!c.out_is_dst_buf) {
                 LogLine("   [%s] output went to a caller-owned buffer at %#x - the caller checks and saves it", stage, c.dst_addr);
@@ -1951,6 +2029,8 @@ namespace ams::mitm::applet {
     constinit std::atomic<u32> g_queue_crop_ow{0};
     constinit std::atomic<bool> g_viewer_key_request{false};
     constinit std::atomic<bool> g_viewer_can_ask{false};
+    constinit std::atomic<bool> g_usb_batch_av{false};
+    constinit std::atomic<bool> g_usb_present_events{false};
     constinit std::atomic<bool> g_viewer_crop{false};
     /* v0.7.18: close the engines and set up again on the full donor (DonorCanGrow) */
     constinit std::atomic<bool> g_donor_regrow{false};
@@ -3561,7 +3641,28 @@ namespace ams::mitm::applet {
 
         /* v0.7.14: the HOME menu or an applet, read out of vi (applet_mitm_uisource.hpp).
          * false: nothing was streamed (no shared buffer, no memory, no attach) */
-        bool RunUiSession(u32 vfd, u32 nvmap_fd, u32 cmd_handle, u32 syncpt, u32 cfg_addr, u32 &sessions) {
+        // Only the capture worker reads or writes this during a UI session.
+        constinit bool g_ui_over_game = false;
+
+        bool UiGameReturned() {
+            if (!g_ui_session_active.load(std::memory_order_relaxed) ||
+                !g_game_presented_in_ui.load(std::memory_order_relaxed)) { return false; }
+            if (!g_ui_over_game) { return true; }
+            const u64 menu = g_queue_tick.load(std::memory_order_relaxed);
+            const u64 game = g_app_present_tick.load(std::memory_order_relaxed);
+            const u64 now = armGetSystemTick();
+            return UiShouldYield(true, HomeTapDue(), armTicksToNs(now - menu) / UINT64_C(1000000),
+                                 armTicksToNs(now - game) / UINT64_C(1000000),
+                                 g_album_presented_in_ui.load(std::memory_order_relaxed));
+        }
+
+        bool TapOverGame() {
+            return g_ui_stream_armed && g_session_surface == std::addressof(g_game_surface) &&
+                   HomeTapDue() && !SwitchUOpen() && !WebAppletOpen();
+        }
+
+        bool RunUiSession(u32 vfd, u32 nvmap_fd, u32 cmd_handle, u32 syncpt, u32 cfg_addr, u32 &sessions,
+                          bool background = false) {
             /* v0.7.16: not while a web applet is open - Super Mario 3D
              * All-Stars runs its games with OfflineWeb open; pressing "-"
              * moved its menu onto a layer of its own, this session followed
@@ -3641,6 +3742,7 @@ namespace ams::mitm::applet {
             LogLine("   live[%u]: the HOME menu / applets - attached to vi (pid %llu), held %llu us, %u attach events", sessions,
                     static_cast<unsigned long long>(vpid), static_cast<unsigned long long>(held_us), nev);
             g_game_presented_in_ui.store(false, std::memory_order_relaxed);
+            g_album_presented_in_ui.store(false, std::memory_order_relaxed);
             g_session_surface = std::addressof(g_game_surface);   /* ug's generation is the game's */
             g_ui_session_active.store(true, std::memory_order_relaxed);
             StreamEnd end = StreamEnd::Failed;
@@ -3654,11 +3756,18 @@ namespace ams::mitm::applet {
                 return false;
             }
             if (ui_started) {
+                g_ui_over_game = background;
+                ClearHomeTap();
+                if (background) { LogLine("   live-ui: verified HOME over an application still presenting"); }
                 g_reconfig_request.store(false, std::memory_order_relaxed);
                 end = g_uvc_raw ? TryUvcRawStream(dbg, base, vfd, nvmap_fd, cmd_handle, syncpt, cfg_addr, std::addressof(ug))
                                 : TryNvencStream(dbg, base, vfd, nvmap_fd, cmd_handle, syncpt, cfg_addr, true, std::addressof(ug));
             }
             UiSourceStop();
+            g_ui_over_game = false;
+            // The tap that resumed a game must not detach it again during
+            // the first loading pause after leaving the menu.
+            if (g_game_presented_in_ui.load(std::memory_order_relaxed)) { ClearHomeTap(); }
             g_ui_session_active.store(false, std::memory_order_relaxed);
             DebugPumpStop();
             DbgDetach(dbg);
@@ -3888,17 +3997,35 @@ namespace ams::mitm::applet {
                     os::SleepThread(TimeSpan::FromMilliSeconds(500));
                     continue;
                 }
+                // A fresh short tap warrants one bounded VI check even if
+                // the game kept queueing buffers throughout the 200 ms check.
+                if (presenting && have_app && !applet_target && pid.value != skip_pid &&
+                    g_ui_stream_armed && g_detach_on_home && HomeButtonRecent(HomeGesture::RecentMs) &&
+                    !SwitchUOpen() && !WebAppletOpen()) {
+                    const bool ran = RunUiSession(vfd, nvmap_fd, cmd_handle, syncpt, cfg_addr, sessions, true);
+                    ClearHomeTap();
+                    if (!ran) { LogLine("   live-ui: no live HOME over the game - resuming game capture"); }
+                    continue;
+                }
                 if (!have_target || pid.value == skip_pid || !presenting) {
                     /* v0.7.14: the HOME menu or an applet instead (home_menu = 1) */
                     /* v0.7.17: a game that is loading - vi was just looked at and
                      * nothing of the HOME menu drew: not again for a second */
                     static u64 s_ui_look_ns = 0;
                     const u64 look_now = armTicksToNs(armGetSystemTick());
-                    const bool look = !have_app || !UiSourceIdle() || look_now - s_ui_look_ns >= UINT64_C(1000000000);
+                    const bool tapped = have_app && g_ui_stream_armed && HomeButtonRecent(HomeGesture::RecentMs);
+                    const bool look = tapped || !have_app || !UiSourceIdle() || look_now - s_ui_look_ns >= UINT64_C(1000000000);
                     if (g_ui_stream_armed && look) {
                         s_ui_look_ns = look_now;
                         if (RunUiSession(vfd, nvmap_fd, cmd_handle, syncpt, cfg_addr, sessions)) {
                             said_wait_game = false;
+                            continue;
+                        }
+                        // A tap may precede the first menu present. Retry through the
+                        // normal 200 ms game check, without the 5 s memory hold.
+                        if (tapped && UiSourceIdle() && !g_applet_needs_memory.load(std::memory_order_relaxed) &&
+                            !WebMenuUp() && !SwitchUMenuClosed() && applet_pid == 0) {
+                            LogLine("   live: HOME tap before menu was ready - retrying");
                             continue;
                         }
                         /* home_menu on but UI could not start: free now on confirm
@@ -4001,6 +4128,7 @@ namespace ams::mitm::applet {
                 SetViewerReason(ViewerReason_Starting);
                 ++sessions;
                 g_live_sessions.store(sessions, std::memory_order_relaxed);
+                ProbeAttaching(applet_target ? 0 : pid.value);
                 ::ams::svc::Handle dbg = ::ams::svc::InvalidHandle;
                 if (!DmAttach(pid.value, std::addressof(dbg))) {
                     LogLine("   live[%u]: no attach to pid %llu (direct failed, dmnt not holding it) - retrying in 5 s", sessions,
@@ -4080,6 +4208,7 @@ namespace ams::mitm::applet {
                                                      "the picture size changed - restarting at the new size", "turned off from the overlay",
                                                      "a 1080p picture - setting up again on the full memory loan" };
                 LogLine("   live[%u]: session ended - %s; detached", sessions, names[static_cast<int>(end)]);
+                ProbeDetached(end == StreamEnd::ViewerGone && !applet_target && !g_uvc_mode ? pid.value : 0);
                 if (end == StreamEnd::GameGone && target_exited) { AutoSkipIfClosedAtOnce(attached); }
                 /* Viewer closed while capturing: CaptureRelease alone leaves the
                  * donor mapped. A later HOME into SwitchU Album then races that
@@ -4096,7 +4225,11 @@ namespace ams::mitm::applet {
                 /* v0.7.14: with the HOME menu streaming, its session follows a
                  * game's at once - the 1 s pause was most of the 1.35 s the
                  * viewer stood still when a game was quit (ovl3d) */
-                else if (end == StreamEnd::GameGone && g_ui_stream_armed) { os::SleepThread(TimeSpan::FromMilliSeconds(300)); }
+                else if (end == StreamEnd::GameGone && g_ui_stream_armed) {
+                    // The next pass also watches the game for 200 ms. Catch
+                    // HOME while it is still animating after a confirmed tap.
+                    os::SleepThread(TimeSpan::FromMilliSeconds(HomeButtonRecent(HomeGesture::RecentMs) ? 50 : 300));
+                }
                 else if (end != StreamEnd::Reconfigure && end != StreamEnd::Disabled && end != StreamEnd::Regrow) { os::SleepThread(TimeSpan::FromSeconds(1)); }
                 else if (end == StreamEnd::Reconfigure && g_size_restart_gen != ~0u && g_size_restart_gen == g_game_surface.generation) {
                     /* v0.7.24 (#114, #98): only the picture size changed, in the
@@ -6167,6 +6300,7 @@ namespace ams::mitm::applet {
             u32 efd, esyncpt;   /* msenc channel */
             u32 enc;            /* arena IOVA in the msenc channel */
             const NvfLayout *lay = nullptr;   /* M90: nullptr = Layout720() */
+            mutable EncodePoll polls{};      /* single capture worker */
         };
 
         /* Where one job's setup and references live in the arena. The default
@@ -6222,7 +6356,7 @@ namespace ams::mitm::applet {
             }
             m(0x300, 0x100);                          /* EXECUTE                   */
             n = AppendIncrSyncpt(w, n, x.esyncpt, true);
-            armDCacheFlush(w, 0x1000);
+            armDCacheFlush(w, n * sizeof(*w));
 
             alignas(8) u8 sb[16 + 12 + 20 + 4] = {};
             u32 off = 0;
@@ -6244,63 +6378,58 @@ namespace ams::mitm::applet {
             return 0;
         }
 
+        constexpr int NvfPending = 3;   /* non-blocking sample only */
+
         /* Wait for a submitted job: 0 done, 2 still incomplete after 1 s.
          * Check completion before the deadline: a descheduled waiter can wake
          * after the deadline even though NVENC completed while it slept. */
-        int NvfWaitDone(const NvfCtx &x, u32 pic_index, u32 fence_val, u64 t0, nvenc_pic_stat_s *st, u64 *enc_ns) {
-            u8 *const a = x.a;
+        int NvfWaitDone(const NvfCtx &x, u32 pic_index, u32 fence_val, u64 t0, nvenc_pic_stat_s *st, u64 *enc_ns, bool poll_only = false) {
             const NvfLayout &L = x.lay != nullptr ? *x.lay : Layout720();
-            const u64 w0 = armTicksToNs(armGetSystemTick());
+            u8 *const status = x.a + L.off_status;
+            const u64 w0 = poll_only ? 0 : armTicksToNs(armGetSystemTick());
             const u32 cfd = CtrlFd();
-            bool fence_done = false, ours = false;
-            auto sample_completion = [&]() {
-                if (cfd != 0 && !fence_done) {
-                    struct { u32 id; u32 value; } r = { x.esyncpt, 0 };
-                    u32 e2 = 0;
-                    const Result rc = NvIoctl(cfd, NvHostIocCtrlSyncptRead, std::addressof(r), sizeof(r), std::addressof(e2));
-                    if (R_SUCCEEDED(rc) && e2 == 0) {
-                        fence_done = (static_cast<s32>(r.value - fence_val) >= 0);
-                    }
-                }
-                armDCacheFlush(a + L.off_status, 0x80);
-                std::memcpy(st, a + L.off_status, sizeof(*st));
-                ours = (st->picture_index == pic_index);
+            bool fence_done = false;
+            auto has_tag = [&]() {
+                /* NvfSubmit poisons this word. While it is still stale, avoid
+                 * an nvdrv round trip and a 128-byte copy on every poll. */
+                static_assert(__builtin_offsetof(nvenc_pic_stat_s, picture_index) == 0);
+                u32 tag;
+                armDCacheFlush(status, sizeof(tag));
+                std::memcpy(std::addressof(tag), status, sizeof(tag));
+                return tag == pic_index;
+            };
+            auto reached = [&]() {
+                if (!cfd) { return false; }
+                struct { u32 id; u32 value; } r = { x.esyncpt, 0 };
+                u32 e2 = 0;
+                const Result rc = NvIoctl(cfd, NvHostIocCtrlSyncptRead, std::addressof(r), sizeof(r), std::addressof(e2));
+                return R_SUCCEEDED(rc) && !e2 && static_cast<s32>(r.value - fence_val) >= 0;
+            };
+            auto read_status = [&]() {
+                armDCacheFlush(status, sizeof(*st));
+                std::memcpy(st, status, sizeof(*st));
+                return st->picture_index == pic_index;
             };
             for (;;) {
-                sample_completion();
-                if (fence_done && ours) { break; }
+                if (x.polls.Sample(fence_done, false, has_tag, reached, read_status)) { break; }
+                if (poll_only) { return NvfPending; }
                 if (armTicksToNs(armGetSystemTick()) - w0 >= UINT64_C(1000000000)) {
                     /* The thread may also be descheduled between the fence
                      * read and the status read. Refresh both at the timeout
                      * boundary instead of declaring a stale read a stall. */
-                    sample_completion();
+                    x.polls.Sample(fence_done, true, has_tag, reached, read_status);
                     break;
                 }
                 os::SleepThread(TimeSpan::FromMicroSeconds(50));
             }
             *enc_ns = armTicksToNs(armGetSystemTick()) - t0;
+            const bool ours = st->picture_index == pic_index;
             /* M91: which half failed - the engine's syncpoint or its status write */
             g_nvf_last_fence_done = fence_done;
             g_nvf_last_ours = ours;
             g_nvf_last_fence = fence_val;
             g_nvf_last_pic = st->picture_index;
             return (fence_done && ours) ? 0 : 2;
-        }
-
-        /* M95: has a submitted job finished? One syncpoint read, one status look,
-         * no waiting - for use inside another wait. */
-        bool NvfPollDone(const NvfCtx &x, u32 pic_index, u32 fence_val) {
-            const u32 cfd = CtrlFd();
-            if (cfd == 0) { return false; }
-            struct { u32 id; u32 value; } r = { x.esyncpt, 0 };
-            u32 e2 = 0;
-            NvIoctl(cfd, NvHostIocCtrlSyncptRead, std::addressof(r), sizeof(r), std::addressof(e2));
-            if (static_cast<s32>(r.value - fence_val) < 0) { return false; }
-            const NvfLayout &L = x.lay != nullptr ? *x.lay : Layout720();
-            armDCacheFlush(x.a + L.off_status, 0x80);
-            u32 pi = 0;
-            std::memcpy(std::addressof(pi), x.a + L.off_status, 4);
-            return pi == pic_index;
         }
 
         int NvfEncode(const NvfCtx &x, u32 pic_index, nvenc_pic_stat_s *st, u64 *enc_ns, const NvfJob &j = NvfJob{}) {
@@ -6596,7 +6725,7 @@ namespace ams::mitm::applet {
              * FROM_ID reference past the game's exit and its relaunch hung */
             bool ip_ready = false;         /* after the first (copied) frame decided the size */
             bool ip_hold = false;          /* this frame copied anyway (a screenshot wants it) */
-            s32 ip_slot = -1;              /* the frame to convert: this slot, in place */
+            FramePin pin;
             u32 ip_frames = 0, ip_fails = 0;
             u32 ip_logged = 0;
             NvfCtx x = {};
@@ -6605,11 +6734,17 @@ namespace ams::mitm::applet {
             bool corner = false;       /* handheld: read and convert the 1280x720 corner 1:1 */
             u32 seen = 0;              /* g_queue_count at the last capture */
             u64 present_tick = 0;      /* M85: g_queue_tick of the present the last capture took */
+            PanelHold panel_hold;
+            bool blended = false;
+            u32 blended_frames = 0;
             u32 present_flip = 0;      /* v0.4.1: its transform: bit 0 flip H, bit 1 flip V */
             /* M88: waits on the present's acquire fence before reading */
             u32 fence_waits = 0, fence_timeouts = 0, fence_unknown = 0;
             u32 reread = 0;            /* v0.7.1: reads thrown away - the slot may have been reused mid-read */
             u64 fence_wait_sum = 0, fence_wait_max = 0;
+            u64 capture_sleep_max = 0;   /* longest actual 250 us sleep in this capture */
+            PresentNotify notify{};
+            PresentEvent present_event{};
             size_t arena_base = NvfArenaBase;
             u32 arena_size = NvfArenaSize;
             const NvfLayout *lay = nullptr;    /* M90: nullptr = 720p */
@@ -7216,6 +7351,7 @@ namespace ams::mitm::applet {
             /* M95: something to do while the GPU finishes (collecting the
              * previous encode); called between polls until it returns true */
             EncodeIdleWork idle_work;
+            PresentWait present_wait;
             bool early_poll = false;   /* v0.7.12 (PR #12): poll it while waiting for a present too */
             /* v0.7.21: poll it between the 2 MB pieces of a long read too. Run v0713-test3 (a heavy scene):
              * the read took 14 ms and the previous frame's encode, done after ~8, waited for the end of
@@ -7246,14 +7382,22 @@ namespace ams::mitm::applet {
                     const u64 f = fence[k];
                     const u32 id = static_cast<u32>(f >> 32), want = static_cast<u32>(f);
                     if (id == 0xFFFFFFFFu || id >= 192) { continue; }   /* an unused entry */
+                    bool tried = false;
                     for (;;) {
                         struct { u32 id; u32 value; } r = { id, 0 };
                         u32 e = 0;
+                        ++notify.polls;
                         if (R_FAILED(NvIoctl(cfd, NvHostIocCtrlSyncptRead, std::addressof(r), sizeof(r), std::addressof(e))) || e != 0) { break; }
                         if (static_cast<s32>(r.value - want) >= 0) { break; }
-                        if (armTicksToNs(armGetSystemTick()) - t0 > FenceTimeoutNs) { timed_out = true; break; }
+                        const u64 elapsed = armTicksToNs(armGetSystemTick()) - t0;
+                        if (elapsed >= FenceTimeoutNs) { timed_out = true; break; }
                         if (idle_work.Poll()) { continue; }
+                        if (notify.Try(tried, idle_work.fn != nullptr, FenceTimeoutNs - elapsed,
+                                       [&](u32 us) { return present_event.Wait(id, want, us); })) { continue; }
+                        const u64 sleep_start = armGetSystemTick();
                         os::SleepThread(TimeSpan::FromMicroSeconds(250));
+                        const u64 slept = armTicksToNs(armGetSystemTick() - sleep_start);
+                        if (slept > capture_sleep_max) { capture_sleep_max = slept; }
                     }
                 }
                 const u64 w = armTicksToNs(armGetSystemTick()) - t0;
@@ -7265,10 +7409,11 @@ namespace ams::mitm::applet {
 
             /* M96: 1 = every syncpoint reached, 0 = the GPU is still drawing,
              * -1 = no readable fence (treated as done, as M88 did) */
-            static int FenceState(u32 n, const u64 fence[4]) {
+            static int FenceState(u32 n, const u64 fence[4], bool require_read = false) {
                 if (n == 0 || n > 4) { return -1; }
                 const u32 cfd = CtrlFd();
                 if (cfd == 0) { return -1; }
+                bool confirmed = false;
                 for (u32 k = 0; k < n; ++k) {
                     const u32 id = static_cast<u32>(fence[k] >> 32), want = static_cast<u32>(fence[k]);
                     if (id == 0xFFFFFFFFu || id >= 192) { continue; }
@@ -7276,8 +7421,9 @@ namespace ams::mitm::applet {
                     u32 e = 0;
                     if (R_FAILED(NvIoctl(cfd, NvHostIocCtrlSyncptRead, std::addressof(r), sizeof(r), std::addressof(e))) || e != 0) { return -1; }
                     if (static_cast<s32>(r.value - want) < 0) { return 0; }
+                    confirmed = true;
                 }
-                return 1;
+                return confirmed || !require_read ? 1 : -1;
             }
 
             struct PresentSnap { u32 count; s32 slot; u32 fence_n; u64 fence[4]; u64 tick; u32 transform; u32 crop; u32 crop_c; u32 crop_o; u32 crop_ow; };
@@ -7305,7 +7451,7 @@ namespace ams::mitm::applet {
             }
 
             /* M96: how each capture chose its present */
-            u32 pick_ready = 0, pick_waited = 0, pick_legacy = 0;
+            u32 pick_ready = 0, pick_waited = 0, pick_legacy = 0, pick_refreshed = 0;
 
             /* M96: read in 2 MB pieces. One 8 MB ReadDebugProcessMemory holds
              * the game's page-table lock for the whole ~8.5 ms copy
@@ -7358,12 +7504,12 @@ namespace ams::mitm::applet {
                 seen = g_queue_count.load(std::memory_order_acquire) - 1;   /* the latest present is new */
             }
 
-            bool Capture(::ams::svc::Handle dbg, u64 slot_base, u64 *read_ns, u32 *sig, u32 *dropped = nullptr) {
+            bool Capture(::ams::svc::Handle dbg, u64 slot_base, u64 *read_ns, u32 *sig = nullptr, u32 *dropped = nullptr) {
                 this->HoldForMatch(dbg);
-                for (u32 spins = 0; g_queue_count.load(std::memory_order_acquire) == seen && spins < 50; ++spins) {
-                    if (early_poll) { idle_work.Poll(); }
-                    os::SleepThread(TimeSpan::FromMilliSeconds(1));
-                }
+                present_wait.Run(early_poll ? std::addressof(idle_work) : nullptr,
+                    [&] { return g_queue_count.load(std::memory_order_acquire) != seen; },
+                    [] { return armTicksToNs(armGetSystemTick()); },
+                    [&](u64 ns) { WaitForPresent(seen, ns); });
                 for (u32 retry = 0; ; ) {
                 /* collect before picking a slot: the USB send can block, so
                  * never in the middle of a framebuffer copy (PR #12) */
@@ -7382,9 +7528,15 @@ namespace ams::mitm::applet {
                         oldest = p; have_oldest = true;
                     }
                     if (!have_pick && have_oldest) {
+                        const bool pending = idle_work.fn != nullptr;
                         this->WaitPresentFence(oldest.fence_n, oldest.fence);
                         pick = oldest; have_pick = true;
                         ++pick_waited;
+                        const u32 after = g_queue_count.load(std::memory_order_acquire);
+                        if (RefreshAfterWait<PresentRingSize>(pick, qnow, after, pending && !idle_work.fn,
+                                ReadPresent, [](const PresentSnap &p) { return FenceState(p.fence_n, p.fence, true) == 1; })) {
+                            ++pick_refreshed;
+                        }
                     } else if (have_pick) {
                         ++fence_waits;     /* a wait of 0, so the average stays per capture */
                         ++pick_ready;
@@ -7531,17 +7683,44 @@ namespace ams::mitm::applet {
                 return slot_nv[k] != 0 ? slot_nv[k] : nv_obj;
             }
 
-            /* v0.7.25 test: no copy - a 64-byte read says the game is still
-             * there, and Vic() converts the slot where it is */
+            void ReleasePin(u32 handle, bool mapped) const {
+                if (mapped) { UnmapCmdBuffer(vfd, handle); }
+                NvmapDropRef(nvfd, handle);
+            }
+
+            void Unpin() {
+                pin.Reset([&](u32 h, bool mapped) { ReleasePin(h, mapped); });
+            }
+
+            /* Pin before choosing the fast path. On failure Capture still has
+             * this present's slot and fence and can copy it with the normal
+             * re-use checks, instead of sending the previous copy as new. */
             bool InPlace(::ams::svc::Handle dbg, u64 slot_base, s32 slot, u32 count, u64 *read_ns, u32 *sig) {
-                ip_slot = -1;
-                if (!ip_ready || ip_hold || InPlaceId(slot) == 0) { return false; }
+                if (!ip_ready || ip_hold || !pin.ShouldTry(slot)) { return false; }
+                const u32 id = InPlaceId(slot);
+                if (id == 0) { return false; }
                 const u64 t0 = armTicksToNs(armGetSystemTick());
                 alignas(64) u8 probe[64];
                 if (!DbgRead(dbg, probe, slot_base, sizeof(probe))) { return false; }   /* the copy path says why */
-                ip_slot = slot;
+                struct { u32 id; u32 handle; } a = { id, 0 };
+                u32 nverr = 0, base = 0;
+                const ::Result rc = NvIoctl(nvfd, NvmapIocFromId, std::addressof(a), sizeof(a), std::addressof(nverr));
+                const u32 handle = R_SUCCEEDED(rc) && nverr == 0 ? a.handle : 0;
+                const bool mapped = handle && MapCmdBuffer(vfd, handle, std::addressof(base), nullptr, 0, 0, MapBase::WithSlotOffset);
+                if (!pin.Adopt(static_cast<u32>(slot), handle, mapped, base, slot_off[slot], buf_bytes,
+                               [&](u32 h, bool ok) { ReleasePin(h, ok); })) {
+                    if (++ip_fails <= 8) {
+                        LogLine("   in place: copying slot %d, id %u, rc=0x%x nverr=%u, mapped=%d base=%#x offset=%#x (%s)",
+                                slot, id, rc, nverr, mapped, base, slot_off[slot], mapped ? "this session" : "will retry");
+                    }
+                    return false;
+                }
+                if (ip_logged < 3) {
+                    ++ip_logged;
+                    LogLine("   in place: slot %d, nvmap id %u -> VIC address %#x (+%#x)", slot, id, base, slot_off[slot]);
+                }
                 last_flush_ns = 0;             /* nothing copied, nothing flushed */
-                *sig = count;
+                if (sig) { *sig = count; }
                 *read_ns = armTicksToNs(armGetSystemTick()) - t0;
                 return true;
             }
@@ -7590,9 +7769,13 @@ namespace ams::mitm::applet {
                     armDCacheFlush(g_ind_buf, bytes);
                     last_flush_ns = armTicksToNs(armGetSystemTick()) - tf;
                 }
-                u32 h = 0;
-                for (u32 k = 0; k < 8192; k += 8) { h = h * 31u + g_ind_buf[k]; }
-                *sig = h;
+                /* Only the nvframe diagnostic counts distinct pictures. Do
+                 * not fetch 8 KiB back into cache just after flushing it. */
+                if (sig) {
+                    u32 h = 0;
+                    for (u32 k = 0; k < 8192; k += 8) { h = h * 31u + g_ind_buf[k]; }
+                    *sig = h;
+                }
                 const u64 total = armTicksToNs(armGetSystemTick()) - t0;
                 *read_ns = total > mid_poll_ns ? total - mid_poll_ns : total;
                 mid_poll_ns = 0;
@@ -7793,8 +7976,7 @@ namespace ams::mitm::applet {
                 CropCentered(g_strip_src, g_strip_out);             /* v0.7.16 */
                 CropOffset(g_strip_src);                            /* v0.7.20 */
                 g_strip_flip = present_flip;
-                /* v0.7.14: the overlays showing now, over the game (not on a
-                 * flipped present: the output flip would mirror them) */
+                // Extra slots are counter-flipped by the overlay worker.
                 BlendSlot ov[MaxOverlaySlots];
                 u32 vx = 0, vy = 0, vw = g_strip_out.w, vh = g_strip_out.h;
                 if (dyn_out != 0) {
@@ -7803,50 +7985,22 @@ namespace ams::mitm::applet {
                     vh = dyn_out & 0xFFFF;
                     if (dyn_center) { vx = ((g_strip_out.w - vw) / 2) & ~1u; vy = ((g_strip_out.h - vh) / 2) & ~1u; }   /* as the viewer's frame_crop */
                 }
-                g_ovl_nslots = present_flip == 0 ? OverlaySlotsFor(g_strip_out, vx, vy, vw, vh, ov) : 0;
+                bool panel = false;
+                g_ovl_nslots = OverlaySlotsFor(g_strip_out, vx, vy, vw, vh, ov, panel);
+                blended = g_ovl_nslots != 0;
+                if (blended) { ++blended_frames; }
+                panel_hold.Update(panel);
                 g_ovl_slots = g_ovl_nslots != 0 ? ov : nullptr;
                 ON_SCOPE_EXIT { g_strip_flip = 0; g_ovl_slots = nullptr; g_ovl_nslots = 0; };
                 JobCtx vc{ vfd, cmd_handle, vsyncpt, cfg_addr, arena_vic + (cur != 0 ? cur : Lay().off_cur), slot_vic, 0, 0, 0, 0, SelfSrc };
                 vc.out_is_dst_buf = false;
-                /* v0.7.25 test: the game's buffer itself, pinned for this job */
-                u32 ip_h = 0, ip_iova = 0;
-                if (ip_slot >= 0) {
-                    const u32 id = InPlaceId(ip_slot);
-                    struct { u32 id; u32 handle; } a = { id, 0 };
-                    u32 nverr = 0;
-                    const ::Result rc = NvIoctl(nvfd, NvmapIocFromId, std::addressof(a), sizeof(a), std::addressof(nverr));
-                    if (R_SUCCEEDED(rc) && nverr == 0 && a.handle != 0) {
-                        ip_h = a.handle;
-                        MapCmdBuffer(vfd, ip_h, std::addressof(ip_iova), nullptr, 0);
-                    }
-                    const u64 at = static_cast<u64>(ip_iova) + slot_off[ip_slot];
-                    if (ip_iova != 0 && at + buf_bytes <= UINT64_C(0x100000000)) {
-                        vc.src_addr = static_cast<u32>(at);
-                        ++ip_frames;
-                        if (ip_logged < 3) {
-                            ++ip_logged;
-                            LogLine("   in place: slot %d, nvmap id %u -> VIC address %#x (+%#x)", ip_slot, id, ip_iova, slot_off[ip_slot]);
-                        }
-                    } else {
-                        /* not this time, and not again this session: the copy path
-                         * (the VIC gets our last copy for this one frame) */
-                        ++ip_fails;
-                        ip_ready = false;
-                        LogLine("   in place: slot %d, nvmap id %u: FROM_ID rc=0x%x nverr=%u, VIC address %#x - copying again", ip_slot, id, rc, nverr, ip_iova);
-                        if (ip_iova != 0) { UnmapCmdBuffer(vfd, ip_h); ip_iova = 0; }
-                        if (ip_h != 0) { NvmapDropRef(nvfd, ip_h); ip_h = 0; }
-                    }
-                }
+                if (pin.handle) { vc.src_addr = pin.address; ++ip_frames; }
                 g_csc_override = src.bgra ? std::addressof(NvfBt709Bgra) : std::addressof(NvfBt709);
                 const bool ok = RunOneJob(stage, VicJob::BlitStrip, true, vc);
                 g_csc_override = nullptr;
                 /* the job is done (RunOneJob waited for it) - let go. A job that
                  * never finished keeps it: the buffer must not go away under it */
-                if (ip_h != 0 && ok) {
-                    if (ip_iova != 0) { UnmapCmdBuffer(vfd, ip_h); }
-                    NvmapDropRef(nvfd, ip_h);
-                }
-                ip_slot = -1;
+                if (ok) { Unpin(); }
                 return ok;
             }
 
@@ -7966,8 +8120,8 @@ namespace ams::mitm::applet {
                 VicStage("nf:no_clock");
                 return;
             }
-            u64 read_ns = 0; u32 sig = 0;
-            if (!s.Capture(dbg, slot_base, std::addressof(read_ns), std::addressof(sig))) { LogLine("   nvframe: %s", SlotReadFailure()); VicStage("nf:read_FAILED"); return; }
+            u64 read_ns = 0;
+            if (!s.Capture(dbg, slot_base, std::addressof(read_ns))) { LogLine("   nvframe: %s", SlotReadFailure()); VicStage("nf:read_FAILED"); return; }
             s.Decide("nvframe");
             if (s.CornerFast()) {
                 /* the game's own pixels for the picture's top 128 rows, as read:
@@ -8231,8 +8385,8 @@ namespace ams::mitm::applet {
                 if (s.SetGeometry(geo, "shot")) {
                     s.PrepareSlots(dbg, slot_base, "shot");
                     s.seen = g_queue_count.load(std::memory_order_acquire) - 1;   /* the latest present counts as new */
-                    u64 rn = 0; u32 sg = 0;
-                    if (s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg))) {
+                    u64 rn = 0;
+                    if (s.Capture(dbg, slot_base, std::addressof(rn))) {
                         /* M99b: the frame is in g_ind_buf - let go of the game
                          * BEFORE the seconds of SD writing (Run AB held it).
                          * DbgDetach is a no-op for dmnt (it owns the handle). */
@@ -8290,8 +8444,8 @@ namespace ams::mitm::applet {
             if (geo != nullptr && !s.SetGeometry(*geo, "uvcraw")) { VicStage("uvcraw:geometry"); return StreamEnd::Failed; }
             if (geo != nullptr) { s.PrepareSlots(dbg, slot_base, "uvcraw"); }
             {
-                u64 rn = 0; u32 sg = 0;
-                if (!s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg))) { LogLine("   uvcraw: %s", SlotReadFailure()); return StreamEnd::GameGone; }
+                u64 rn = 0;
+                if (!s.Capture(dbg, slot_base, std::addressof(rn))) { LogLine("   uvcraw: %s", SlotReadFailure()); return StreamEnd::GameGone; }
                 s.Decide("uvcraw");
             }
             /* the webcams copy as before: in place is untested there */
@@ -8328,7 +8482,7 @@ namespace ams::mitm::applet {
                 if (!g_stream_enabled.load(std::memory_order_relaxed)) { why = "turned off from the overlay"; end = StreamEnd::Disabled; break; }
                 if (g_reconfig_request.exchange(false, std::memory_order_relaxed)) { why = "new settings from the manager app"; end = StreamEnd::Reconfigure; break; }
                 if (g_app_excluded.load(std::memory_order_relaxed)) { why = "this app was excluded"; end = StreamEnd::Disabled; break; }
-                if (g_ui_session_active.load(std::memory_order_relaxed) && g_game_presented_in_ui.load(std::memory_order_relaxed)) { why = "a game is on screen"; end = StreamEnd::GameGone; break; }   /* v0.7.14 */
+                if (UiGameReturned()) { why = "a game is on screen"; end = StreamEnd::GameGone; break; }   /* v0.7.14 */
                 if (g_detach_on_home && !g_ui_session_active.load(std::memory_order_relaxed)) {
                     const u64 qt = g_queue_tick.load(std::memory_order_relaxed);
                     if (qt != 0) {
@@ -8336,7 +8490,9 @@ namespace ams::mitm::applet {
                         const char *home_why = nullptr;
                         /* v0.7.17: 0.5 s with a web applet's menu over the game */
                         const bool web_fast = age_ms >= 500 && WebMenuUp();
-                        if (web_fast || HomeDetachShouldFire(age_ms, g_home_detach_ms, g_home_fallback_ms, std::addressof(home_why))) {
+                        if (web_fast || HomeDetachShouldFire(age_ms, g_home_detach_ms, g_home_fallback_ms, std::addressof(home_why), s.panel_hold.Active()) ||
+                            (age_ms < 50 && TapOverGame())) {
+                            if (!web_fast && !home_why) { home_why = "HOME button"; }
                             why = "HOME / game stopped presenting";
                             if (web_fast && home_why == nullptr) { home_why = "web menu over game"; }
                             LogLine("home: detach (%s) after present stall %llu ms (probe %u, fallback %u)",
@@ -8368,8 +8524,8 @@ namespace ams::mitm::applet {
                     g_live_game_fps_x10.store(static_cast<u32>(static_cast<u64>(qn - o_q0) * UINT64_C(10000000000) / (t0 - o_t0)), std::memory_order_relaxed);
                     o_t0 = t0; o_sent0 = sent; o_q0 = qn;
                 }
-                u64 rn = 0; u32 sg = 0;
-                if (!s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg), std::addressof(dropped))) { why = SlotReadFailure(); GameLeft(); end = StreamEnd::GameGone; break; }
+                u64 rn = 0;
+                if (!s.Capture(dbg, slot_base, std::addressof(rn), nullptr, std::addressof(dropped))) { why = SlotReadFailure(); GameLeft(); end = StreamEnd::GameGone; break; }
                 const u64 t1 = armTicksToNs(armGetSystemTick());
                 if (!s.Vic("uvcraw:vic", L.off_cur)) { why = "VIC did not complete"; end = StreamEnd::Failed; break; }
                 if (TakeShotRequest()) { static_cast<void>(ShotFromSession(s)); }
@@ -8457,6 +8613,7 @@ namespace ams::mitm::applet {
             ON_SCOPE_EXIT { ClockWatchStop(); };
             NvfSession s;
             if (geo != nullptr && !s.SetGeometry(*geo, "nvstream")) { VicStage("ns:geometry"); return StreamEnd::Failed; }
+            ON_SCOPE_EXIT { if (s.notify.requested) { s.present_event.Close(); } };
             if (geo != nullptr) { s.PrepareSlots(dbg, slot_base, "nvstream"); }
             /* M93: the first frame decides the size. A 1280x720 picture in the
              * corner of the 1920x1080 surface (handheld) streams at 720p; full
@@ -8464,8 +8621,8 @@ namespace ams::mitm::applet {
              * at native 1080p - M92 Run S measured 10.5 ms of work per 1080p
              * frame. "cap720" in the arm file keeps the old downscale. */
             {
-                u64 rn = 0; u32 sg = 0;
-                if (!s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg))) { LogLine("   nvstream: %s", SlotReadFailure()); return StreamEnd::GameGone; }
+                u64 rn = 0;
+                if (!s.Capture(dbg, slot_base, std::addressof(rn))) { LogLine("   nvstream: %s", SlotReadFailure()); return StreamEnd::GameGone; }
                 s.Decide("nvstream");
             }
             /* v0.7.25 test: later frames converted where the game drew them */
@@ -8610,7 +8767,8 @@ namespace ams::mitm::applet {
             u32 size_changes = 0;
             g_vic_quiet = true;
             u32 parity = 0, urb = 0, sent = 0, errs = 0, dropped = 0, done = 0, clock_fixes = 0;
-            u32 audio_seq = 0;
+            u32 audio_seq = 0, batched = 0;
+            size_t pending_bytes = 0;
             u64 audio_bytes = 0;
             /* v0.3: game audio rides along while this stream runs */
             if (live && !uvc) { AudioAttachRing(g_audio_ring); g_audio_active.store(g_audio_enabled.load(std::memory_order_relaxed), std::memory_order_relaxed); }
@@ -8644,16 +8802,26 @@ namespace ams::mitm::applet {
              * frame, the current core's idle ticks and this thread's run ticks */
             u64 cpu_t_prev = armGetSystemTick(), cpu_idle_prev = 0, cpu_ran_prev = 0;
             s32 cpu_core_prev = -1;
+            u64 cpu_wall_total = 0, cpu_ran_total = 0;
+            u32 cpu_samples = 0, cpu_changes = 0;
+            bool cpu_ran_valid = false;
             auto cpu_sample = [&](u32 *wall_us, u32 *idle_us, u32 *ran_us, s32 *core_out) {
                 const s32 core = svc::GetCurrentProcessorNumber();
                 u64 idle = 0, ran = 0;
                 static_cast<void>(svc::GetInfo(std::addressof(idle), svc::InfoType_IdleTickCount, svc::InvalidHandle, static_cast<u64>(core)));
-                static_cast<void>(svc::GetInfo(std::addressof(ran), svc::InfoType_ThreadTickCount, svc::PseudoHandle::CurrentThread, static_cast<u64>(-1)));
+                const bool valid = R_SUCCEEDED(svc::GetInfo(std::addressof(ran), svc::InfoType_ThreadTickCount, svc::PseudoHandle::CurrentThread, static_cast<u64>(-1)));
                 const u64 t = armGetSystemTick();
                 const bool same = core == cpu_core_prev;
                 *wall_us = static_cast<u32>(armTicksToNs(t - cpu_t_prev) / 1000);
                 *idle_us = same && idle >= cpu_idle_prev ? static_cast<u32>(armTicksToNs(idle - cpu_idle_prev) / 1000) : ~0u;
-                *ran_us = ran >= cpu_ran_prev ? static_cast<u32>(armTicksToNs(ran - cpu_ran_prev) / 1000) : ~0u;
+                *ran_us = valid && cpu_ran_valid && ran >= cpu_ran_prev ? static_cast<u32>(armTicksToNs(ran - cpu_ran_prev) / 1000) : ~0u;
+                if (*ran_us != ~0u && *wall_us) {
+                    cpu_wall_total += *wall_us;
+                    cpu_ran_total += *ran_us;
+                    ++cpu_samples;
+                    if (!same) { ++cpu_changes; }
+                }
+                cpu_ran_valid = valid;
                 *core_out = core;
                 cpu_t_prev = t; cpu_idle_prev = idle; cpu_ran_prev = ran; cpu_core_prev = core;
             };
@@ -8665,9 +8833,74 @@ namespace ams::mitm::applet {
             const u64 loop_t0 = armTicksToNs(armGetSystemTick());
             u32 q_window = q0;
             u64 t_window = loop_t0;
+            /* Count all source presents, including ones capture could not
+             * keep up with. Post time is the console handing the payload to
+             * USB/TCP, not its arrival at the viewer. Snapshots are cumulative. */
+            const bool timing = live && !uvc;
+            FrameIntervals posts;
+            StreamDelays delays{};
+            if (timing) { BeginPresentTiming(); }
+            auto log_spike = [&](const char *which, const StreamDelays::Spike &v) {
+                if (!v.gap) { return; }
+                LogLine("   nvstream spike %s start_ms=%llu frame=%u gap=%u selected=%u age=%u capture=%u fence=%u wake=%u"
+                        " vic=%u prepare=%u overlap=%u nvwait=%u copy=%u drain=%u audio=%u report=%u header=%u post=%u"
+                        " core=%d idle=%u ran=%u wall=%u", which, static_cast<unsigned long long>(loop_t0 / 1000000),
+                        v.frame, v.gap, v.selected, v.age, v.capture, v.fence, v.wake, v.vic, v.prepare, v.overlap,
+                        v.nvwait, v.copy, v.drain, v.audio, v.report, v.header, v.post,
+                        v.cpu.core, v.cpu.idle_us, v.cpu.ran_us, v.cpu.wall_us);
+            };
+            auto log_intervals = [&](const char *phase, const FrameIntervals &game, u64 elapsed, u32 presented) {
+                const u32 samples = done ? done : 1;
+                LogLine("   nvstream cadence %s: perf5 %s %ux%u start_ms=%llu ms=%llu sent=%u presented=%u skipped=%u errors=%u direct=%u pin_fail=%u"
+                        " read_us=%llu age_us=%llu work50=%u gaps/p95ms/p99ms/>50ms/>100ms/maxus (p capped at 100 ms): game %u/%u/%u/%u/%u/%llu post %u/%u/%u/%u/%u/%llu",
+                        phase, g_tx_net ? "TCP" : "USB", L.w, L.h,
+                        static_cast<unsigned long long>(loop_t0 / 1000000), static_cast<unsigned long long>(elapsed / 1000000),
+                        sent, presented, dropped, errs, s.ip_frames, s.ip_fails,
+                        static_cast<unsigned long long>(s_read / samples / 1000), static_cast<unsigned long long>(s_age / samples / 1000), n_stalls,
+                        game.count, game.PercentileMs(95), game.PercentileMs(99), game.over50, game.over100,
+                        static_cast<unsigned long long>(game.max_gap / 1000),
+                        posts.count, posts.PercentileMs(95), posts.PercentileMs(99), posts.over50, posts.over100,
+                        static_cast<unsigned long long>(posts.max_gap / 1000));
+                if (phase[0] != 'p') {   /* report and end, outside the regular progress logs */
+                    LogLine("   nvstream delays start_ms=%llu late=%u interrupted=%u selected50=%u capture50=%u wake5=%u"
+                            " vic25=%u encode25=%u transfer25=%u audio_packets=%u combined=%u",
+                            static_cast<unsigned long long>(loop_t0 / 1000000), delays.late, delays.interrupted,
+                            delays.selected_late, delays.capture_late, delays.wake_late, delays.vic_late,
+                            delays.encode_late, delays.transfer_late, audio_seq, batched);
+                    log_spike("worst", delays.worst);
+                    if (delays.worst.frame != delays.latest.frame) { log_spike("latest", delays.latest); }
+                    LogLine("   nvstream notify start_ms=%llu requested=%u active=%u polls=%u attempts=%u fallback=%u",
+                            static_cast<unsigned long long>(loop_t0 / 1000000), s.notify.requested ? 1u : 0u,
+                            s.notify.enabled ? 1u : 0u, s.notify.polls, s.notify.attempts, s.notify.fallback);
+                    LogLine("   nvstream load start_ms=%llu ran_us=%llu wall_us=%llu samples=%u core_changes=%u",
+                            static_cast<unsigned long long>(loop_t0 / 1000000), static_cast<unsigned long long>(cpu_ran_total),
+                            static_cast<unsigned long long>(cpu_wall_total), cpu_samples, cpu_changes);
+                    const auto probe = ProbeSnapshot();
+                    if (probe.live.frames) {
+                        LogLine("   nvstream probe start_ms=%llu window_ms=%u idle_frames=%u live_frames=%u idle_p99=%u live_p99=%u idle_max_us=%u live_max_us=%u",
+                                static_cast<unsigned long long>(loop_t0 / 1000000), static_cast<u32>(CaptureProbe::Window / 1000000),
+                                probe.idle.frames, probe.live.frames, probe.idle.p99_ms, probe.live.p99_ms, probe.idle.max_us, probe.live.max_us);
+                    }
+                }
+            };
+            auto snapshot = [&](const char *phase) {
+                LogLine("   nvstream %s: HOME enabled %u, detach %u, UI session %u, overlays %u, flip %u, blended frames %u, Tesla presents since boot %u",
+                        phase, static_cast<u32>(g_ui_stream_armed), static_cast<u32>(g_detach_on_home),
+                        static_cast<u32>(g_ui_session_active.load(std::memory_order_relaxed)), static_cast<u32>(OverlaysArmed()),
+                        s.present_flip, s.blended_frames, g_tesla_presents.load(std::memory_order_relaxed));
+                if (!timing) { return; }
+                log_intervals(phase, PresentTiming(false), armTicksToNs(armGetSystemTick()) - loop_t0,
+                              g_queue_count.load(std::memory_order_relaxed) - q0);
+            };
+            CompositeClock composite;
             /* One encode "in flight": submitted, not yet collected. Collecting
              * it waits for NVENC, then sends the frame exactly as before. */
-            struct InFlight { bool active; u32 i; u32 pic; u32 fence; u64 t_submit; bool is_idr; u32 pos; u64 present_ns, rn, vic_ns, t0, t1, flush_ns; u32 crop = 0; bool center = false; };
+            struct InFlight {
+                bool active; u32 i; u32 pic; u32 fence; u64 t_submit; bool is_idr; u32 pos;
+                u64 present_ns, rn, vic_ns, t0, t1, flush_ns;
+                u32 crop = 0; bool center = false;
+                u64 fence_ns = 0, sleep_ns = 0, viewer_ns = 0;
+            };
             u64 w_read = 0, w_flush = 0, w_vic = 0, w_enc = 0, w_fence0 = 0;
             u64 w_u_wait = 0, w_u_audio = 0, w_u_hdr = 0, w_u_post = 0;   /* v0.7.21: where the USB time of a frame goes */
             u32 w_u_audio_n = 0, w_u_n = 0;
@@ -8703,12 +8936,13 @@ namespace ams::mitm::applet {
             u64 sp_copied = 0, sp_submit = 0, sp_enc = 0, sp_sent = 0;
             u32 sp_n = 0;
             /* true: stop the loop (why/end set) */
-            auto collect = [&](InFlight &f) -> bool {
-                f.active = false;
+            auto collect = [&](InFlight &f, bool poll_only = false) -> bool {
                 const u64 w0 = armTicksToNs(armGetSystemTick());
                 nvenc_pic_stat_s st = {};
                 u64 en = 0;
-                const int r = NvfWaitDone(s.x, f.pic, f.fence, f.t_submit, std::addressof(st), std::addressof(en));
+                const int r = NvfWaitDone(s.x, f.pic, f.fence, f.t_submit, std::addressof(st), std::addressof(en), poll_only);
+                if (r == NvfPending) { return false; }
+                f.active = false;
                 if (r == 2) {
                     g_vic_quiet = false;
                     if (s.Stall("nvstream", f.is_idr ? "stream (IDR)" : "stream (P)")) { why = "NVENC was late - restarting"; end = StreamEnd::Failed; return true; }
@@ -8758,21 +8992,43 @@ namespace ams::mitm::applet {
                     if (bytes > m_bytes) { m_bytes = bytes; }
                     return false;
                 }
-                /* the previous transfer has had this whole frame to finish in */
+                /* Only the OTHER stage can be in flight. Stage this picture
+                 * while USB or the TCP writer drains the previous payload.
+                 * The header and audio scratch still wait for completion. */
+                u8 *const stage = g_stream_stage[parity];
+                armDCacheFlush(s.x.a + L.off_bits, bytes);
+                std::memcpy(stage + HdrsLen, s.x.a + L.off_bits, bytes);
+                const u32 video = static_cast<u32>(HdrsLen + bytes);
+                u32 payload = video;
+                const u64 t3c = armTicksToNs(armGetSystemTick());
                 if (pending) {
                     size_t got = 0;
-                    if (!UsbWaitAsync(urb, std::addressof(got))) { pending = false; why = "USB transfer did not complete (viewer gone?)"; end = StreamEnd::ViewerGone; return true; }
+                    if (!UsbWaitAsync(urb, std::addressof(got)) || got != pending_bytes) {
+                        pending = false;
+                        why = "payload transfer incomplete (viewer gone?)";
+                        end = StreamEnd::ViewerGone;
+                        return true;
+                    }
                     ++sent;
                     pending = false;
                 }
                 const u64 t3w = armTicksToNs(armGetSystemTick());
-                w_u_wait += t3w - t3;
-                /* v0.3: the game audio since the last frame, as its own packet -
-                 * nothing else is in flight on the endpoint at this point.
-                 * flags bit 3: 16-bit stereo PCM; width = rate, height = channels. */
+                w_u_wait += t3w - t3c;
+                /* SFTB is negotiated over USB. Fall back to separate PCM
+                 * on a full stage, for network viewers and across a long
+                 * interruption where a different viewer may have joined. */
                 if (live && g_audio_active.load(std::memory_order_relaxed)) {
-                    const size_t an = g_audio_stage != nullptr ? AudioTake(g_audio_stage, AudioStageSize) : 0;
-                    if (an != 0) {
+                    static_assert(AudioStageSize == SFT_AV_MAX_PCM);
+                    const bool batch = !g_tx_net && g_usb_batch_av.load(std::memory_order_relaxed) &&
+                                       t3w - t3c <= UINT64_C(500000000) && sft_av_room(StreamStageSize, video);
+                    u8 *const dst = batch ? stage + sft_av_offset(video) : g_audio_stage;
+                    const size_t an = dst != nullptr ? AudioTake(dst, AudioStageSize) : 0;
+                    if (an && batch) {
+                        payload = static_cast<u32>(sft_av_finish(stage, StreamStageSize, video, an));
+                        if (!payload) { why = "invalid combined frame"; end = StreamEnd::Failed; return true; }
+                        ++audio_seq;
+                        ++batched;
+                    } else if (an) {
                         SftHdrWire ah = {};
                         ah.magic = 0x52544653u;
                         ah.version = 2;
@@ -8786,16 +9042,17 @@ namespace ams::mitm::applet {
                             !UsbSendBuffer(g_audio_stage, an, std::addressof(as))) {
                             why = "USB audio send failed (viewer gone?)"; end = StreamEnd::ViewerGone; return true;
                         }
-                        audio_bytes += an;
-                        w_u_audio += armTicksToNs(armGetSystemTick()) - t3w; ++w_u_audio_n;
                     }
+                    if (an) { audio_bytes += an; ++w_u_audio_n; }
                 }
-                /* v0.7.24: Report a problem - a piece of the log a frame, while asked */
-                if (!ViewerReportPump(ReportLink::Stream, 1)) { why = "USB report send failed (viewer gone?)"; end = StreamEnd::ViewerGone; return true; }
                 const u64 t4 = armTicksToNs(armGetSystemTick());
-                armDCacheFlush(s.x.a + L.off_bits, bytes);
-                std::memcpy(g_stream_stage[parity] + HdrsLen, s.x.a + L.off_bits, bytes);
-                const u32 payload = static_cast<u32>(HdrsLen + bytes);
+                w_u_audio += t4 - t3w;
+                /* v0.7.24: Report a problem - a piece of the log a frame, while asked */
+                if (!ViewerReportPump(ReportLink::Stream, 1, [](void *p) {
+                        (*static_cast<decltype(snapshot) *>(p))("report");
+                    }, std::addressof(snapshot))) {
+                    why = "USB report send failed (viewer gone?)"; end = StreamEnd::ViewerGone; return true;
+                }
                 const u64 t5 = armTicksToNs(armGetSystemTick());
                 const u64 age = (f.present_ns != 0 && t5 > f.present_ns) ? t5 - f.present_ns : 0;
                 if (age != 0) { ab_age_sum += age; ++ab_age_n; ab_read_sum += f.rn; if (age > ab_age_max) { ab_age_max = age; } }
@@ -8806,9 +9063,12 @@ namespace ams::mitm::applet {
                 SftHdrWire h = {};
                 h.magic = 0x52544653u;        /* "SFTR" */
                 h.version = 2;
-                h.flags = static_cast<u16>(2 | (f.is_idr ? 4 : 0) | (f.crop != 0 ? 32 : 0) | (f.crop != 0 && f.center ? 64 : 0) | VPadHdrFlag());   /* bit 1: H.264 AU; bit 2: IDR; bit 5: crop; bit 6: it is centred; v0.7.20 bit 7: send the controller */
+                h.flags = static_cast<u16>((payload == video ? 2u : SFT_FLAG_AV) | (f.is_idr ? 4 : 0) |
+                                         (f.crop != 0 ? 32 : 0) | (f.crop != 0 && f.center ? 64 : 0) | VPadHdrFlag());
                 h.width = L.w; h.height = L.h;
-                h.stride = static_cast<u32>(age / 1000);               /* M85: console-side age, us */
+                // The wire age describes this composite, even if the game stopped
+                // drawing. The diagnostic counters above still measure the game.
+                h.stride = f.viewer_ns && t5 > f.viewer_ns ? static_cast<u32>((t5 - f.viewer_ns) / 1000) : 0;
                 h.length = payload;
                 h.block_h_log2 = f.crop;      /* v0.7.16: with bit 5, the part of the picture to show (w << 16 | h, from the top left) */
                 h.kind = f.i;                 /* frame number */
@@ -8817,20 +9077,29 @@ namespace ams::mitm::applet {
                 if (!UsbSendBuffer(g_usb_hdr, sizeof(SftHdrWire), std::addressof(hs))) { why = "USB header send failed (viewer gone?)"; end = StreamEnd::ViewerGone; return true; }
                 const u64 t5h = armTicksToNs(armGetSystemTick());
                 if (!UsbPostAsync(g_stream_stage[parity], payload, std::addressof(urb))) { why = "USB post failed"; end = StreamEnd::ViewerGone; return true; }
+                pending_bytes = payload;
                 w_u_hdr += t5h - t5; w_u_post += armTicksToNs(armGetSystemTick()) - t5h; ++w_u_n;
                 pending = true;
                 parity ^= 1;
                 last_sent = f.i;
                 const u64 t6 = armTicksToNs(armGetSystemTick());
+                if (timing) { posts.Add(t6); }
                 /* M86b: a USB wait this long means the reader changed (Run L:
                  * a viewer reopened inside the 5 s timeout and joined mid-GOP).
                  * Start the next frame from an IDR so it decodes at once. */
-                if ((t4 - t3) > UINT64_C(500000000) || (t6 - t5) > UINT64_C(500000000)) { need_idr = true; ++viewer_gaps; }
+                if ((t5 - t3c) > UINT64_C(500000000) || (t6 - t5) > UINT64_C(500000000)) {
+                    need_idr = true;
+                    ++viewer_gaps;
+                    if (!g_tx_net) {
+                        g_usb_batch_av.store(false, std::memory_order_relaxed);
+                        g_usb_present_events.store(false, std::memory_order_relaxed);
+                    }
+                }
 
                 ++done;
                 if (done == 1) { LogDefer(false); }   /* v0.7.14: the hand-over's lines, now the picture is back */
                 ++w_n; w_read += f.rn; w_flush += f.flush_ns; w_vic += f.vic_ns; w_enc += enc_wait; LiveFrameSent(f.rn, f.vic_ns);
-                s_read += f.rn; s_vic += f.vic_ns; s_enc += enc_wait; s_copy += t5 - t4; s_usb += (t4 - t3) + (t6 - t5);
+                s_read += f.rn; s_vic += f.vic_ns; s_enc += enc_wait; s_copy += t3c - t3; s_usb += (t5 - t3c) + (t6 - t5);
                 s_bytes += bytes;
                 if (f.is_idr) { s_bytes_i += bytes; ++n_i; } else { s_bytes_p += bytes; ++n_p; }
                 s_age += age;
@@ -8841,16 +9110,21 @@ namespace ams::mitm::applet {
                 u32 c_wall = 0, c_idle = 0, c_ran = 0;
                 s32 c_core = -1;
                 cpu_sample(std::addressof(c_wall), std::addressof(c_idle), std::addressof(c_ran), std::addressof(c_core));
+                if (timing) {
+                    delays.Add(f.i, { f.present_ns, f.t1, f.t1 + f.vic_ns, f.t_submit, w0, t3, t3c,
+                                      t3w, t4, t5, t5h, t6 },
+                               f.fence_ns, f.sleep_ns, { c_wall, c_idle, c_ran, c_core });
+                }
                 if (f.rn > m_read) { m_read = f.rn; }
                 if (f.vic_ns > m_vic) { m_vic = f.vic_ns; }
                 if (enc_wait > m_enc) { m_enc = enc_wait; }
-                if (t4 - t3 > m_usbw) { m_usbw = t4 - t3; }
-                if (t5 - t4 > m_copy) { m_copy = t5 - t4; }
+                if (t3w - t3c > m_usbw) { m_usbw = t3w - t3c; }
+                if (t3c - t3 > m_copy) { m_copy = t3c - t3; }
                 if (work > UINT64_C(50000000)) {
                     if (n_stalls < 8) {
                         stalls[n_stalls] = { f.i, static_cast<u32>(f.rn / 1000), static_cast<u32>(f.vic_ns / 1000),
-                                             static_cast<u32>(enc_wait / 1000), static_cast<u32>((t4 - t3) / 1000),
-                                             static_cast<u32>((t5 - t4) / 1000), (f.t0 - loop_t0) / 1000000, c_wall, c_idle, c_ran, c_core };
+                                             static_cast<u32>(enc_wait / 1000), static_cast<u32>((t3w - t3c) / 1000),
+                                             static_cast<u32>((t3c - t3) / 1000), (f.t0 - loop_t0) / 1000000, c_wall, c_idle, c_ran, c_core };
                     }
                     ++n_stalls;
                 }
@@ -8862,8 +9136,9 @@ namespace ams::mitm::applet {
              * (Run U: fences avg 4.7 ms of otherwise idle waiting) */
             bool hook_stop = false;
             auto hook = [&]() -> bool {
-                if (!fl.active || !NvfPollDone(s.x, fl.pic, fl.fence)) { return false; }
-                if (collect(fl)) { hook_stop = true; }
+                if (!fl.active) { return false; }
+                if (collect(fl, true)) { hook_stop = true; }
+                if (fl.active) { return false; }  /* pending, try again later */
                 ++early_collects;
                 return true;
             };
@@ -8871,7 +9146,7 @@ namespace ams::mitm::applet {
             u64 o_t0 = loop_t0;
             u32 o_sent0 = 0, o_q0 = q0;
             for (u32 i = 0; i < nframes; ++i) {
-                u64 rn = 0; u32 sg = 0;
+                u64 rn = 0;
                 const u64 t0 = armTicksToNs(armGetSystemTick());
                 if (live && !g_stream_enabled.load(std::memory_order_relaxed)) { why = "turned off from the overlay"; end = StreamEnd::Disabled; break; }
                 if (live && g_applet_needs_memory.load(std::memory_order_relaxed)) { why = "an applet needs the memory"; end = StreamEnd::Disabled; break; }
@@ -8882,7 +9157,7 @@ namespace ams::mitm::applet {
                  * pause queueBuffer. Detach when HOME button / Album / applet
                  * confirms, or after home_fallback_ms (5 s, same as v0.7.16). */
                 /* v0.7.14: streaming the HOME menu and a game comes to the front */
-                if (live && g_ui_session_active.load(std::memory_order_relaxed) && g_game_presented_in_ui.load(std::memory_order_relaxed)) {
+                if (live && UiGameReturned()) {
                     why = "a game is on screen"; end = StreamEnd::GameGone; break;
                 }
                 if (live && g_detach_on_home && !g_ui_session_active.load(std::memory_order_relaxed)) {
@@ -8892,7 +9167,9 @@ namespace ams::mitm::applet {
                         const char *home_why = nullptr;
                         /* v0.7.17: 0.5 s with a web applet's menu over the game */
                         const bool web_fast = age_ms >= 500 && WebMenuUp();
-                        if (web_fast || HomeDetachShouldFire(age_ms, g_home_detach_ms, g_home_fallback_ms, std::addressof(home_why))) {
+                        if (web_fast || HomeDetachShouldFire(age_ms, g_home_detach_ms, g_home_fallback_ms, std::addressof(home_why), s.panel_hold.Active()) ||
+                            (age_ms < 50 && TapOverGame())) {
+                            if (!web_fast && !home_why) { home_why = "HOME button"; }
                             why = "HOME / game stopped presenting";
                             if (web_fast && home_why == nullptr) { home_why = "web menu over game"; }
                             LogLine("home: detach (%s) after present stall %llu ms (probe %u, fallback %u)",
@@ -8961,12 +9238,24 @@ namespace ams::mitm::applet {
                     s.idle_work = { [](void *p) -> bool { return (*static_cast<decltype(hook) *>(p))(); }, std::addressof(hook) };
                 }
                 s.ip_hold = live && ShotRequestPending();   /* a screenshot needs the copy */
-                const bool got = s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg), std::addressof(dropped));
-                if (got && early) { s.idle_work.Poll(); }   /* NVENC done during the copy: send before the VIC */
+                /* A key request can arrive after setup or be revoked at any time.
+                 * Open the private event at most once per game session. */
+                const bool event_request = timing && (g_present_events || (!g_tx_net &&
+                    !g_ui_session_active.load(std::memory_order_relaxed) && g_usb_present_events.load(std::memory_order_relaxed)));
+                s.notify.Request(event_request, [&] {
+                    const bool opened = s.present_event.Open();
+                    LogLine("   nvstream: present events %s", opened ? "ready" : "unavailable, using polling");
+                    return opened;
+                });
+                const u64 fence_before = s.fence_wait_sum;
+                s.capture_sleep_max = 0;
+                const bool got = s.Capture(dbg, slot_base, std::addressof(rn), nullptr, std::addressof(dropped));
+                /* A send can block. Never hold the game's slot across it. */
+                if (got && early && !s.pin.handle) { s.idle_work.Poll(); }
                 s.idle_work = {};
                 s.early_poll = false;
                 s.mid_poll = false;
-                if (hook_stop) { break; }
+                if (hook_stop) { s.Unpin(); break; }
                 if (!got) { why = SlotReadFailure(); if (live) { GameLeft(); } end = StreamEnd::GameGone; break; }
                 const u64 present_ns = armTicksToNs(s.present_tick);
                 const u64 t1 = armTicksToNs(armGetSystemTick());
@@ -8976,7 +9265,9 @@ namespace ams::mitm::applet {
                 last_vic = i;
                 /* M99: a screenshot from the frame just read (the stream
                  * pauses while the PNG is written, ~0.5 s) */
-                if (live && TakeShotRequest()) { static_cast<void>(ShotFromSession(s)); }
+                /* A request arriving during an in-place capture needs the next
+                 * frame's copy, not the last pixels left in the staging area. */
+                if (s.ip_hold && TakeShotRequest()) { static_cast<void>(ShotFromSession(s)); }
                 const u64 t2 = armTicksToNs(armGetSystemTick());
 
                 /* collect frame i-1 before touching the setups or the bitstream */
@@ -9038,7 +9329,7 @@ namespace ams::mitm::applet {
                  * second (creeper3010, #7) - the P frames get those bits instead.
                  * exp/net-ethernet: wired uses 60 so mid-join / seek recovers
                  * faster without the Wi-Fi stall risk. */
-                if (live && g_viewer_key_request.exchange(false, std::memory_order_relaxed)) { need_idr = true; ++key_requests; }
+                if (live && g_viewer_key_request.exchange(false, std::memory_order_acquire)) { need_idr = true; ++key_requests; }
                 /* Over USB nothing is lost either, and a viewer that needs a
                  * keyframe asks for one (SFTK) or gets one from the >500 ms
                  * gap when it (re)joins. A 720p IDR is ~15-20 P frames' worth
@@ -9077,7 +9368,9 @@ namespace ams::mitm::applet {
                     j.me_in  = mes[(pos - 1) & 1];
                     j.me_out = mes[pos & 1];
                 }
-                fl = InFlight{ true, i, pic++, 0, 0, pos == 0, pos, present_ns, rn, t2 - t1, t0, t1, s.last_flush_ns, s.dyn_out, s.dyn_center };
+                fl = InFlight{ true, i, pic++, 0, 0, pos == 0, pos, present_ns, rn, t2 - t1, t0, t1, s.last_flush_ns,
+                               s.dyn_out, s.dyn_center, s.fence_wait_sum - fence_before, s.capture_sleep_max,
+                               composite.ForViewer(present_ns, t1, s.blended) };
                 if (NvfSubmit(s.x, fl.pic, j, std::addressof(fl.fence), std::addressof(fl.t_submit)) != 0) {
                     fl.active = false; why = "NVENC submit rejected"; end = StreamEnd::Failed; break;
                 }
@@ -9105,6 +9398,7 @@ namespace ams::mitm::applet {
                  * far it got */
                 if ((i + 1) % progress_every == 0) {
                     log_stalls();
+                    snapshot("progress");
                     {
                         const u64 wn = armTicksToNs(armGetSystemTick());
                         const u32 wd = w_n ? w_n : 1;
@@ -9210,11 +9504,12 @@ namespace ams::mitm::applet {
             }
             if (pending && end != StreamEnd::ViewerGone) {   /* a gone viewer's transfer was cancelled */
                 size_t got = 0;
-                if (UsbWaitAsync(urb, std::addressof(got))) { ++sent; }
+                if (UsbWaitAsync(urb, std::addressof(got)) && got == pending_bytes) { ++sent; }
             }
             g_vic_quiet = false;
             const u64 wall = armTicksToNs(armGetSystemTick()) - loop_t0;
             const u32 presented = g_queue_count.load(std::memory_order_relaxed) - q0;
+            const auto final_game = timing ? PresentTiming(true) : FrameIntervals{};
             const u32 nd = done ? done : 1;
             const u64 fps_x10 = wall ? static_cast<u64>(sent) * UINT64_C(10000000000) / wall : 0;
             const u64 game_x10 = wall ? static_cast<u64>(presented) * UINT64_C(10000000000) / wall : 0;
@@ -9226,6 +9521,11 @@ namespace ams::mitm::applet {
              * until the next stream's first frame is out. */
             if (end == StreamEnd::GameGone || end == StreamEnd::Reconfigure) { LogDefer(true); }
             LogLine("   nvstream: stopped: %s", why);
+            if (batched) { LogLine("   nvstream: USB combined audio/video in %u of %u audio packets", batched, audio_seq); }
+            if (end == StreamEnd::ViewerGone) {
+                g_usb_batch_av.store(false, std::memory_order_relaxed);
+                g_usb_present_events.store(false, std::memory_order_relaxed);
+            }
             if (end == StreamEnd::ViewerGone) { g_viewer_crop.store(false, std::memory_order_relaxed); g_size_lock.store(0, std::memory_order_relaxed); }   /* v0.7.16: the next viewer says again */
             if (s.center_frames != 0) {   /* v0.7.16 */
                 LogLine("   nvstream: a centred crop in %u frames (the viewer showed only the middle)", s.center_frames);
@@ -9262,11 +9562,16 @@ namespace ams::mitm::applet {
                     static_cast<unsigned long long>(fps_x10 / 10), static_cast<unsigned long long>(fps_x10 % 10),
                     static_cast<unsigned long long>(game_x10 / 10), static_cast<unsigned long long>(game_x10 % 10),
                     dropped, errs);
+            if (timing) { log_intervals("session", final_game, wall, presented); }
             LogLine("   nvstream: per frame avg us: read+flush %llu  VIC %llu  NVENC %llu  copy %llu  usb %llu; worst work %llu us",
                     static_cast<unsigned long long>(s_read / nd / 1000), static_cast<unsigned long long>(s_vic / nd / 1000),
                     static_cast<unsigned long long>(s_enc / nd / 1000), static_cast<unsigned long long>(s_copy / nd / 1000),
                     static_cast<unsigned long long>(s_usb / nd / 1000), static_cast<unsigned long long>(m_work / 1000));
             if (g_stream_inplace) { LogLine("   nvstream: in place: %u frames, %u pin failures", s.ip_frames, s.ip_fails); }
+            LogLine("   nvstream: present wait: %u waits, %u encode polls, %u timeouts (50 ms), %u fresher picks after a fence wait",
+                    s.present_wait.waits, s.present_wait.polls, s.present_wait.timeouts, s.pick_refreshed);
+            LogLine("   nvstream: NVENC polls: %u fence reads, %u skipped while waiting for the picture index",
+                    s.x.polls.fence_reads, s.x.polls.tag_misses);
             LogLine("   nvstream: avg %llu B/frame (max %llu) -> %llu Mbps at the achieved rate; %u IDR avg %llu B, %u P avg %llu B; clock re-ensured %u time(s)",
                     static_cast<unsigned long long>(s_bytes / nd), static_cast<unsigned long long>(m_bytes),
                     static_cast<unsigned long long>(wall ? s_bytes * 8 * 1000 / wall : 0),
@@ -9292,11 +9597,7 @@ namespace ams::mitm::applet {
                     static_cast<unsigned long long>(m_read / 1000), static_cast<unsigned long long>(m_vic / 1000),
                     static_cast<unsigned long long>(m_enc / 1000), static_cast<unsigned long long>(m_usbw / 1000),
                     static_cast<unsigned long long>(m_copy / 1000), n_stalls, viewer_gaps);
-            for (u32 k = n_stalls_logged; k < (n_stalls < 8 ? n_stalls : 8); ++k) {
-                LogLine("   nvstream: STALL at frame %u (+%llu ms): read %u us, VIC %u us, NVENC %u us, waiting for the previous USB transfer %u us, copy %u us; core %d idle %u us, this thread ran %u us, of %u us",
-                        stalls[k].frame, static_cast<unsigned long long>(stalls[k].at_ms), stalls[k].read_us, stalls[k].vic_us,
-                        stalls[k].enc_us, stalls[k].usbw_us, stalls[k].copy_us, stalls[k].core, stalls[k].idle_us, stalls[k].ran_us, stalls[k].wall_us);
-            }
+            log_stalls();
             DebugPumpLogStats("nvstream");
             if (size_changes != 0) { LogLine("   nvstream: ended to restart at the game's new picture size"); }
             if (key_requests != 0) { LogLine("   nvstream: %u keyframe(s) the viewer asked for (a new decoder, a recording)", key_requests); }
@@ -9357,8 +9658,8 @@ namespace ams::mitm::applet {
             u32 hz = 0;
             if (!s.EnsureClock("nvp", std::addressof(hz))) { LogLine("   nvp: NOT submitting - NVENC clock not established"); VicStage("np:no_clock"); return; }
             {
-                u64 rn = 0; u32 sg = 0;
-                if (!s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg))) { LogLine("   nvp: %s", SlotReadFailure()); return; }
+                u64 rn = 0;
+                if (!s.Capture(dbg, slot_base, std::addressof(rn))) { LogLine("   nvp: %s", SlotReadFailure()); return; }
                 s.Decide("nvp");
             }
 
@@ -9379,8 +9680,8 @@ namespace ams::mitm::applet {
                  * offset that read as 19.2 dB of drift. 0x80000 is past the
                  * largest frame seen (314 KB). */
                 if (acc_cap - acc_len < 0x80000) { LogLine("   nvp: accumulator full after %u frames (%zu KB)", i, acc_len / 1024); break; }
-                u64 rn = 0; u32 sg = 0;
-                if (!s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg))) { LogLine("   nvp: %s at frame %u", SlotReadFailure(), i); break; }
+                u64 rn = 0;
+                if (!s.Capture(dbg, slot_base, std::addressof(rn))) { LogLine("   nvp: %s at frame %u", SlotReadFailure(), i); break; }
                 if (!s.Vic("np:vic")) { LogLine("   nvp: VIC did not complete at frame %u", i); break; }
                 NvfJob j;                          /* frame 0: the IDR job */
                 j.ref_out = refs[i & 1];
@@ -9492,8 +9793,8 @@ namespace ams::mitm::applet {
             };
 
             /* ---- frame 0 ---- */
-            u64 rn = 0; u32 sg = 0;
-            if (!s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg))) { LogLine("   nv1080: %s", SlotReadFailure()); VicStage("n1:read_FAILED"); return; }
+            u64 rn = 0;
+            if (!s.Capture(dbg, slot_base, std::addressof(rn))) { LogLine("   nv1080: %s", SlotReadFailure()); VicStage("n1:read_FAILED"); return; }
             s.Decide("nv1080");
             const bool upscaled = s.corner;
             if (upscaled) {
@@ -9572,7 +9873,7 @@ namespace ams::mitm::applet {
             u32 gop_done = 0;
             g_vic_quiet = true;
             for (u32 i = 0; i < GopN; ++i) {
-                if (!s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg))) { LogLine("   nv1080 GOP: %s at frame %u", SlotReadFailure(), i); break; }
+                if (!s.Capture(dbg, slot_base, std::addressof(rn))) { LogLine("   nv1080 GOP: %s at frame %u", SlotReadFailure(), i); break; }
                 if (!s.Vic("n1:gop")) { LogLine("   nv1080 GOP: VIC did not complete at frame %u", i); break; }
                 nvenc_pic_stat_s st = {};
                 u64 en = 0;
@@ -9615,7 +9916,7 @@ namespace ams::mitm::applet {
             g_vic_quiet = true;
             for (u32 i = 0; i < nframes; ++i) {
                 const u64 t0 = armTicksToNs(armGetSystemTick());
-                if (!s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg))) { LogLine("   nv1080: %s at timed frame %u", SlotReadFailure(), i); break; }
+                if (!s.Capture(dbg, slot_base, std::addressof(rn))) { LogLine("   nv1080: %s at timed frame %u", SlotReadFailure(), i); break; }
                 const u64 t1 = armTicksToNs(armGetSystemTick());
                 if (!s.Vic("n1:vic")) { LogLine("   nv1080: VIC did not complete at timed frame %u", i); break; }
                 const u64 t2 = armTicksToNs(armGetSystemTick());

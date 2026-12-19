@@ -25,7 +25,7 @@
  *   ./raw-view --file s.sft --paced --seconds 5   # v0.2: a recording through the LIVE
  *                              # pipeline (reader thread, decoder thread, vsync display)
  *                              # game audio (v0.3) plays on the default sound device; M mutes
- *   ./raw-view --file s.sft --paced --seconds 4 --stats full --shot hud.bmp
+ *   ./raw-view --file s.sft --paced --smooth-pacing --seconds 4 --stats full --shot hud.bmp
  *                              # v0.7.2: the stats overlay at a level (off/fps/graphs/full;
  *                              # O or F3 cycles it), and the last frame saved as BMP (tests)
  *   ./raw-view --no-zero-copy  # VAAPI frames are copied to memory and uploaded again
@@ -58,6 +58,12 @@
  *   ./raw-view --video-driver wayland       # force wayland (or x11) for this run
  *   ./raw-view --ui-debug      # log drag/focus/chrome hits to viewer.log (viewer.ini ui_debug=1)
  *   ./raw-view --app --report  # v0.7.24 (tests): Settings -> Report a problem once connected (4 s without)
+ *   ./raw-view --app --fullscreen --frame-trace timings.csv --pace-ab 45 --report
+ *     optional per-picture timings, off/on/on/off blocks, then normal play
+ *   ./raw-view --app --usb-batch  # ask compatible consoles to send PCM with the picture
+ *   ./raw-view --app --gpu-events # experimental USB fence notifications, includes batching
+ *   ./raw-view --app --d3d11-direct # Windows D3D11VA -> D3D11 renderer, no CPU readback
+ *   ./raw-view --app --vt-map    # macOS VideoToolbox -> read-only NV12 planes -> SDL
  *   SwitchFrameTap.exe --install-driver DIR  # v0.7.24: what the USB driver button runs elevated (winusb.h)
  *   Fullscreen / maximized picture place:
  *     Alt+drag = pan (clamped in-window), Ctrl+wheel = zoom, Ctrl+click = reset.
@@ -105,12 +111,16 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_syswm.h>
 #include "sdl_compat.h"        /* v0.7.15: sdl2-compat's SDL_RenderGetScale */
+#include "../../common/sft_batch.h"
 #ifdef SFT_H264
 #include <libavcodec/avcodec.h>
 #include <libavutil/error.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/pixdesc.h>
+#ifdef _WIN32
+#include "nv12_pool.h"
+#endif
 #endif
 
 #define SFT_VID 0x1209
@@ -562,10 +572,15 @@ static void size_video_window(SDL_Window *win, int width, int height)
  * and Windows (D3D11VA); macOS (VideoToolbox) still starts off until a Mac
  * user confirms it. It falls back to the CPU by itself. */
 #if defined(__APPLE__)
-static int g_hwdec = 0;
+#define DEFAULT_HWDEC 0
 #else
-static int g_hwdec = 1;
+#define DEFAULT_HWDEC 1
 #endif
+static int g_hwdec = DEFAULT_HWDEC;
+/* A launch option must survive prefs_load() without becoming a preference
+ * when an unrelated setting is saved. A change in Settings still wins. */
+static int g_hwdec_cli = -1;
+static int hwdec_enabled(void) { return g_hwdec_cli < 0 ? g_hwdec : g_hwdec_cli; }
 
 /* ---- v0.3: game audio ------------------------------------------------------
  * The console sends the sound since the last frame as its own packet before
@@ -643,6 +658,27 @@ static const char *ip_edit_for_menu(void);   /* NULL unless an address is being 
 #include "hud.h"               /* v0.7.2: the stats overlay (O / F3) */
 #include "picture.h"           /* v0.7.12: brightness, contrast... (P) */
 #include "zerocopy.h"          /* VAAPI frames drawn without a copy (Linux, EGL) */
+#if defined(_WIN32) && defined(SFT_H264)
+#include "d3d11_direct.h"
+static SDL_atomic_t g_direct_active;
+#elif defined(__APPLE__) && defined(SFT_H264)
+#include "vt_map.h"
+static SDL_atomic_t g_vt_active;
+#endif
+/* The UI owns preferences and launch overrides. The USB reader sees one
+ * atomic mode, so a request can never contain events without batching. */
+enum { USB_STANDARD, USB_BATCH, USB_EVENTS };
+static int g_usb_pref, g_usb_cli = -1;
+static SDL_atomic_t g_usb_mode, g_batch_received;
+static int usb_mode(void) { return g_usb_cli < 0 ? g_usb_pref : g_usb_cli; }
+#if defined(_WIN32) || defined(__APPLE__)
+#define SFT_FAST_UPLOAD 1
+#else
+#define SFT_FAST_UPLOAD 0
+#endif
+static int g_fast_pref, g_fast_cli = -1;
+static int fast_requested(void) { return g_fast_cli < 0 ? g_fast_pref : g_fast_cli; }
+static int g_fast_used; /* last presented frame, not just decoder capability */
 #include "update.h"            /* v0.7.14: the viewer updates itself from GitHub's releases */
 #include "winusb.h"            /* v0.7.24: the Windows viewer installs the Switch's USB driver */
 static libusb_device_handle *g_usb = NULL;
@@ -788,6 +824,9 @@ static void prefs_load(void)
         if (sscanf(line, "fsr_sharpness=%d", &hm) == 1 && hm >= 0 && hm <= 100) g_fsr_sharpness = hm;
         if (sscanf(line, "render_scale=%d", &hm) == 1 && (hm == 100 || hm == 150 || hm == 200 || hm == 300)) g_up_scale = hm;
         if (sscanf(line, "hwdec=%d", &hm) == 1) g_hwdec = hm != 0;
+        if (!strncmp(line, "usb_mode=", 9) && line[9] >= '0' && line[9] <= '2' &&
+            (line[10] == '\0' || line[10] == '\n' || line[10] == '\r')) g_usb_pref = line[9] - '0';
+        if (sscanf(line, "gpu_upload=%d", &hm) == 1 && (hm == 0 || hm == 1)) g_fast_pref = hm;
         if (sscanf(line, "lock_aspect=%d", &hm) == 1) g_lock_aspect = hm != 0;
         if (sscanf(line, "orientation=%d", &hm) == 1 &&
             (hm == 0 || hm == 90 || hm == 180 || hm == 270)) g_orient = hm;
@@ -913,6 +952,7 @@ static void prefs_save(void)
     fprintf(f, "volume=%d\n", SDL_AtomicGet(&g_volume));
     fprintf(f, "fsr_sharpness=%d\n", g_fsr_sharpness);
     fprintf(f, "smooth_pacing=%d\n", g_pacing);
+    fprintf(f, "usb_mode=%d\ngpu_upload=%d\n", g_usb_pref, g_fast_pref);
     fprintf(f, "render_scale=%d\n", g_up_scale);
     fprintf(f, "one_file_recording=%d\n", g_rec_one_file);
     pad_prefs_save(f);
@@ -1318,7 +1358,16 @@ static int read_exact(uint8_t *dst, size_t n, int ms)
  * nothing but read packets into this queue, so the cable is always drained;
  * the main thread decodes every packet and draws only the newest frame. */
 #define QN 8
-typedef struct { sft_hdr_t hdr; uint8_t *data; size_t cap; Uint64 t_hdr; } pkt_t;
+static const char *g_trace_path;
+static unsigned g_pace_block;
+static int g_start_fullscreen, g_report_after_ab;
+typedef struct {
+    Uint64 audio, body;
+    long underflows, resyncs;
+    uint32_t wire_bytes, pcm_bytes;
+    int batch;
+} wire_timing;
+typedef struct { sft_hdr_t hdr; uint8_t *data; size_t cap; Uint64 t_hdr; wire_timing timing; } pkt_t;
 static pkt_t g_q[QN];
 static int g_qh = 0, g_qn = 0, g_qmax = 0;
 static SDL_mutex *g_qm = NULL;
@@ -1405,7 +1454,11 @@ static void key_send_pending(void)
          * tries 150 ms apart. */
         static int tries = 0;
         int n = 0;
-        const int rc = libusb_bulk_transfer(g_usb, SFT_EP_OUT, (unsigned char *)msg, sizeof(msg_crop), &n, 20);
+        unsigned char request[20];
+        memcpy(request, msg, sizeof(msg_crop));
+        memcpy(request + sizeof(msg_crop), "SFTBSFTE", 8);
+        const int rc = libusb_bulk_transfer(g_usb, SFT_EP_OUT, request,
+                                             12 + 4 * SDL_AtomicGet(&g_usb_mode), &n, 20);
         if (rc == LIBUSB_ERROR_TIMEOUT && n == 0 && ++tries < 14) { SDL_AtomicSet(&g_want_key, 1); s_retry_at = SDL_GetTicks64() + 150; }
         else { tries = 0; s_retry_at = 0; }
     }
@@ -1425,9 +1478,17 @@ static int reader_main(void *arg)
      * waiting/paused menu is up. Over the network the console sends nothing
      * with no game on screen (status packets are USB-only today), so arming
      * on the HOME menu would reconnect every 5 s. */
-    Uint64 idle_since = 0;
+    Uint64 idle_since = 0, last_audio = 0;
+    uint32_t last_pcm = 0;
+    int batch_seen = 0, last_mode = -1;
+    sft_av_probe av_probe = {0};
     const Uint64 freq = SDL_GetPerformanceFrequency();
     while (!g_quit && !g_rd_stop && !g_lost) {
+        const int mode = SDL_AtomicGet(&g_usb_mode);
+        if (mode != last_mode) {
+            av_probe = (sft_av_probe){0};
+            last_mode = mode;
+        }
         key_send_pending();
         report_send_pending();
         sft_hdr_t hdr;
@@ -1466,6 +1527,8 @@ static int reader_main(void *arg)
             if (read_exact(abuf, hdr.length, 5000) != (int)hdr.length) continue;
             if (hdr.flags & SFT_FLAG_REPORT) { report_packet(abuf, hdr.length, hdr.height == 1); continue; }   /* v0.7.24 */
             if (hdr.flags & SFT_FLAG_STATUS) { status_packet(abuf, hdr.length); continue; }
+            last_audio = t;
+            last_pcm = hdr.length;
             audio_packet(abuf, hdr.length, hdr.width, hdr.height);
             rec_audio(abuf, hdr.length, hdr.width, hdr.height, t);
             continue;
@@ -1485,6 +1548,40 @@ static int reader_main(void *arg)
             p->data = d; p->cap = hdr.length;
         }
         if (read_exact(p->data, hdr.length, 5000) != (int)hdr.length) continue;
+        const Uint64 body = g_trace_path ? SDL_GetPerformanceCounter() : 0;
+        const uint32_t wire_bytes = hdr.length;
+        const int batch = (hdr.flags & SFT_FLAG_AV) != 0;
+        if (batch) {
+            uint32_t video;
+            size_t pcm;
+            if (hdr.version != 2 || (hdr.flags & (SFT_FLAG_H264 | SFT_FLAG_PACKED420 | SFT_FLAG_STATUS | SFT_FLAG_REPORT)) ||
+                !sft_av_split(p->data, wire_bytes, &video, &pcm)) {
+                fprintf(stderr, "invalid combined payload, requesting a keyframe\n");
+                key_request();
+                continue;
+            }
+            if (!batch_seen) { batch_seen = 1; fprintf(stderr, "stream: combined H.264 and PCM\n"); }
+            const uint8_t *samples = p->data + sft_av_offset(video);
+            /* Both consumers finish reading the PCM before FFmpeg's zero
+             * padding overwrites it. Recordings retain the old H.264 format. */
+            audio_packet(samples, (uint32_t)pcm, 48000, 2);
+            rec_audio(samples, (uint32_t)pcm, 48000, 2, t);
+            hdr.length = video;
+            hdr.flags = (uint16_t)((hdr.flags & ~SFT_FLAG_AV) | SFT_FLAG_H264);
+            last_audio = t;
+            last_pcm = (uint32_t)pcm;
+        }
+        if (SDL_AtomicGet(&g_batch_received) != batch) SDL_AtomicSet(&g_batch_received, batch);
+        if (mode != USB_STANDARD && g_usb && g_sock == SOCK_BAD && (hdr.flags & SFT_FLAG_H264) &&
+            sft_av_retry(&av_probe, batch, last_pcm != 0, SDL_GetTicks64())) {
+            fprintf(stderr, "stream: retrying combined audio and video request\n");
+            batch_seen = 0;
+            key_request();
+        }
+        if (g_trace_path)
+            p->timing = (wire_timing){last_audio, body, g_a_underruns, g_a_resyncs, wire_bytes, last_pcm, batch};
+        last_audio = 0;
+        last_pcm = 0;
         memset(p->data + hdr.length, 0, 64);
         p->hdr = hdr;
         p->t_hdr = t;
@@ -1503,6 +1600,8 @@ static void reader_start(void)
     if (!g_tx_m) g_tx_m = SDL_CreateMutex();
     g_qh = g_qn = 0;
     g_rd_stop = 0;
+    SDL_AtomicSet(&g_batch_received, 0);
+    SDL_AtomicSet(&g_usb_mode, usb_mode());
     SDL_AtomicSet(&g_console_takes_pad, 0);
     key_request();                     /* v0.7.13: tells the console this viewer can ask */
     g_rd = SDL_CreateThread(reader_main, "usb-reader", NULL);
@@ -1521,7 +1620,7 @@ static void reader_stop(void)
 }
 
 /* the oldest queued packet, copied out (waits up to ms); *left = still queued */
-static int reader_pop(sft_hdr_t *hdr, uint8_t **payload, size_t *cap, Uint64 *t_hdr, int ms, int *left)
+static int reader_pop(sft_hdr_t *hdr, uint8_t **payload, size_t *cap, Uint64 *t_hdr, int ms, int *left, wire_timing *timing)
 {
     SDL_LockMutex(g_qm);
     if (g_qn == 0) SDL_CondWaitTimeout(g_q_get, g_qm, (Uint32)ms);
@@ -1539,6 +1638,7 @@ static int reader_pop(sft_hdr_t *hdr, uint8_t **payload, size_t *cap, Uint64 *t_
     }
     *hdr = p->hdr;
     *t_hdr = p->t_hdr;
+    if (timing) *timing = p->timing;
     g_qh = (g_qh + 1) % QN;
     g_qn--;
     *left = g_qn;
@@ -1564,6 +1664,12 @@ static int reader_pending(void)
 typedef struct {
     AVCodecContext *c; AVPacket *pkt; AVFrame *frm, *swfrm;
     AVBufferRef *hwdev;
+#ifdef _WIN32
+    sft_nv12_pool readback;
+    int readback_failed;
+    AVBufferRef *render_device;  /* retained across decoder toggles */
+    int shared;
+#endif
     enum AVPixelFormat hwfmt;               /* AV_PIX_FMT_NONE: software */
     const char *hwname;                     /* "d3d11va", "videotoolbox", ... */
 } h264_t;
@@ -1619,7 +1725,13 @@ static int h264_open(h264_t *d, int low_latency, int threads, int hw)
             const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
             if (!cfg) break;
             if (cfg->device_type != h264_hw_order[k] || !(cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) continue;
-            if (av_hwdevice_ctx_create(&d->hwdev, h264_hw_order[k], NULL, NULL, 0) == 0) {
+#ifdef _WIN32
+            if (d->render_device && cfg->pix_fmt == AV_PIX_FMT_D3D11 && SDL_AtomicGet(&g_direct_active)) {
+                d->hwdev = av_buffer_ref(d->render_device);
+                d->shared = d->hwdev != NULL;
+            }
+#endif
+            if (d->hwdev || av_hwdevice_ctx_create(&d->hwdev, h264_hw_order[k], NULL, NULL, 0) == 0) {
                 d->hwfmt = cfg->pix_fmt;
                 d->hwname = av_hwdevice_get_type_name(h264_hw_order[k]);
                 d->c->hw_device_ctx = av_buffer_ref(d->hwdev);
@@ -1676,7 +1788,7 @@ static int h264_decode(h264_t *d, uint8_t *buf, int len, int64_t pts)
 {
     d->pkt->data = buf;
     d->pkt->size = len;
-    d->pkt->pts = pts;   /* the console's frame number, to pair output with arrival */
+    d->pkt->pts = pts;   /* pair decoder output with its input packet */
     int rc = avcodec_send_packet(d->c, d->pkt);
     if (rc < 0 && rc != AVERROR(EAGAIN)) return rc;
     rc = avcodec_receive_frame(d->c, d->frm);
@@ -1689,8 +1801,27 @@ static int h264_decode(h264_t *d, uint8_t *buf, int len, int64_t pts)
     }
 #endif
     if (d->hwfmt != AV_PIX_FMT_NONE && d->frm->format == d->hwfmt) {   /* back from the GPU, as NV12 */
+#ifdef _WIN32
+        if (d->shared && SDL_AtomicGet(&g_direct_active)) return 1;
+#elif defined(__APPLE__)
+        if (d->hwfmt == AV_PIX_FMT_VIDEOTOOLBOX && SDL_AtomicGet(&g_vt_active)) return 1;
+#endif
         av_frame_unref(d->swfrm);
+#ifdef _WIN32
+        const int pooled = !d->readback_failed && d->hwfmt == AV_PIX_FMT_D3D11 && d->frm->hw_frames_ctx &&
+            sft_nv12_prepare(&d->readback, d->swfrm, d->frm,
+                             (const AVHWFramesContext *)d->frm->hw_frames_ctx->data);
+#endif
         rc = av_hwframe_transfer_data(d->swfrm, d->frm, 0);
+#ifdef _WIN32
+        if (rc < 0 && pooled) {
+            /* Some drivers may require FFmpeg's own allocation layout. */
+            d->readback_failed = 1;
+            av_frame_unref(d->swfrm);
+            sft_nv12_close(&d->readback);
+            rc = av_hwframe_transfer_data(d->swfrm, d->frm, 0);
+        }
+#endif
         if (rc < 0) return rc;
         av_frame_copy_props(d->swfrm, d->frm);
         av_frame_unref(d->frm);
@@ -1707,6 +1838,11 @@ static void h264_close(h264_t *d)
 {
     av_frame_free(&d->frm);
     av_frame_free(&d->swfrm);
+#ifdef _WIN32
+    sft_nv12_close(&d->readback);
+    d->readback_failed = 0;
+    d->shared = 0;
+#endif
     av_packet_free(&d->pkt);
     avcodec_free_context(&d->c);
     av_buffer_unref(&d->hwdev);
@@ -1787,7 +1923,7 @@ static void ren_swap(SDL_Window **winp, SDL_Renderer **renp, SDL_Texture **texp)
 }
 
 /* ---- v0.7.12: what the keys, the settings drawer and the mouse do ------- */
-static int g_dec_reopen = 0;                  /* hardware decoding switched: the decoder thread reopens */
+static int g_dec_reopen; /* UI thread queues the final choice once per event loop */
 
 static void act_conn(int net)                 /* USB / network; a stream on the old one ends */
 {
@@ -2303,10 +2439,56 @@ static void act_volume(int volume)
     prefs_mark_dirty();
 }
 
+static void set_usb_mode(int mode)
+{
+    g_usb_cli = -1;
+    g_usb_pref = mode;
+    if (SDL_AtomicSet(&g_usb_mode, mode) != mode && g_conn == CONN_USB)
+        key_request(); /* renegotiate on the running reader, including turning it off */
+}
+
+static void act_usb_mode(int mode)
+{
+    set_usb_mode(mode);
+    prefs_save();
+}
+
+static void set_decode_mode(int hw, int fast)
+{
+    if (hwdec_enabled() != hw || fast_requested() != fast) g_dec_reopen = 1;
+    g_hwdec_cli = g_fast_cli = -1;
+    g_hwdec = hw;
+    g_fast_pref = fast;
+}
+
+static void act_fast(int on)
+{
+    set_decode_mode(on || hwdec_enabled(), on);
+    prefs_save();
+}
+
+static int performance_profile(void)
+{
+    if (!g_pacing && hwdec_enabled() == DEFAULT_HWDEC && !fast_requested() && usb_mode() == USB_STANDARD) return 0;
+    if (!g_pacing && hwdec_enabled() && (!SFT_FAST_UPLOAD || fast_requested()) && usb_mode() != USB_STANDARD) return 1;
+    return -1;
+}
+
+static void act_profile(int low)
+{
+    set_decode_mode(low || DEFAULT_HWDEC, low && SFT_FAST_UPLOAD);
+    g_pacing = 0;
+    /* Never opt into experimental fence notifications via a preset. */
+    set_usb_mode(low ? (usb_mode() == USB_EVENTS ? USB_EVENTS : USB_BATCH) : USB_STANDARD);
+    prefs_save();
+}
+
 static void act_hwdec(int on)
 {
-    if (on == g_hwdec) return;         /* v0.7.13: the choice already made - no decoder restart */
+    if (on == hwdec_enabled()) return; /* the choice already made - no decoder restart */
+    g_hwdec_cli = -1;
     g_hwdec = on;
+    if (!on) { g_fast_cli = -1; g_fast_pref = 0; }
     g_dec_reopen = 1;
     prefs_save();
     hud_toast(on ? "Hardware decoding on" : "Hardware decoding off - decoding on the CPU");
@@ -2956,36 +3138,52 @@ static int app_wait_device(libusb_context *ctx, SDL_Window *win, SDL_Renderer *r
  * the frames IN ORDER, one per display refresh (vsync). Only when more than
  * two are waiting does it drop the oldest - a two-frame latency cap instead
  * of throwing a burst away. Statistics are per second, not since the start. */
-#define FQ 6
+#define FQ (SFT_PACE_AHEAD + 2)
+typedef struct {
+    int64_t pts, token;
+    Uint64 rx, ready, decode;
+    wire_timing timing;
+    double age_ms;
+    uint32_t crop;
+    uint8_t mid, key;
+    float kb, decode_ms;
+} live_info;
+#include "frame_trace.h"
 static AVFrame *g_fq[FQ];
+static live_info g_info[FQ];          /* moves with the frame under g_fm */
 static int g_fh = 0, g_fn = 0;
+static long g_fifo_drops;             /* decoder evictions since last display pick, under g_fm */
 static SDL_mutex *g_fm = NULL;
+/* Renderer objects stay on the UI thread. Hand the decoder a complete
+ * replacement configuration, keeping only the newest pending request. */
+static SDL_atomic_t g_reopen_pending;
+static int g_next_hw;
+#ifdef _WIN32
+static AVBufferRef *g_next_device;
+static int direct_eligible(void)
+{
+    return fast_requested() && hwdec_enabled() && g_upscaler == UP_OFF && pic_neutral();
+}
+#endif
 static SDL_cond *g_f_put = NULL;
 static volatile int g_dec_stop = 0;
-static Uint64 g_t_rx[256];           /* header arrival per frame number */
-static double g_age_ms[256];         /* the console's own age of that frame */
-static uint32_t g_crop_wh[256];      /* v0.7.16: its dynamic-resolution crop (w << 16 | h), 0: all of it */
-static uint8_t g_crop_mid[256];      /* v0.7.16: that crop sits in the middle */
 
 /* v0.7.16: dynamic resolution (Super Mario Galaxy) - the console sends the
  * frame 1:1 and says which part the game drew; only that part is stretched
  * over the picture, as the Switch's screen does. Sets the crop for the
  * upscaler and repaints; 1 when this frame has one */
-static int frame_crop(const AVFrame *f, uint32_t W, uint32_t H)
+static int frame_crop(const live_info *info, uint32_t W, uint32_t H)
 {
-    const uint32_t c = g_crop_wh[f->pts & 255];
+    const uint32_t c = info->crop;
     const int cw = (int)(c >> 16) & ~1, ch = (int)(c & 0xFFFF) & ~1;
     const int ok = c != 0 && cw >= 64 && ch >= 64 && cw <= (int)W && ch <= (int)H && (cw < (int)W || ch < (int)H);
-    const int mid = ok && g_crop_mid[f->pts & 255];   /* Kingdom Hearts: the middle */
+    const int mid = ok && info->mid;   /* Kingdom Hearts: the middle */
     const int cx = mid ? (((int)W - cw) / 2) & ~1 : 0, cy = mid ? (((int)H - ch) / 2) & ~1 : 0;
     g_up_crop_w = ok ? cw : 0; g_up_crop_h = ok ? ch : 0;
     g_up_crop_x = cx; g_up_crop_y = cy;
     g_paint_crop = (SDL_Rect){ cx, cy, ok ? cw : 0, ok ? ch : 0 };
     return ok;
 }
-
-static float g_kb_pts[256], g_dec_pts[256];   /* v0.7.2 overlay: its size, its decode time */
-static unsigned char g_key_pts[256];          /* and whether it was a keyframe */
 
 /* counters the decoder writes and the display loop reads (benign races) */
 static volatile long s_packets = 0, s_decoded = 0, s_undecoded = 0, s_lost = 0, s_keyframes = 0, s_sessions = 1;
@@ -3001,41 +3199,66 @@ static int decoder_main(void *arg)
     SDL_SetThreadPriority(SDL_THREAD_PRIORITY_HIGH);   /* perf: decode is on the critical path of every frame */
     uint8_t *payload = NULL; size_t cap = 0;
     uint32_t last_kind = 0; int have_kind = 0;
+    /* A frame-threaded decoder can return the last picture of the previous
+     * stream after a sequence reset. Use a local token so the new stream
+     * cannot overwrite its metadata by reusing the same console number. */
+    int64_t token = 0;
+    live_info pending[256] = {0};
     const Uint64 freq = SDL_GetPerformanceFrequency();
     while (!g_quit && !g_dec_stop) {
         sft_hdr_t hdr; Uint64 t_hdr = 0; int left = 0;
-        if (!reader_pop(&hdr, &payload, &cap, &t_hdr, 50, &left)) continue;
+        wire_timing timing;
+        if (!reader_pop(&hdr, &payload, &cap, &t_hdr, 50, &left, &timing)) continue;
         s_packets++;
         s_bytes += hdr.length;
         if (a->rec) { fwrite(&hdr, 1, sizeof(hdr), a->rec); fwrite(payload, 1, hdr.length, a->rec); }
         if (!(hdr.flags & SFT_FLAG_H264)) { s_undecoded++; continue; }   /* the old raw formats: file replay only */
         if (have_kind && hdr.kind > last_kind + 1) s_lost += hdr.kind - last_kind - 1;
-        if (have_kind && hdr.kind < last_kind) { s_sessions++; fprintf(stderr, "\nnew stream session %ld (the console reattached)\n", (long)s_sessions); }
+        if (have_kind && hdr.kind < last_kind) {
+            s_sessions++; fprintf(stderr, "\nnew stream session %ld (the console reattached)\n", (long)s_sessions);
+        }
         last_kind = hdr.kind; have_kind = 1;
         if (a->es) fwrite(payload, 1, hdr.length, a->es);
         rec_video(&hdr, payload, t_hdr);
         if (hdr.flags & SFT_FLAG_KEY) s_keyframes++;
-        g_t_rx[hdr.kind & 255] = t_hdr;
-        g_age_ms[hdr.kind & 255] = (hdr.stride != 0 && hdr.stride < 10000000u) ? hdr.stride / 1000.0 : -1.0;
-        g_crop_wh[hdr.kind & 255] = (hdr.flags & SFT_FLAG_CROP) ? hdr.block_h_log2 : 0;
-        g_crop_mid[hdr.kind & 255] = (hdr.flags & SFT_FLAG_CROP_MID) != 0;
-        if (g_dec_reopen) {                    /* v0.7.12: hardware decoding switched in the drawer */
-            g_dec_reopen = 0;
+        /* Keep decoding the current GOP until the requested IDR arrives.
+         * Opening on a dependent frame would discard reference pictures. */
+        if ((hdr.flags & SFT_FLAG_KEY) && SDL_AtomicGet(&g_reopen_pending)) {
+            SDL_LockMutex(g_fm);
+            const int hw = g_next_hw;
+#ifdef _WIN32
+            AVBufferRef *device = g_next_device;
+            g_next_device = NULL;
+#endif
+            SDL_AtomicSet(&g_reopen_pending, 0);
+            SDL_UnlockMutex(g_fm);
             h264_close(a->dec);
-            key_request();                     /* v0.7.13: a new decoder starts at a keyframe */
-            if (h264_open(a->dec, 1, 1, g_hwdec) == 0) {
+#ifdef _WIN32
+            av_buffer_unref(&a->dec->render_device);
+            a->dec->render_device = device;
+#endif
+            if (h264_open(a->dec, 1, 1, hw) == 0) {
                 if (a->dec->hwname) snprintf(g_dec_name, sizeof(g_dec_name), "GPU (%s)", a->dec->hwname);
                 else snprintf(g_dec_name, sizeof(g_dec_name), "1 thread");
                 g_dec_mode = g_dec_name;
                 g_dec_low = 1; g_dec_fallback = 0;
+            } else {
+                fprintf(stderr, "decode: could not reopen H.264 decoder\n");
+                g_quit = 1;
+                break;
             }
         }
         const Uint64 d0 = SDL_GetPerformanceCounter();
-        const int got = h264_decode(a->dec, payload, (int)hdr.length, (int64_t)hdr.kind);
-        const double dm = (double)(SDL_GetPerformanceCounter() - d0) * 1000.0 / (double)freq;
-        g_kb_pts[hdr.kind & 255] = hdr.length / 1024.0f;
-        g_dec_pts[hdr.kind & 255] = (float)dm;
-        g_key_pts[hdr.kind & 255] = (hdr.flags & SFT_FLAG_KEY) != 0;
+        const int got = h264_decode(a->dec, payload, (int)hdr.length, ++token);
+        const Uint64 ready = SDL_GetPerformanceCounter();
+        const double dm = (double)(ready - d0) * 1000.0 / (double)freq;
+        pending[token & 255] = (live_info){
+            .pts = hdr.kind, .token = token, .rx = t_hdr, .decode = d0, .timing = timing,
+            .age_ms = (hdr.stride != 0 && hdr.stride < 10000000u) ? hdr.stride / 1000.0 : -1.0,
+            .crop = (hdr.flags & SFT_FLAG_CROP) ? hdr.block_h_log2 : 0,
+            .mid = (hdr.flags & SFT_FLAG_CROP_MID) != 0, .key = (hdr.flags & SFT_FLAG_KEY) != 0,
+            .kb = hdr.length / 1024.0f, .decode_ms = (float)dm
+        };
         s_dec_ms += dm;
         if (dm > s_dec_max) s_dec_max = dm;
         /* v0.7.11: one decode thread by default; if this PC cannot keep up
@@ -3078,8 +3301,16 @@ static int decoder_main(void *arg)
             av_frame_unref(g_fq[g_fh]);
             g_fh = (g_fh + 1) % FQ;
             g_fn--;
+            g_fifo_drops++;
         }
-        av_frame_move_ref(g_fq[(g_fh + g_fn) % FQ], a->dec->frm);
+        const int tail = (g_fh + g_fn) % FQ;
+        const int64_t output = a->dec->frm->pts;
+        live_info info = pending[output & 255];
+        if (info.token != output || !info.rx) info = (live_info){ .pts = -1, .rx = ready, .age_ms = -1.0 };
+        a->dec->frm->pts = info.pts;
+        info.ready = ready;
+        g_info[tail] = info;
+        av_frame_move_ref(g_fq[tail], a->dec->frm);
         g_fn++;
         SDL_CondSignal(g_f_put);
         SDL_UnlockMutex(g_fm);
@@ -3092,11 +3323,6 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
                     int low_latency, int threads, FILE *rec, FILE *es)
 {
     h264_t dec = {0};
-    if (h264_open(&dec, low_latency, threads, g_hwdec) != 0) { fprintf(stderr, "libavcodec H.264 decoder unavailable\n"); return 1; }
-    g_dec_low = low_latency || dec.hwname;
-    if (dec.hwname) { snprintf(g_dec_name, sizeof(g_dec_name), "GPU (%s)", dec.hwname); g_dec_mode = g_dec_name; }
-    else g_dec_mode = low_latency ? "1 thread" : "frame threads (--threads)";
-    fprintf(stderr, "decode: %s\n", dec.hwname ? g_dec_name : low_latency ? "one thread, no decoder delay" : "frame threads (--threads)");
     if (!win) {
         if (video_init() != 0) { fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return 1; }
         pad_init();                        /* v0.7.20 */
@@ -3113,6 +3339,29 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
         aspect_hook_window(win);
         apply_always_on_top(win);
     }
+#ifdef _WIN32
+    sft_d3d11_blit blit = {0};
+    int direct_wanted = direct_eligible();
+    if (direct_wanted) {
+        dec.render_device = sft_d3d11_device(ren);
+        SDL_AtomicSet(&g_direct_active, dec.render_device != NULL);
+        if (!dec.render_device) fprintf(stderr, "decode: shared D3D11 unavailable, using readback\n");
+    }
+#endif
+    if (h264_open(&dec, low_latency, threads, hwdec_enabled()) != 0) {
+        fprintf(stderr, "libavcodec H.264 decoder unavailable\n");
+        h264_close(&dec);
+#ifdef _WIN32
+        av_buffer_unref(&dec.render_device);
+#endif
+        SDL_DestroyRenderer(ren);
+        SDL_DestroyWindow(win);
+        return 1;
+    }
+    g_dec_low = low_latency || dec.hwname;
+    if (dec.hwname) { snprintf(g_dec_name, sizeof(g_dec_name), "GPU (%s)", dec.hwname); g_dec_mode = g_dec_name; }
+    else g_dec_mode = low_latency ? "1 thread" : "frame threads (--threads)";
+    fprintf(stderr, "decode: %s\n", dec.hwname ? g_dec_name : low_latency ? "one thread, no decoder delay" : "frame threads (--threads)");
     watchdog_start();
     /* v0.3: the sound device (opened paused; audio_packet starts it) */
     if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
@@ -3145,6 +3394,9 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
     if (SDL_GetRendererInfo(ren, &ri) == 0) {
         fprintf(stderr, "renderer: %s%s\n", ri.name, (ri.flags & SDL_RENDERER_PRESENTVSYNC) ? ", vsync" : ", NO vsync");
     }
+    g_fh = g_fn = 0;
+    g_fifo_drops = 0;
+    g_view_intervals = (sft_view_intervals){0};
     for (int i = 0; i < FQ; i++) g_fq[i] = av_frame_alloc();
     if (!g_fm) { g_fm = SDL_CreateMutex(); g_f_put = SDL_CreateCond(); }
     rec_init(g_rec_dir, g_mp4);
@@ -3156,14 +3408,28 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
         else fprintf(stderr, "decode: zero-copy unavailable - %s\n", zc.why);
     }
 #endif
+#ifdef __APPLE__
+    AVFrame *vt = av_frame_alloc();
+    int vt_logged = 0;
+    SDL_AtomicSet(&g_vt_active, vt && fast_requested() && hwdec_enabled());
+#endif
+    g_dec_reopen = 0; /* changes on the waiting screen were applied at open */
     dec_args_t da = { &dec, rec, es };
     g_dec_stop = 0;
     SDL_Thread *dth = SDL_CreateThread(decoder_main, "decoder", &da);
 
     SDL_Texture *tex = NULL;
     AVFrame *show = av_frame_alloc();
+    sft_pacing pacing = {0};
+    frame_trace trace = {0};
+    if (!trace_begin(&trace, g_trace_path, g_pace_block, SDL_GetPerformanceFrequency())) {
+        fprintf(stderr, "frame trace disabled, keeping saved pacing\n");
+        if (g_report_after_ab) { g_report_after_ab = 0; g_report_cli = 1; }
+    }
+    if (g_start_fullscreen && !(SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN_DESKTOP))
+        act_fullscreen(win);
     uint32_t W = 0, H = 0;
-    int tex_nv12 = 0;
+    int tex_kind = 0;  /* 0 IYUV, 1 NV12, 2 retained D3D11 render target */
     const Uint64 freq = SDL_GetPerformanceFrequency();
     const Uint64 t_start = SDL_GetPerformanceCounter();
     Uint64 t_prev_show = 0, t_win = t_start, t_menu = 0;
@@ -3184,10 +3450,38 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             if (g_menu) menu_draw(ren); else viewer_repaint();
         }
         if (g_ren_swap) {                      /* v0.7.11: the upscaler wants the other renderer */
+#ifdef _WIN32
+            SDL_AtomicSet(&g_direct_active, 0);
+            sft_d3d11_close(&blit);
+            if (direct_wanted) g_dec_reopen = 1;
+#endif
             ren_swap(&win, &ren, &tex);
             W = H = 0;
             if (g_quit) break;
             if (g_menu) menu_draw(ren);
+        }
+#ifdef _WIN32
+        if (direct_eligible() != direct_wanted) g_dec_reopen = 1;
+#endif
+        if (g_dec_reopen) {
+            g_dec_reopen = 0;
+            g_fast_used = 0;
+#ifdef _WIN32
+            direct_wanted = direct_eligible();
+            AVBufferRef *device = direct_wanted ? sft_d3d11_device(ren) : NULL;
+            SDL_AtomicSet(&g_direct_active, device != NULL);
+#elif defined(__APPLE__)
+            SDL_AtomicSet(&g_vt_active, vt && fast_requested() && hwdec_enabled());
+#endif
+            SDL_LockMutex(g_fm);
+#ifdef _WIN32
+            av_buffer_unref(&g_next_device);
+            g_next_device = device;
+#endif
+            g_next_hw = hwdec_enabled();
+            SDL_AtomicSet(&g_reopen_pending, 1);
+            SDL_UnlockMutex(g_fm);
+            key_request();
         }
         if (g_run_secs > 0 && (double)(SDL_GetPerformanceCounter() - t_start) / (double)freq >= g_run_secs) break;
         if (g_lost) {
@@ -3229,47 +3523,55 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             }
             goto stats;
         }
-        while (g_fn > (g_pacing ? FQ - 2 : 2)) {   /* the latency cap: at most two frames behind (four while pacing) */
+        const Uint64 pick = trace.file ? SDL_GetPerformanceCounter() : 0;
+        const int smooth = trace_mode(&trace, pick, g_pacing);
+        skipped += g_fifo_drops;
+        w_skipped += g_fifo_drops;
+        g_fifo_drops = 0;
+        /* Keep one free slot for the decoder even at the pacing limit. */
+        while (g_fn > (smooth ? SFT_PACE_AHEAD + 1 : 2)) {
             av_frame_unref(g_fq[g_fh]);
             g_fh = (g_fh + 1) % FQ;
             g_fn--;
             skipped++; w_skipped++;
         }
+        const live_info info = g_info[g_fh];
         av_frame_move_ref(show, g_fq[g_fh]);
         g_fh = (g_fh + 1) % FQ;
         g_fn--;
-        SDL_UnlockMutex(g_fm);
+        const int depth = g_fn;
         /* v0.7.24 (#106 Okami HD at 30 fps looked like 24, #57 Mario Odyssey
          * stuttered only on the PC): a frame reaches the screen at the vsync
          * after it is decoded, and the console's time per frame varies (its
          * copy, the encoder, USB), so at 30 fps on a 60 Hz screen some frames
          * stayed 1 refresh, others 3. With "Smooth pacing" each frame is
          * shown at its present time on the console (arrival - the console's
-         * age of it) plus a delay most frames make (the 95th percentile of
-         * the last ~2 s) - the game's own rhythm, a little later. */
-        if (g_pacing && g_age_ms[show->pts & 255] >= 0) {
-            static double lat[128];
-            static int lat_n = 0, lat_i = 0;
-            const int k = (int)(show->pts & 255);
-            const double now_s = (double)SDL_GetPerformanceCounter() / (double)freq;
-            const double pres = (double)g_t_rx[k] / (double)freq - g_age_ms[k] / 1000.0;
-            const double l = now_s - pres;
-            if (l > 0.0 && l < 0.5) {
-                lat[lat_i] = l; lat_i = (lat_i + 1) % 128; if (lat_n < 128) lat_n++;
-                double sorted[128];
-                memcpy(sorted, lat, sizeof(double) * (size_t)lat_n);
-                for (int i = 1; i < lat_n; i++) { const double v = sorted[i]; int j = i - 1; while (j >= 0 && sorted[j] > v) { sorted[j + 1] = sorted[j]; j--; } sorted[j + 1] = v; }
-                const double d = sorted[(lat_n * 95) / 100 < lat_n ? (lat_n * 95) / 100 : lat_n - 1];
-                const double wait = pres + d - now_s;
-                if (wait > 0.001 && wait < 0.1) SDL_Delay((Uint32)(wait * 1000.0));
+         * age of it) plus a bounded margin learned at decode time. */
+        if (smooth && info.age_ms >= 0) {
+            const double ms = 1000.0 / (double)freq;
+            const unsigned wait = sft_pace_wait(&pacing, info.pts, info.rx * ms,
+                info.age_ms + (info.ready - info.rx) * ms,
+                info.age_ms + (SDL_GetPerformanceCounter() - info.rx) * ms, g_fn);
+            /* Wait against a single deadline. The condition releases the
+             * FIFO lock. Wake early under pressure, but keep a 30 fps
+             * stream paced if a second picture arrived in the same burst. */
+            if (wait) {
+                const Uint64 stop = SDL_GetPerformanceCounter() + (Uint64)wait * freq / 1000;
+                unsigned left = wait;
+                while (g_fn < SFT_PACE_AHEAD && left && !g_quit) {
+                    if (SDL_CondWaitTimeout(g_f_put, g_fm, left) != 0) break;
+                    const Uint64 now = SDL_GetPerformanceCounter();
+                    left = now >= stop ? 0 : (unsigned)((stop - now) * ms);
+                }
             }
-        }
+        } else sft_pace_reset(&pacing);
+        SDL_UnlockMutex(g_fm);
         /* v0.5: while the game is not on screen (HOME menu, suspended) the
          * console keeps re-sending its last frame, ageing: frames older than
          * 800 ms on the console are not new picture. Live frames are 5-60 ms
          * old; a loading stall that long does not last the 1.5 s the menu
          * waits for. (Recordings from before M85 carry no age: -1.) */
-        if (g_age_ms[show->pts & 255] > 800.0) {
+        if (info.age_ms > 800.0) {
             av_frame_unref(show);
             stale++;
             goto no_picture;
@@ -3286,7 +3588,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
 #ifdef SFT_ZEROCOPY
             if (show->format == AV_PIX_FMT_VAAPI) {   /* zerocopy.h */
                 if (g_zc_ready && pic_neutral() && (uint32_t)show->width == W && (uint32_t)show->height == H && tex
-                    && !frame_crop(show, W, H)) {    /* a dynamic-resolution crop is drawn from the copy */
+                    && !frame_crop(&info, W, H)) {    /* a dynamic-resolution crop is drawn from the copy */
                     SDL_RenderClear(ren);
                     zc_drawn = zc_draw(ren, show, (int)W, (int)H, g_upscaler);
                     if (!zc_drawn) { g_zc_ready = 0; fprintf(stderr, "\ndecode: zero-copy off - %s\n", zc.why); }
@@ -3303,31 +3605,86 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             }
             zc.last = zc_drawn;
 #endif
+            SDL_Texture *direct = NULL;
+            g_fast_used = 0;
+#ifdef _WIN32
+            if (show->format == AV_PIX_FMT_D3D11) {
+                if (SDL_AtomicGet(&g_direct_active) && g_upscaler == UP_OFF && pic_neutral()) {
+                    direct = sft_d3d11_update(&blit, ren, tex_kind == 2 ? tex : NULL, show);
+                }
+                if (!direct) {
+                    /* Also drain frames queued before a renderer or picture
+                     * change. The decoder resumes the normal pooled path. */
+                    if (SDL_AtomicSet(&g_direct_active, 0))
+                        fprintf(stderr, "decode: D3D11 direct off, using readback\n");
+                    AVFrame *m = av_frame_alloc();
+                    if (!m || av_hwframe_transfer_data(m, show, 0) < 0 || m->format != AV_PIX_FMT_NV12) {
+                        av_frame_free(&m);
+                        av_frame_unref(show);
+                        key_request();
+                        goto no_picture;
+                    }
+                    av_frame_copy_props(m, show);
+                    av_frame_unref(show);
+                    av_frame_move_ref(show, m);
+                    av_frame_free(&m);
+                }
+            }
+            g_fast_used = direct != NULL;
+            if (tex_kind == 2 && !direct) sft_d3d11_close(&blit);
+#elif defined(__APPLE__)
+            if (show->format == AV_PIX_FMT_VIDEOTOOLBOX) {
+                /* Map after pacing and stale-frame rejection. pic_apply
+                 * writes into its own scratch buffer. Metal reads only. */
+                const int mapped = sft_vt_prepare(vt, show, SDL_AtomicGet(&g_vt_active));
+                if (mapped <= 0 && SDL_AtomicSet(&g_vt_active, 0))
+                    fprintf(stderr, "decode: VideoToolbox mapping off, using transfer\n");
+                av_frame_unref(show);
+                if (mapped < 0) {
+                    key_request();
+                    goto no_picture;
+                }
+                g_fast_used = mapped > 0;
+                if (mapped && !vt_logged) {
+                    vt_logged = 1;
+                    fprintf(stderr, "decode: VideoToolbox mapped NV12\n");
+                }
+                av_frame_move_ref(show, vt);
+            }
+#endif
             const int nv12 = show->format == AV_PIX_FMT_NV12 || show->format == AV_PIX_FMT_VAAPI;   /* v0.7.11: from the GPU decoder */
-            if (!tex || (uint32_t)show->width != W || (uint32_t)show->height != H || nv12 != tex_nv12) {
-                if (tex) SDL_DestroyTexture(tex);
-                W = (uint32_t)show->width; H = (uint32_t)show->height; tex_nv12 = nv12;
+            const int kind = direct ? 2 : nv12;
+            if (!tex || (uint32_t)show->width != W || (uint32_t)show->height != H || kind != tex_kind) {
+                if (tex && tex != direct) SDL_DestroyTexture(tex);
+                W = (uint32_t)show->width; H = (uint32_t)show->height; tex_kind = kind;
                 /* Keep the user's window (and remembered geometry). Only auto-fit
                  * to the stream when nothing was saved and --window was not set. */
                 if (g_win_w > 0) SDL_SetWindowSize(win, g_win_w, g_win_h);
                 else if (!g_geom_valid &&
                          !(SDL_GetWindowFlags(win) & (SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_MAXIMIZED)))
                     size_video_window(win, (int)W, (int)H);
-                tex = SDL_CreateTexture(ren, nv12 ? SDL_PIXELFORMAT_NV12 : SDL_PIXELFORMAT_IYUV, SDL_TEXTUREACCESS_STREAMING, (int)W, (int)H);
+                tex = direct ? direct : SDL_CreateTexture(ren, nv12 ? SDL_PIXELFORMAT_NV12 : SDL_PIXELFORMAT_IYUV, SDL_TEXTUREACCESS_STREAMING, (int)W, (int)H);
                 SDL_RenderSetLogicalSize(ren, (int)W, (int)H);
-                fprintf(stderr, "\nstream: %ux%u H.264%s\n", W, H, nv12 ? " (NV12)" : "");
+                fprintf(stderr, "\nstream: %ux%u H.264%s\n", W, H, direct ? " (D3D11 direct)" : nv12 ? " (NV12)" : "");
             }
-            if (!zc_drawn) {
+            if (direct) {
+                SDL_RenderClear(ren);
+                frame_crop(&info, W, H);
+                view_video_copy(ren, tex, g_paint_crop.w ? &g_paint_crop : NULL);
+            } else if (!zc_drawn) {
             uint8_t *pd[3] = { show->data[0], show->data[1], show->data[2] };
             int pl[3] = { show->linesize[0], show->linesize[1], show->linesize[2] };
             pic_apply(pd, pl, (int)W, (int)H, nv12);   /* v0.7.12: P - nothing at the defaults */
             if (nv12) SDL_UpdateNVTexture(tex, NULL, pd[0], pl[0], pd[1], pl[1]);
             else SDL_UpdateYUVTexture(tex, NULL, pd[0], pl[0], pd[1], pl[1], pd[2], pl[2]);
             SDL_RenderClear(ren);
-            frame_crop(show, W, H);
+            frame_crop(&info, W, H);
             /* Custom pan/zoom/stretch needs output-space blit; skip GPU upscaler then. */
             if (!view_is_default() || !up_draw(ren, pd, pl, (int)W, (int)H, g_upscaler, nv12))   /* v0.7.11: U */
                 view_video_copy(ren, tex, g_paint_crop.w ? &g_paint_crop : NULL);
+#ifdef __APPLE__
+            av_frame_unref(show);  /* SDL and the Metal upscaler have finished reading the planes */
+#endif
             }
             if (rec_active()) {                /* v0.5: shown while recording (not in the file); v0.7.12: with the time */
                 ui_rec_badge(ren, (int)W, (int)H);
@@ -3359,14 +3716,23 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             const Uint64 now = SDL_GetPerformanceCounter();
             w_draw += (double)(now - r0) * 1000.0 / (double)freq;
             shown++; w_shown++;
-            const int k = (int)(show->pts & 255);
-            const double l = (double)(now - g_t_rx[k]) * 1000.0 / (double)freq;
+            const double l = (double)(now - info.rx) * 1000.0 / (double)freq;
             if (l >= 0 && l < 5000) { lat_sum += l; lat_n++; w_lat += l; w_lat_n++; if (l > lat_max) lat_max = l; }
-            if (g_age_ms[k] >= 0) { age_sum += g_age_ms[k]; age_n++; w_age += g_age_ms[k]; w_age_n++; if (g_age_ms[k] > age_max) age_max = g_age_ms[k]; }
+            if (info.age_ms >= 0) { age_sum += info.age_ms; age_n++; w_age += info.age_ms; w_age_n++; if (info.age_ms > age_max) age_max = info.age_ms; }
             {
                 const double gap = t_prev_show ? (double)(now - t_prev_show) * 1000.0 / (double)freq : 0.0;
                 if (gap > w_gap) w_gap = gap;
-                hud_frame((float)gap, (l >= 0 && l < 5000) ? (float)l : 0.0f, (float)g_age_ms[k], g_kb_pts[k], g_key_pts[k], g_dec_pts[k]);
+                trace_frame(&trace, &info, smooth, W, H, pick, r0, now, depth, skipped);
+                if (trace.file && trace.phase == 5)
+                    trace_end(&trace);
+                if (!trace.file && g_report_after_ab) {
+                    /* Snapshot the last complete block before a return to
+                     * the saved preference resets its interval history. */
+                    g_report_after_ab = 0;
+                    report_start();
+                }
+                sft_view_add(&g_view_intervals, info.pts, smooth, gap);
+                hud_frame((float)gap, (l >= 0 && l < 5000) ? (float)l : 0.0f, (float)info.age_ms, info.kb, info.key, info.decode_ms);
             }
             t_prev_show = now;
             av_frame_unref(show);
@@ -3430,13 +3796,16 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
         }
     }
 
+    trace_end(&trace);
     reader_stop();
     g_dec_stop = 1;
     SDL_WaitThread(dth, NULL);
+    skipped += g_fifo_drops;
     rec_join();                               /* v0.5: finish and close a recording */
     const double secs = (double)(SDL_GetPerformanceCounter() - t_start) / (double)freq;
     fprintf(stderr, "\n%ld packets, %ld decoded, %ld shown, %ld skipped (latency cap), %ld not decoded, %ld lost, %.1f MB in %.0f s\n",
             (long)s_packets, (long)s_decoded, shown, skipped, (long)s_undecoded, (long)s_lost, s_bytes / 1e6, secs);
+    report_intervals(stderr, &g_view_intervals);
     if (stale) fprintf(stderr, "%ld re-sent frames not shown (the game was not on screen)\n", stale);
     if (s_keyframes) fprintf(stderr, "%ld keyframes (IDR)\n", (long)s_keyframes);
     if (lat_n) fprintf(stderr, "PC latency (header arrival -> on screen): avg %.1f ms, max %.1f ms\n", lat_sum / lat_n, lat_max);
@@ -3447,6 +3816,13 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
     av_frame_free(&show);
     for (int i = 0; i < FQ; i++) av_frame_free(&g_fq[i]);
     h264_close(&dec);
+#ifdef _WIN32
+    sft_d3d11_close(&blit);
+    av_buffer_unref(&g_next_device);
+    av_buffer_unref(&dec.render_device);
+#elif defined(__APPLE__)
+    av_frame_free(&vt);
+#endif
     if (rec) fclose(rec);
     if (es) fclose(es);
     if (tex) SDL_DestroyTexture(tex);
@@ -3625,6 +4001,20 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) { threads = atoi(argv[++i]); low_latency = 0; }
         else if (!strcmp(argv[i], "--app")) g_app = 1;
         else if (!strcmp(argv[i], "--paced")) g_paced = 1;
+        else if (!strcmp(argv[i], "--smooth-pacing")) g_pacing = 1;
+        else if (!strcmp(argv[i], "--usb-batch")) { if (g_usb_cli != USB_EVENTS) g_usb_cli = USB_BATCH; }
+        else if (!strcmp(argv[i], "--gpu-events")) g_usb_cli = USB_EVENTS;
+        else if (!strcmp(argv[i], "--frame-trace") && i + 1 < argc) g_trace_path = argv[++i];
+        else if (!strcmp(argv[i], "--pace-ab") && i + 1 < argc) {
+            char *end;
+            const long seconds = strtol(argv[++i], &end, 10);
+            if (*end || seconds < 1 || seconds > 600) {
+                fprintf(stderr, "--pace-ab requires a block length of 1 to 600 seconds\n");
+                return 2;
+            }
+            g_pace_block = (unsigned)seconds;
+        }
+        else if (!strcmp(argv[i], "--fullscreen")) g_start_fullscreen = 1;
         else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) g_run_secs = atof(argv[++i]);
         else if (!strcmp(argv[i], "--shot") && i + 1 < argc) g_shot = argv[++i];
         else if (!strcmp(argv[i], "--stats") && i + 1 < argc) {
@@ -3632,10 +4022,18 @@ int main(int argc, char **argv)
             for (int k = 0; k < HUD_MODES; k++) if (!strcmp(m, hud_mode_name[k]) || (k == HUD_FPS && !strcmp(m, "fps"))) g_hud = k;
         }
         else if (!strcmp(argv[i], "--upscaler") && i + 1 < argc) up_set_by_key(argv[++i]);
-        else if (!strcmp(argv[i], "--software")) g_hwdec = 0;
+        else if (!strcmp(argv[i], "--software")) g_hwdec_cli = 0;
         else if (!strcmp(argv[i], "--picture") && i + 1 < argc) pic_parse(argv[++i]);   /* v0.7.12: B,C,S,G,SH as in viewer.ini (tests) */
-        else if (!strcmp(argv[i], "--no-zero-copy")) g_zc = 0;      /* VAAPI frames copied back to memory and uploaded again */
-        else if (!strcmp(argv[i], "--hwdec")) g_hwdec = 1;
+#if defined(_WIN32) && defined(SFT_H264)
+        else if (!strcmp(argv[i], "--d3d11-direct")) g_fast_cli = 1;
+#elif defined(__APPLE__) && defined(SFT_H264)
+        else if (!strcmp(argv[i], "--vt-map")) g_fast_cli = 1;
+#endif
+        else if (!strcmp(argv[i], "--no-zero-copy")) {
+            g_zc = 0;
+            g_fast_cli = 0;
+        }
+        else if (!strcmp(argv[i], "--hwdec")) g_hwdec_cli = 1;
         else if (!strcmp(argv[i], "--window") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &g_win_w, &g_win_h);
         else if (!strcmp(argv[i], "--mp4") && i + 1 < argc) g_mp4 = argv[++i];
         else if (!strcmp(argv[i], "--rec-dir") && i + 1 < argc) g_rec_dir = argv[++i];
@@ -3660,6 +4058,24 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--check") || !strcmp(argv[i], "--doctor")) check = 1;
         else { fprintf(stderr, "unknown option %s (see the comment at the top of raw-view.c)\n", argv[i]); return 2; }
     }
+    if (g_pace_block && !g_trace_path) {
+        fprintf(stderr, "--pace-ab requires --frame-trace FILE\n");
+        return 2;
+    }
+    if (g_trace_path && (!g_trace_path[0] || (file && !g_paced))) {
+        fprintf(stderr, "--frame-trace requires a new filename and live or --paced input\n");
+        return 2;
+    }
+#ifndef SFT_H264
+    if (g_trace_path) { fprintf(stderr, "--frame-trace requires H.264 support\n"); return 2; }
+#endif
+#if defined(__APPLE__) && defined(SFT_H264)
+    if (g_fast_cli == 1 && g_hwdec_cli < 0) g_hwdec_cli = 1;
+#endif
+    if (g_pace_block && g_report_cli) {
+        g_report_after_ab = 1;
+        g_report_cli = 0;
+    }
     if (scale < 1) scale = 1;
     if (g_lock_aspect_cli >= 0) g_lock_aspect = g_lock_aspect_cli;
     if (g_chromeless_cli >= 0) g_chromeless = g_chromeless_cli;
@@ -3667,6 +4083,9 @@ int main(int argc, char **argv)
     /* double-clicked from Explorer: the app mode */
     if (argc == 1) g_app = 1;
     SDL_SetMainReady();
+#ifdef SFT_H264
+    if (g_app || fast_requested()) SDL_SetHint(SDL_HINT_RENDER_DIRECT3D_THREADSAFE, "1");
+#endif
 #endif
     /* Prefs before the log banner so ui_debug=1 from viewer.ini is visible at start.
      * CLI --ui-debug wins over the ini. Chromeless/aspect CLI still re-applied after. */
@@ -3740,7 +4159,12 @@ int main(int argc, char **argv)
         SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
         /* prefs already loaded above for app mode (includes pad_* from viewer.ini) */
         pad_pick();                        /* v0.7.20: the controller the menu names */
-        if (!headless && !file) upd_init(argv);   /* v0.7.14: where this viewer is, and (update_check) the start-up check */
+        if (!headless && !file) {
+            const int check_at_start = g_upd_check;
+            if (g_trace_path) g_upd_check = 0;  /* skip the startup fetch during measurements */
+            upd_init(argv);
+            g_upd_check = check_at_start;
+        }
         if (g_lock_aspect_cli >= 0) g_lock_aspect = g_lock_aspect_cli;
         up_pick_renderer();
         if (g_chromeless_cli >= 0) g_chromeless = g_chromeless_cli;
@@ -3904,7 +4328,7 @@ int main(int argc, char **argv)
             memset(payload + hdr.length, 0, 64);
             if (g_mp4) t_hdr = t_synth;
             if (hdr.flags & SFT_FLAG_AUDIO) { rec_audio(payload, hdr.length, hdr.width, hdr.height, t_hdr); continue; }   /* v0.3: sound is the live pipeline's */
-        } else if (!reader_pop(&hdr, &payload, &cap, &t_hdr, g_app ? 50 : 200, &left)) {
+        } else if (!reader_pop(&hdr, &payload, &cap, &t_hdr, g_app ? 50 : 200, &left, NULL)) {
             continue;
         }
         packets++;

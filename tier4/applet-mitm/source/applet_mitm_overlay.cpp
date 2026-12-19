@@ -48,6 +48,7 @@
 #include <stratosphere.hpp>
 #include <cstdio>
 #include <cstring>
+#include "overlay_transform.hpp"
 #include "applet_mitm_log.hpp"
 #include "applet_mitm_dmdbg.hpp"
 #include "applet_mitm_uibinder.hpp"
@@ -335,6 +336,10 @@ namespace ams::mitm::applet {
          * differs from the last look it is read again SettleMs later: two
          * reads that agree are a finished picture (not one being drawn) -
          * copied in */
+        // The worker is the only writer of the transformed slots. Tag
+        // each publication so a game / HOME handoff cannot display an old flip.
+        constinit std::atomic<u32> g_want_flip{0};
+        constinit u32 g_worker_flip = 0;
         constinit u32 g_bar_hash[2] = {}, g_bar_turn = 0;
         constinit bool g_bar_seen[2] = {};
         void StepBar() {
@@ -361,10 +366,10 @@ namespace ams::mitm::applet {
             g_bar_hash[b] = h;
             const bool any = Unpremultiply(r0, BarBytes);
             const u32 di = (pub & 2) ? ((pub & 1) ^ 1) : 0;    /* never the buffer being shown */
-            std::memcpy(g_area + OffBar[di], r0, BarBytes);
+            overlay::CopyBand(g_area + OffBar[di], r0, BarW / 16, BarH, 0, 0, BarW / 16, g_worker_flip);
             armDCacheFlush(g_area + OffBar[di], BarBytes);
             g_bar_change_tick.store(any ? armGetSystemTick() : 0, std::memory_order_relaxed);
-            g_bar_pub.store(di | (any ? 2u : 0u), std::memory_order_release);
+            g_bar_pub.store(di | (any ? 2u : 0u) | (g_worker_flip << 2), std::memory_order_release);
             ++g_bar_copies;
         }
 
@@ -390,8 +395,9 @@ namespace ams::mitm::applet {
                 const u32 iy = 2 * oy;                       /* rows iy, iy + 1 of the input block row - one GOB row */
                 const u8 *srow = in + (iy / 8) * 512;
                 const u32 yy = iy % 8;
-                u8 *drow = dst + (Y / 128) * FsCols * BlockBytes + ((Y % 128) / 8) * 512;
-                const u32 dyy = Y % 8;
+                const u32 dy = overlay::Mirror(Y, FsH, g_worker_flip & 2);
+                u8 *drow = dst + (dy / 128) * FsCols * BlockBytes + ((dy % 128) / 8) * 512;
+                const u32 dyy = dy % 8;
                 for (u32 ox = 0; ox < FsW; ++ox) {
                     const u32 ix = 2 * ox;
                     const u8 *g = srow + (ix / 16) * BlockBytes;
@@ -408,7 +414,8 @@ namespace ams::mitm::applet {
                         }
                         px = c[0] | (c[1] << 8) | (c[2] << 16) | (a << 24);
                     }
-                    *reinterpret_cast<u32 *>(drow + (ox / 16) * BlockBytes + g_dst_off[dyy][ox % 16]) = px;
+                    const u32 dx = overlay::Mirror(ox, FsW, g_worker_flip & 1);
+                    *reinterpret_cast<u32 *>(drow + (dx / 16) * BlockBytes + g_dst_off[dyy][dx % 16]) = px;
                 }
             }
         }
@@ -507,13 +514,13 @@ namespace ams::mitm::applet {
                 if (p.half) { HalveRow(in, r, dst); }
                 else {
                     static_cast<void>(Unpremultiply(in, row_bytes));
-                    std::memcpy(dst + r * row_bytes, in, row_bytes);
+                    overlay::CopyBand(dst, in, QsCols, QsH, 0, r, QsCols, g_worker_flip);
                 }
                 p.held[di][r] = h;
             }
             p.held_valid[di] = true;
             armDCacheFlush(dst, BigBuf);
-            p.pub->store(di | 2u, std::memory_order_release);
+            p.pub->store(di | 2u | (g_worker_flip << 2), std::memory_order_release);
             ++p.copies;
             return Look::Copied;
         }
@@ -715,6 +722,10 @@ namespace ams::mitm::applet {
                         return;
                     }
                 }
+                // An invisible Tesla surface can keep presenting after close.
+                // Don't publish an empty plane or let it suppress HOME detection.
+                g_tesla_pub.store(0, std::memory_order_release);
+                return;
             } else { g_tesla_empty = 0; }
             const u32 pub = g_tesla_pub.load(std::memory_order_relaxed);
             if (!mode_changed && (pub & 2) && h == g_tesla_hash) { return; }
@@ -728,22 +739,23 @@ namespace ams::mitm::applet {
                     const u32 col0 = c * 14, nc = geo.cols - col0 < 14 ? geo.cols - col0 : 14;
                     ConvertTeslaCols(in + col0 * BlockBytes, out, nc);
                     const size_t off = static_cast<size_t>(2 * col0) * BlockBytes, len = static_cast<size_t>(2 * nc) * BlockBytes;
-                    std::memcpy(dst + off, out, len);
-                    armDCacheFlush(dst + off, len);
+                    overlay::CopyBand(dst, out, geo.cols * 2, TeslaWideH, col0 * 2, 0, nc * 2, g_worker_flip);
+                    if (!g_worker_flip) { armDCacheFlush(dst + off, len); }
                 } else {
                     ConvertTeslaCols(in + c * TeslaSrcRow, out, 14);
-                    std::memcpy(dst + c * TeslaDstRow, out, TeslaDstRow);
-                    armDCacheFlush(dst + c * TeslaDstRow, TeslaDstRow);
+                    overlay::CopyBand(dst, out, TeslaW / 16, TeslaH, 0, c, TeslaW / 16, g_worker_flip);
+                    if (!g_worker_flip) { armDCacheFlush(dst + c * TeslaDstRow, TeslaDstRow); }
                 }
                 g_tesla_held[di][c] = rh[c];
                 ++g_tesla_rows;
             }
+            if (g_worker_flip) { armDCacheFlush(dst, wide ? geo.cols * 2 * BlockBytes : 6 * TeslaDstRow); }
             /* a wide band is drawn 1280 wide at the top (a 1920 one scaled to fit) */
             g_tesla_dim[di] = wide ? TeslaDim{ geo.w, TeslaWideH, 1280, geo.w > 1280 ? TeslaWideH * 1280 / geo.w : TeslaWideH }
                                    : TeslaDim{ TeslaW, TeslaH, TeslaW, TeslaH };
             g_tesla_held_valid[di] = true;
             g_tesla_hash = h;
-            g_tesla_pub.store(di | 2u, std::memory_order_release);
+            g_tesla_pub.store(di | 2u | (g_worker_flip << 2), std::memory_order_release);
             ++g_tesla_frames;
         }
 
@@ -769,6 +781,15 @@ namespace ams::mitm::applet {
                         if (g_tesla.h != svc::InvalidHandle) { Detach(g_tesla, "not streaming"); }
                         tables = false;
                         continue;
+                    }
+                    const u32 flip = g_want_flip.load(std::memory_order_relaxed);
+                    if (flip != g_worker_flip) {
+                        g_worker_flip = flip;
+                        g_bar_pub.store(0, std::memory_order_relaxed);
+                        g_tesla_pub.store(0, std::memory_order_relaxed);
+                        g_tesla_held_valid[0] = g_tesla_held_valid[1] = false;
+                        PanelReset(g_qs);
+                        PanelReset(g_fs);
                     }
                     if (!tables) {
                         /* c * 255 / a for 4-bit c and a (the cached memory is new with each engine setup) */
@@ -868,30 +889,33 @@ namespace ams::mitm::applet {
         g_fs_active.store(false, std::memory_order_relaxed);
     }
 
-    u32 OverlayPlanes(OverlayPlane *out, u32 max) {
+    u32 OverlayPlanes(OverlayPlane *out, u32 max, bool &panel, u32 flip) {
+        panel = false;
         if (!g_calibrated.load(std::memory_order_relaxed) || !g_area_up.load(std::memory_order_acquire)) { return 0; }
+        if (g_want_flip.load(std::memory_order_relaxed) != flip) { g_want_flip.store(flip, std::memory_order_relaxed); }
         const u32 dev = g_area_dev.load(std::memory_order_relaxed);
         if (dev == 0) { return 0; }
         u32 n = 0;
         const u32 fp = g_fs_pub.load(std::memory_order_acquire);
         const u32 qp = g_qs_pub.load(std::memory_order_acquire);
         const u32 tp = g_tesla_pub.load(std::memory_order_acquire);
-        if (n < max && g_fs_active.load(std::memory_order_relaxed) && (fp & 2)) {
+        if (n < max && g_fs_active.load(std::memory_order_relaxed) && overlay::Matches(fp, flip)) {
             out[n++] = { dev + static_cast<u32>(OffBig[fp & 1]), FsW, FsH, vic::PIXFMT_A8R8G8B8, 0, 0, 1280, 720 };
             static bool said = false;
             if (!said) { said = true; LogLine("overlays: a full-screen one (the power menu) is in the stream (first frame)"); }
-        } else if (n < max && g_qs_active.load(std::memory_order_relaxed) && (qp & 2)) {
+        } else if (n < max && g_qs_active.load(std::memory_order_relaxed) && overlay::Matches(qp, flip)) {
             out[n++] = { dev + static_cast<u32>(OffBig[qp & 1]), QsW, QsH, vic::PIXFMT_A8R8G8B8, QsX, 0, QsW, QsH };
             static bool said = false;
             if (!said) { said = true; LogLine("overlays: the quick settings are in the stream (first frame)"); }
-        } else if (n < max && (tp & 2) && AgoNs(g_tesla_present_tick.load(std::memory_order_relaxed)) < TeslaHoldNs) {
+        } else if (n < max && overlay::Matches(tp, flip) && AgoNs(g_tesla_present_tick.load(std::memory_order_relaxed)) < TeslaHoldNs) {
             const TeslaDim &td = g_tesla_dim[tp & 1];
             out[n++] = { dev + static_cast<u32>(OffBig[tp & 1]), td.w, td.h, vic::PIXFMT_A8R8G8B8, 0, 0, td.dw, td.dh };
             static bool said = false;
             if (!said) { said = true; LogLine("overlays: Tesla is in the stream (first frame)"); }
         }
+        panel = n != 0;  // the transient volume bar alone must not hold a game session
         const u32 bp = g_bar_pub.load(std::memory_order_acquire);
-        if (n < max && (bp & 2) && AgoNs(g_bar_change_tick.load(std::memory_order_relaxed)) < BarHoldNs) {
+        if (n < max && overlay::Matches(bp, flip) && AgoNs(g_bar_change_tick.load(std::memory_order_relaxed)) < BarHoldNs) {
             out[n++] = { dev + static_cast<u32>(OffBar[bp & 1]), BarW, BarH, vic::PIXFMT_A8R8G8B8, 0, 0, BarW, BarH };
             static bool said = false;
             if (!said) { said = true; LogLine("overlays: the volume bar is in the stream (first frame)"); }

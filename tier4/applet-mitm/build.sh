@@ -31,6 +31,7 @@ python3 "$SRC/patch_libstrat.py" "$AMS"
 rsync -rlpgoD --checksum --delete \
   --exclude build.sh --exclude '*.nsp' --exclude patch_libstrat.py --exclude out/ --exclude build/ --exclude test/ \
   "$SRC"/ "$DST"/
+cp "$REPO/common/sft_batch.h" "$DST/source/"
 
 set +e
 # ATMOSPHERE_CHECKED_LIBSTRATOSPHERE=1 links the tree's libstratosphere.a as

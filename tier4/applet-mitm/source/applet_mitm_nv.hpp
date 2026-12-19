@@ -14,6 +14,8 @@
 #include <stratosphere.hpp>
 #include <atomic>
 #include "applet_mitm_gbuf.hpp"
+#include "frame_intervals.hpp"
+#include "capture_probe.hpp"
 
 namespace ams::hos {
     /* v0.7.23: set by patch_libstrat.py's hos_version_api.cpp in place of the
@@ -148,6 +150,7 @@ namespace ams::mitm::applet {
      * thread may run on an idle core 0-2 when core 3 is busy, instead of only
      * on core 3 at the lowest priority of the system's threads there */
     extern bool g_stream_any_core;
+    extern bool g_present_events;    /* persistent present-events.txt opt-in, separate from USB */
     extern bool g_stream_inplace;   /* v0.7.25: the VIC reads the game's buffers in place (off: stream-copy.txt) */
     extern bool g_nv1080_armed;   /* M90: 1080p encoder probe (frame 0, GOP, timed) */
     extern u32  g_nv1080_n;
@@ -182,6 +185,8 @@ namespace ams::mitm::applet {
      * frames on the network, and on request */
     extern std::atomic<bool> g_viewer_key_request;
     extern std::atomic<bool> g_viewer_can_ask;
+    extern std::atomic<bool> g_usb_batch_av;
+    extern std::atomic<bool> g_usb_present_events;
     /* v0.7.16: this viewer draws crops itself ("SFTC" with its SFTK) - header
      * flags 32/64. Viewers that never said so (the Android app, viewers before
      * v0.7.16) get the crop scaled on the console instead: an unknown flag
@@ -223,13 +228,21 @@ namespace ams::mitm::applet {
     constexpr u32 PresentRingSize = 8;
     extern PresentRec g_present_ring[PresentRingSize];
 
+    void BeginPresentTiming();
+    void ProbeDetached(u64 game);
+    void ProbeAttaching(u64 game);
+    CaptureProbe::Pair ProbeSnapshot();
+    FrameIntervals PresentTiming(bool finish);
+
     /* v0.7.14: one present into the records above - the game's queueBuffer
      * (applet_mitm_service.cpp) or the HOME menu's (applet_mitm_uisource.cpp) */
     void RecordPresent(s32 slot, bool have_fence, u32 fence_n, const u64 fence[4], u32 transform, const s32 crop[4]);
+    void WaitForPresent(u32 seen, u64 timeout_ns);
     /* true while the HOME menu / an applet is the stream's source: the
      * game's presents are not recorded, only noted (the session ends) */
     extern std::atomic<bool> g_ui_session_active;
     extern std::atomic<bool> g_game_presented_in_ui;
+    extern std::atomic<bool> g_album_presented_in_ui;
 
     /* M97: the overlay's view of live mode (sftap service). g_stream_enabled
      * is the overlay's switch: off, live mode ends any session, detaches from
