@@ -1489,7 +1489,11 @@ namespace ams::mitm::applet {
                      * compositor shares the VIC - Minecraft in ReverseNX's docked
                      * mode took up to 450 ms - and a miss ended the stream.
                      * A stream waits up to ~0.5 s; the one-shot probe as before. */
-                    const u32 spins = g_vic_quiet ? 5000 : 300;
+                    /* v0.7.27 (#98): the one-shot probe waits as long too -
+                     * Dragon Quest XI docked kept the VIC busy 45 ms past the
+                     * probe's ~45 ms, the probe "rescued" syncpoint 12 and the
+                     * console hung a few seconds later */
+                    const u32 spins = 5000;
                     for (u32 spin = 0; spin < spins && !completed; ++spin) {
                         os::SleepThread(TimeSpan::FromMicroSeconds(100));
                         r.value = 0;
@@ -1512,18 +1516,12 @@ namespace ams::mitm::applet {
                  * into the compositor's syncpoint is almost certainly what froze
                  * the game, and it is a far worse failure than leaving a fence
                  * short. A one-shot probe can still rescue; a loop must not. */
-                if (!g_vic_quiet && r.value < fence_val) {
-                    VicStage("vb:RESCUE_INCR");
-                    u32 ireq = NvHostIocCtrlSyncptIncrW;
-                    for (u32 k = 0, missing = fence_val - r.value; k < missing && k < 64; k++) {
-                        struct { u32 id; } ai = { c.syncpt };
-                        u32 ae = 0;
-                        NvIoctl(cfd, ireq, std::addressof(ai), sizeof(ai), std::addressof(ae));
-                        if (k == 0 && ae != 0) { ireq = NvHostIocCtrlSyncptIncrWR;
-                            NvIoctl(cfd, ireq, std::addressof(ai), sizeof(ai), std::addressof(ae)); }
-                    }
-                    if (!g_vic_quiet) LogLine("   [%s] rescued syncpt %u up to fence %u", stage, c.syncpt, fence_val);
-                }
+                /* v0.7.27 (#98): never - not the probe either. A job that is
+                 * only late finishes and increments by itself; one that never
+                 * finishes leaves the engine stuck whatever we add, and the
+                 * increments end the compositor's own waits early (a console
+                 * hang on Dragon Quest XI). The caller stops engine work. */
+                if (!completed && !g_vic_quiet) { LogLine("   [%s] left as it is: no manual syncpoint increments (v0.7.27)", stage); }
                 /* cfd is process-wide now - closing it here is what cost a
                  * device open/close on every single job */
             }
