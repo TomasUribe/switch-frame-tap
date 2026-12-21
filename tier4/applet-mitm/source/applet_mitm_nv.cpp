@@ -6706,9 +6706,20 @@ namespace ams::mitm::applet {
                     const bool elsewhere = lm.matched && lm.score >= 900 && lm.n == nslots && lm.buf == buf_bytes &&
                                            lm.pid == g_app_pid.load(std::memory_order_relaxed) && lm.gen == g_game_surface.generation &&
                                            (lm.addr[0] < slot_base || lm.addr[0] >= slot_base + span);
-                    if (!elsewhere) { return; }
-                    LogLine("   %s: a region of exactly the swapchain's size at 0x%010llx (device mappings %u), but the last session matched the slots at 0x%010llx - matching again",
-                            who, static_cast<unsigned long long>(slot_base), mi.device_count, static_cast<unsigned long long>(lm.addr[0]));
+                    /* v0.7.27 (#128): and unless it is mapped for one device
+                     * only - a swapchain is mapped for the compositor too (every
+                     * exact region in our logs: device mappings 2). Clubhouse
+                     * Games launched overclocked had a 1080p render target,
+                     * mapped once, before the first session: no last match to
+                     * fall back on, and every session streamed garbage. */
+                    if (!elsewhere && mi.device_count >= 2) { return; }
+                    if (!elsewhere) {
+                        LogLine("   %s: a region of exactly the swapchain's size at 0x%010llx is mapped for one device only (not the display's) - matching the slots instead",
+                                who, static_cast<unsigned long long>(slot_base));
+                    } else {
+                        LogLine("   %s: a region of exactly the swapchain's size at 0x%010llx (device mappings %u), but the last session matched the slots at 0x%010llx - matching again",
+                                who, static_cast<unsigned long long>(slot_base), mi.device_count, static_cast<unsigned long long>(lm.addr[0]));
+                    }
                 }
                 /* v0.7.17: a homebrew (vi:m) - its own records say where the
                  * slots are; nothing to match */
