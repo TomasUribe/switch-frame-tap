@@ -156,9 +156,13 @@ namespace ams::mitm::applet {
                 fs::DirectoryEntryType t, q;
                 /* v0.7.27 (#142): CardsNX, a SwitchU fork, keeps its settings in config/CardsNX */
                 const auto dir = [&](const char *path) { return R_SUCCEEDED(fs::GetEntryType(std::addressof(t), path)) && t == fs::DirectoryEntryType_Directory; };
-                g_cardsnx = dir("sdmc:/config/CardsNX");
-                s_installed = (dir("sdmc:/config/SwitchU") || g_cardsnx) &&
-                              R_SUCCEEDED(fs::GetEntryType(std::addressof(q), "sdmc:/atmosphere/contents/0100000000001000/exefs.nsp")) && q == fs::DirectoryEntryType_File;
+                /* v0.7.27 (#142): once seen, kept for the boot - the qlaunch
+                 * replacement only changes with a reboot, and one look that
+                 * came back false after a game took CardsNX's relaunched menu
+                 * for the Album and the HOME menu stopped streaming */
+                g_cardsnx = g_cardsnx || dir("sdmc:/config/CardsNX");
+                s_installed = s_installed || ((dir("sdmc:/config/SwitchU") || g_cardsnx) &&
+                              R_SUCCEEDED(fs::GetEntryType(std::addressof(q), "sdmc:/atmosphere/contents/0100000000001000/exefs.nsp")) && q == fs::DirectoryEntryType_File);
             }
             return s_installed;
         }

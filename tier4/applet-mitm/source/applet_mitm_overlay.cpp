@@ -72,6 +72,12 @@ namespace ams::mitm::applet {
 
         /* Tesla's presents, from its binder (the vi:m wrap) */
         constinit std::atomic<u64> g_tesla_present_tick{0};
+        /* v0.7.27 (#79): how long its last present stays in the stream - 1.5x
+         * the gap before it, at least TeslaHoldNs: Status Monitor's Mini and
+         * Micro present about once a second and blinked out after 0.3 s; a
+         * menu that draws every frame still leaves the stream 0.3 s after it
+         * stops */
+        constinit std::atomic<u64> g_tesla_hold_ns{0};
         constinit std::atomic<u32> g_tesla_slot{0};
         constinit std::atomic<u32> g_tesla_buffers_gen{0};   /* setPreallocatedBuffer: new buffers */
         constinit u32 g_tesla_logged[16] = {};
@@ -151,6 +157,8 @@ namespace ams::mitm::applet {
         constinit std::atomic<bool> g_fs_active{false};
         constexpr u64 BarHoldNs   = UINT64_C(2500000000);        /* shown this long after its last change */
         constexpr u64 TeslaHoldNs = UINT64_C(300000000);         /* shown while it presented this recently */
+        constexpr u64 TeslaHoldMaxNs = UINT64_C(1500000000);     /* ... or up to this for a slow one (#79) */
+        u64 TeslaHold() { const u64 h = g_tesla_hold_ns.load(std::memory_order_relaxed); return h > TeslaHoldNs ? h : TeslaHoldNs; }
 
         alignas(os::ThreadStackAlignment) constinit u8 g_ovl_stack[8_KB];
         constinit os::ThreadType g_ovl_thread;
@@ -575,7 +583,7 @@ namespace ams::mitm::applet {
                 g_tesla_pub.store(0, std::memory_order_relaxed);
                 return;
             }
-            if (age > TeslaHoldNs) { return; }
+            if (age > TeslaHold()) { return; }
             if (g_qs_active.load(std::memory_order_relaxed) || g_fs_active.load(std::memory_order_relaxed)) { g_tesla_held_valid[0] = g_tesla_held_valid[1] = false; return; }   /* the panel has the buffers */
             const u64 now = NowNs();
             if (now < g_tesla_next_ns) { return; }
@@ -884,7 +892,7 @@ namespace ams::mitm::applet {
             out[n++] = { dev + static_cast<u32>(OffBig[qp & 1]), QsW, QsH, vic::PIXFMT_A8R8G8B8, QsX, 0, QsW, QsH };
             static bool said = false;
             if (!said) { said = true; LogLine("overlays: the quick settings are in the stream (first frame)"); }
-        } else if (n < max && (tp & 2) && AgoNs(g_tesla_present_tick.load(std::memory_order_relaxed)) < TeslaHoldNs) {
+        } else if (n < max && (tp & 2) && AgoNs(g_tesla_present_tick.load(std::memory_order_relaxed)) < TeslaHold()) {
             const TeslaDim &td = g_tesla_dim[tp & 1];
             out[n++] = { dev + static_cast<u32>(OffBig[tp & 1]), td.w, td.h, vic::PIXFMT_A8R8G8B8, 0, 0, td.dw, td.dh };
             static bool said = false;
@@ -904,7 +912,10 @@ namespace ams::mitm::applet {
         if (code == 7) {
             const s32 slot = ParseParcelSlot(static_cast<const u8 *>(in), in_size);
             if (slot >= 0) { g_tesla_slot.store(static_cast<u32>(slot), std::memory_order_relaxed); }
-            g_tesla_present_tick.store(armGetSystemTick(), std::memory_order_relaxed);
+            const u64 tick = armGetSystemTick();
+            const u64 prev = g_tesla_present_tick.exchange(tick, std::memory_order_relaxed);
+            const u64 gap = prev == 0 ? 0 : armTicksToNs(tick - prev);
+            g_tesla_hold_ns.store(std::min<u64>(gap + gap / 2, TeslaHoldMaxNs), std::memory_order_relaxed);
             g_tesla_presents.fetch_add(1, std::memory_order_relaxed);
         } else if (code == 14) {
             g_tesla_buffers_gen.fetch_add(1, std::memory_order_relaxed);
