@@ -137,6 +137,22 @@ else:
     F4.write_text(src4)
     print("patch_libstrat: a newer firmware is recorded instead of aborting")
 
+# v0.7.27 (#158): firmware 23.6.0. Atmosphere 1.12.3 supports it with no change
+# to the interfaces this module uses (its diff to 1.12.2 in libstratosphere and
+# libvapours: the version names, one applet id, two error-report ids). A
+# library built from 1.12.2 is told that 23.6 is known. hos_version_api.o has
+# to be rebuilt in the archive when linking with ATMOSPHERE_CHECKED_LIBSTRATOSPHERE.
+src4 = F4.read_text()
+MARK5 = "major == 23 && minor <= 6"
+old5 = "(major == MaxMajor && minor <= MaxMinor);"
+if MARK5 in src4:
+    print("patch_libstrat: firmware 23.6 already known")
+elif src4.count(old5) == 1:
+    F4.write_text(src4.replace(old5, "(major == MaxMajor && minor <= MaxMinor) || (major == 23 && minor <= 6);   /* Switch Frame Tap: 23.6.0 */", 1))
+    print("patch_libstrat: firmware 23.6 known")
+else:
+    raise SystemExit("patch_libstrat: the firmware version check was not found")
+
 # only when something changed: rewriting the header bumps its timestamp, and
 # make then rebuilds the whole of libstratosphere (30+ minutes)
 if src != orig:

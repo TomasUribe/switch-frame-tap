@@ -48,7 +48,7 @@ the viewer on your PC, start a game.
 ## What you need
 
 - A Switch running [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere/releases)
-  (firmware 21 to 23; tested on 22.5.0 with Atmosphère 1.11.2, users run 23.0.0 and 23.0.1 with 1.12)
+  (firmware 21 to 23; tested on 22.5.0 with Atmosphère 1.11.2, users run 23.0.0 to 23.5.0 with 1.12; 23.6.0 since v0.7.27-beta6, not confirmed yet)
 - A PC with Windows 10/11, Linux or macOS 12+ - or an Android / Android TV
   device (Android 6+, over the network)
 - A USB-C to USB-A cable, or the Switch and the PC on the same network
