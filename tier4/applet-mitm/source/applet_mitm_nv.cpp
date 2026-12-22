@@ -119,7 +119,7 @@ namespace ams::mitm::applet {
      * HOME / Album is not fighting an active capture session. Set
      * detach_on_home=0 (arm "nodethome") to keep showing the suspended game. */
     constinit std::atomic<bool> g_detach_on_home{true};
-    constinit bool g_stream_any_core = false;
+    constinit bool g_stream_any_core = true;
     constinit bool g_stream_inplace = true;
     /* Present stall is a probe only (loads pause queueBuffer too). Confirm with
      * HOME button / Album / applet, else free after this fallback (v0.7.16: 5 s). */
@@ -3839,6 +3839,21 @@ namespace ams::mitm::applet {
                 ::ams::os::ProcessId pid{};
                 const u32 q_before = g_queue_count.load(std::memory_order_relaxed);
                 const bool have_app = g_pmdmnt_rc == 0 && R_SUCCEEDED(::ams::pm::dmnt::GetApplicationProcessId(std::addressof(pid)));
+                /* v0.7.27 (#142): the menu the boot seed found has closed (a game
+                 * started). The stream kept attaching to its dead pid every 5 s.
+                 * The menu that opens next is wrapped from its start: its
+                 * presents say its pid, its parcels its buffers. The surface
+                 * stays as it is - the binder thread may be filling it now. */
+                if (g_album_seed_no_binder.load(std::memory_order_relaxed)) {
+                    u64 seeded = g_applet_target_pid.load(std::memory_order_relaxed);
+                    ::ams::os::ProcessId menu{};
+                    const bool up = R_SUCCEEDED(::ams::pm::dmnt::GetProcessId(std::addressof(menu), ncm::ProgramId{UINT64_C(0x010000000000100D)}));
+                    bool was = true;
+                    if (seeded != 0 && (!up || menu.value != seeded) && g_album_seed_no_binder.compare_exchange_strong(was, false)) {
+                        g_applet_target_pid.compare_exchange_strong(seeded, 0);
+                        LogLine("   live-ui: the menu found at boot (pid %llu) has closed - the next one is followed by its presents", static_cast<unsigned long long>(seeded));
+                    }
+                }
                 /* Boot SwitchU: 100D was presenting before vi:m existed - prefer
                  * binder remount over seed content-sync (wait briefly first). */
                 if (g_ui_stream_armed && SwitchUOpen() && (g_applet_target_pid.load(std::memory_order_relaxed) == 0 || !g_applet_surface.armed)) {
@@ -8755,8 +8770,8 @@ namespace ams::mitm::applet {
                 const u32 upto = n_stalls < 8 ? n_stalls : 8;
                 for (; n_stalls_logged < upto; ++n_stalls_logged) {
                     const Stall &k = stalls[n_stalls_logged];
-                    LogLine("   nvstream: STALL at frame %u (+%llu ms): read %u us, VIC %u us, NVENC %u us, waiting for the previous USB transfer %u us, copy %u us; core %d idle %u us, this thread ran %u us, of %u us",
-                            k.frame, static_cast<unsigned long long>(k.at_ms), k.read_us, k.vic_us, k.enc_us, k.usbw_us, k.copy_us, k.core, k.idle_us, k.ran_us, k.wall_us);
+                    LogLine("   nvstream: STALL at frame %u (+%llu ms): read %u us, VIC %u us, NVENC %u us, waiting for the previous USB transfer %u us, copy %u us; core %d idle %d us (-1: it changed cores), this thread ran %u us, of %u us",
+                            k.frame, static_cast<unsigned long long>(k.at_ms), k.read_us, k.vic_us, k.enc_us, k.usbw_us, k.copy_us, k.core, static_cast<s32>(k.idle_us), k.ran_us, k.wall_us);
                 }
             };
             /* v0.7.12: the console-side age of what was sent, per A/B half */
@@ -9368,7 +9383,7 @@ namespace ams::mitm::applet {
                     static_cast<unsigned long long>(m_enc / 1000), static_cast<unsigned long long>(m_usbw / 1000),
                     static_cast<unsigned long long>(m_copy / 1000), n_stalls, viewer_gaps);
             for (u32 k = n_stalls_logged; k < (n_stalls < 8 ? n_stalls : 8); ++k) {
-                LogLine("   nvstream: STALL at frame %u (+%llu ms): read %u us, VIC %u us, NVENC %u us, waiting for the previous USB transfer %u us, copy %u us; core %d idle %u us, this thread ran %u us, of %u us",
+                LogLine("   nvstream: STALL at frame %u (+%llu ms): read %u us, VIC %u us, NVENC %u us, waiting for the previous USB transfer %u us, copy %u us; core %d idle %d us (-1: it changed cores), this thread ran %u us, of %u us",
                         stalls[k].frame, static_cast<unsigned long long>(stalls[k].at_ms), stalls[k].read_us, stalls[k].vic_us,
                         stalls[k].enc_us, stalls[k].usbw_us, stalls[k].copy_us, stalls[k].core, stalls[k].idle_us, stalls[k].ran_us, stalls[k].wall_us);
             }
@@ -10217,7 +10232,7 @@ namespace ams::mitm::applet {
             if (g_stream_any_core) {
                 /* ideal core 3 as before; cores 0-2 when one of them is idle */
                 os::SetThreadCoreMask(os::GetCurrentThread(), 3, 0xF);
-                LogLine("VIC worker: may run on any core (stream_any_core = 1, a test)");
+                LogLine("VIC worker: may run on any core");
             }
             for (;;) {
                 os::SleepThread(TimeSpan::FromMilliSeconds(200));

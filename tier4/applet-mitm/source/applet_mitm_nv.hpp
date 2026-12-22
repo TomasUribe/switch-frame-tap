@@ -144,9 +144,13 @@ namespace ams::mitm::applet {
      * donor memory, then RunLive reattaches on the next present. nodethome
      * disables it. */
     extern std::atomic<bool> g_detach_on_home;
-    /* v0.7.24 test (#57 #110 #112, config stream_any_core = 1): the stream
-     * thread may run on an idle core 0-2 when core 3 is busy, instead of only
-     * on core 3 at the lowest priority of the system's threads there */
+    /* v0.7.27 (#57 #110 #112 #159): the stream's threads may run on cores 0-2
+     * when core 3 is busy. On core 3 alone they sit below the file system's
+     * threads (44-47) and starved for 50-1350 ms at a time. Same console, one
+     * minute each (#110): 104 frames over 50 ms and 52.9 fps on core 3, none of
+     * 16400 and 59.8 fps on any core; the game kept 59.8 in both. Their
+     * priority (49, 53) is below a game's threads (44 by default), so there
+     * they take idle time. Off: stream_any_core = 0, or stream-core3.txt. */
     extern bool g_stream_any_core;
     extern bool g_stream_inplace;   /* v0.7.25: the VIC reads the game's buffers in place (off: stream-copy.txt) */
     extern bool g_nv1080_armed;   /* M90: 1080p encoder probe (frame 0, GOP, timed) */

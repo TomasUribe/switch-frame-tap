@@ -24,6 +24,11 @@ namespace ams::mitm::applet {
     bool AppletBusy(u64 *out_mb = nullptr);
     /* Album title 010000000000100D is up - stock photoViewer, hbmenu, or SwitchU. */
     bool SwitchUOpen();   /* PR #56: SwitchU installed and running in the Album's place */
+    /* v0.7.27 (#142): looks for SwitchU / CardsNX on the SD card, once before
+     * vi:m registers. CardsNXMenu then only reads a flag: ShouldMitm may call
+     * it (no file system or IPC there). */
+    void LookForHomeReplacement();
+    bool CardsNXMenu();
     bool SwitchUMenuClosed();   /* SwitchU installed and nothing in the Album's place: a game is in front */
     /* v0.7.15: what the viewer is told while AppletBusy holds the stream:
      * the keyboard has its own message (beside System Settings it always

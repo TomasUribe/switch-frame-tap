@@ -107,8 +107,8 @@ namespace ams::mitm::applet::armfile {
      *                                                  system applets when no game is on screen; beta)
      *   overlays          = 1                        -> overlays (v0.7.14: the volume bar, quick settings,
      *                                                  power menu and Tesla/Ultrahand in the stream; beta)
-     *   stream_any_core   = 1                        -> anycore (v0.7.24 test, #57 #110 #112: the
-     *                                                  stream thread may run on an idle core 0-2, not only core 3)
+     *   stream_any_core   = 0                        -> core3 (v0.7.27: the stream's threads stay on
+     *                                                  core 3, as before; not in the manager)
      *   homebrew_docked   = 1                        -> hbdocked (v0.7.18: homebrew started from the
      *                                                  Homebrew Menu is told the console is docked - 1080p)
      *   viewer_input      = 1                        -> vinput   (v0.7.20: a controller on the viewer's
@@ -164,7 +164,7 @@ namespace ams::mitm::applet::armfile {
     inline size_t BuildReleaseArm(const char *ini, size_t n, char *out, size_t cap) {
         unsigned qp = 20, gop = 60, wait = 20, u = 0;
         unsigned shotkey = 0;
-        bool cap720 = false, anyfw = false, shot = false, audio = true, uvc = false, uvcraw = false, nvab = false, net = false, nohb = false, nodethome = false, shotalbum = false, screenoff = false, earlyoff = false, earlyab = false, midoff = false, midon = false, midab = false, homemenu = false, overlays = false, hbdocked = false, vinput = false, scale1080 = false, memboost = false, anycore = false;
+        bool cap720 = false, anyfw = false, shot = false, audio = true, uvc = false, uvcraw = false, nvab = false, net = false, nohb = false, nodethome = false, shotalbum = false, screenoff = false, earlyoff = false, earlyab = false, midoff = false, midon = false, midab = false, homemenu = false, overlays = false, hbdocked = false, vinput = false, scale1080 = false, memboost = false, core3 = false;
         char v[32];
         if (IniValue(ini, n, "quality", v, sizeof(v))) {
             if (std::strcmp(v, "medium") == 0) { qp = 24; }
@@ -201,7 +201,7 @@ namespace ams::mitm::applet::armfile {
         if (IniValue(ini, n, "viewer_input", v, sizeof(v)) && std::strcmp(v, "1") == 0) { vinput = true; }
         if (IniValue(ini, n, "scale_to_1080", v, sizeof(v)) && std::strcmp(v, "1") == 0) { scale1080 = true; }
         if (IniValue(ini, n, "memory_boost", v, sizeof(v)) && std::strcmp(v, "1") == 0) { memboost = true; }
-        if (IniValue(ini, n, "stream_any_core", v, sizeof(v)) && std::strcmp(v, "1") == 0) { anycore = true; }
+        if (IniValue(ini, n, "stream_any_core", v, sizeof(v)) && std::strcmp(v, "0") == 0) { core3 = true; }
         if (IniValue(ini, n, "early_collect", v, sizeof(v))) {
             if (std::strcmp(v, "0") == 0) { earlyoff = true; }
             else if (std::strcmp(v, "ab") == 0) { earlyab = true; }
@@ -236,7 +236,7 @@ namespace ams::mitm::applet::armfile {
                                     uvc ? " uvc" : "", uvcraw ? " uvcraw" : "", nvab ? " nvab" : "", nohb ? " nohb" : "",
                                     nodethome ? " nodethome" : "", screenoff ? " screenoff" : "",
                                     earlyoff ? " earlyoff" : "", earlyab ? " earlyab" : "", midoff ? " midoff" : midon ? " midon" : midab ? " midab" : "", homemenu ? " homemenu" : "", overlays ? " overlays" : "",
-                                    hbdocked ? " hbdocked" : "", vinput ? " vinput" : "", scale1080 ? " scale1080" : "", memboost ? " memboost" : "", anycore ? " anycore" : "", usbgopbuf, volbuf);
+                                    hbdocked ? " hbdocked" : "", vinput ? " vinput" : "", scale1080 ? " scale1080" : "", memboost ? " memboost" : "", core3 ? " core3" : "", usbgopbuf, volbuf);
         return (w < 0 || static_cast<size_t>(w) >= cap) ? 0 : static_cast<size_t>(w);
     }
 

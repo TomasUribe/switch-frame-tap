@@ -1245,12 +1245,12 @@ namespace ams {
         mitm::applet::g_live_armed    = ArmFileContains("live");
         mitm::applet::g_detach_on_home = !ArmFileContains("nodethome");
         mitm::applet::g_ui_stream_armed = ArmFileContains("homemenu");   /* v0.7.14: the HOME menu streams too */
-        {   /* v0.7.24 test (#57 #110 #112): stream_any_core = 1, or an empty
-             * config/switch-frame-tap/stream-any-core.txt (the manager rewrites
+        {   /* v0.7.27 (#57 #110 #112): on unless stream_any_core = 0, or an empty
+             * config/switch-frame-tap/stream-core3.txt (the manager rewrites
              * config.ini and would drop a key it does not know) */
             fs::DirectoryEntryType t;
-            mitm::applet::g_stream_any_core = ArmFileContains("anycore") ||
-                R_SUCCEEDED(fs::GetEntryType(std::addressof(t), "sdmc:/config/switch-frame-tap/stream-any-core.txt"));
+            mitm::applet::g_stream_any_core = !ArmFileContains("core3") &&
+                R_FAILED(fs::GetEntryType(std::addressof(t), "sdmc:/config/switch-frame-tap/stream-core3.txt"));
             /* v0.7.25: the VIC reads the game's buffers in place (ip1/ip2,
              * 2026-12-03: MK8 and the HOME menu, every frame, relaunches fine);
              * an empty config/switch-frame-tap/stream-copy.txt copies them as before */
@@ -1426,6 +1426,7 @@ namespace ams {
          * the keyboard bug; kept as an escape hatch should wrapping homebrew
          * ever break one. */
         mitm::applet::OverlayArm(ArmFileContains("overlays"));    /* v0.7.14: the overlays (config overlays = 1, or overlays.txt; starts their thread), and Tesla's vi:m with them or the probe */
+        if (mitm::applet::g_ui_stream_armed) { mitm::applet::LookForHomeReplacement(); }   /* v0.7.27 (#142): before vi:m's ShouldMitm needs it */
         if (ArmFileContains("nohb")) {
             mitm::applet::LogLine("vi:m NOT wrapped (homebrew = 0): homebrew apps are not streamed this boot");
         } else {

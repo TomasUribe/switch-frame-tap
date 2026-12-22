@@ -290,6 +290,12 @@ namespace ams::mitm::applet {
         WriteNeedHeadroomFile(need_mb);
         LogLine("sftap: NeedHeadroom %u MB - waiting up to %u ms for SwitchU", need_mb, timeout_ms);
 
+        /* v0.7.27 (#142): CardsNX never answers - each setup beside its menu
+         * waited 3 s for nothing. Two asks unanswered, none ever answered: ask
+         * without waiting (the callers look at the memory themselves). */
+        static u32 s_unanswered = 0;
+        if (CardsNXMenu() && s_unanswered >= 2 && !HeadroomReadyFilePresent()) { return; }
+
         const u32 step = 50;
         u32 waited = 0;
         while (waited < timeout_ms) {
@@ -303,6 +309,9 @@ namespace ams::mitm::applet {
         }
         if (waited >= timeout_ms) {
             LogLine("sftap: NeedHeadroom timed out after %u ms (no ACK)", timeout_ms);
+            ++s_unanswered;
+        } else {
+            s_unanswered = 0;
         }
         /* Keep the bit set until remount finishes / caller HeadroomClear - so late
          * SwitchU polls still reclaim. Caller must clear if not launching. */

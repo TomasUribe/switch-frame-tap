@@ -146,7 +146,7 @@ namespace ams::mitm::applet {
          * and renames exefs.nsp); looked at every 10 s. Everyone else keeps
          * v0.7.20's Album handling: no NeedHeadroom waits, no tight margin
          * beside hbmenu, no boot seeding. */
-        constinit bool g_cardsnx = false;   /* v0.7.27 (#142, #144): the SwitchU stand-in is CardsNX */
+        constinit std::atomic<bool> g_cardsnx{false};   /* v0.7.27 (#142, #144): the SwitchU stand-in is CardsNX; read by vi:m's ShouldMitm (CardsNXMenu) */
         bool SwitchUInstalled() {
             static u64 s_checked_ns = 0;
             static bool s_installed = false;
@@ -160,7 +160,7 @@ namespace ams::mitm::applet {
                  * replacement only changes with a reboot, and one look that
                  * came back false after a game took CardsNX's relaunched menu
                  * for the Album and the HOME menu stopped streaming */
-                g_cardsnx = g_cardsnx || dir("sdmc:/config/CardsNX");
+                if (!g_cardsnx.load(std::memory_order_relaxed) && dir("sdmc:/config/CardsNX")) { g_cardsnx.store(true, std::memory_order_relaxed); }
                 s_installed = s_installed || ((dir("sdmc:/config/SwitchU") || g_cardsnx) &&
                               R_SUCCEEDED(fs::GetEntryType(std::addressof(q), "sdmc:/atmosphere/contents/0100000000001000/exefs.nsp")) && q == fs::DirectoryEntryType_File);
             }
@@ -606,6 +606,10 @@ namespace ams::mitm::applet {
     bool WebAppletOpen() { return WebAppletRunning(); }
 
     bool SwitchUOpen() { return SwitchURunning(); }
+    void LookForHomeReplacement() {
+        if (SwitchUInstalled()) { LogLine("home menu: %s replaces it", CardsNXMenu() ? "CardsNX" : "SwitchU"); }
+    }
+    bool CardsNXMenu() { return g_cardsnx.load(std::memory_order_relaxed); }
     bool SwitchUMenuClosed() { return SwitchUInstalled() && !Running(0x010000000000100Dull); }
 
     bool AppletBusy(u64 *out_mb) {

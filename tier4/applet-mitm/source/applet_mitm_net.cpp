@@ -172,6 +172,8 @@ namespace ams::mitm::applet {
         }
 
         void SendThread(void *) {
+            /* v0.7.27 (#159): like the stream's thread - core 3 busy held sends back */
+            if (g_stream_any_core) { os::SetThreadCoreMask(os::GetCurrentThread(), 3, 0xF); }
             for (;;) {
                 const u8 *buf; size_t len;
                 {
