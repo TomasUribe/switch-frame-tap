@@ -29,9 +29,12 @@ final class Transports {
             catch (SocketTimeoutException e) { return 0; }
         }
         // A Switch that slept or left the Wi-Fi closes nothing: the last picture stayed up
-        // for good. The console sends something every second even with no game (0.7.17+);
-        // 10 s leaves room for it setting its engines up again.
-        @Override public long idleLimitNs() { return 10_000_000_000L; }
+        // for good. A console since 0.7.17 sends something every second even with no game;
+        // older ones are silent on the HOME menu, so the limit waits for a first sign of it.
+        // 20 s: with streaming switched off the console is quiet for up to 15.
+        private volatile boolean keepsAlive;
+        @Override public void keepAliveSeen() { keepsAlive = true; }
+        @Override public long idleLimitNs() { return keepsAlive ? 20_000_000_000L : Long.MAX_VALUE; }
         @Override public synchronized boolean request(byte[] message) {   // the receiver and the pad both write
             try { socket.getOutputStream().write(message); return true; } catch (IOException e) { return false; }
         }

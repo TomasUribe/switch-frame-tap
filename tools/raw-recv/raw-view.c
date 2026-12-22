@@ -1562,8 +1562,8 @@ static int reader_main(void *arg)
      * only times out, never errors, so g_lost never trips and --app sits on
      * the waiting menu until the user toggles USB/network. Treat sustained
      * silence as a disconnect once a stream has started - and not while the
-     * waiting/paused menu is up. Over the network the console sends nothing
-     * with no game on screen (status packets are USB-only today), so arming
+     * waiting/paused menu is up. Over the network a console before v0.7.17 sends nothing
+     * with no game on screen (later ones say hello every second), so arming
      * on the HOME menu would reconnect every 5 s. */
     Uint64 idle_since = 0;
     const Uint64 freq = SDL_GetPerformanceFrequency();

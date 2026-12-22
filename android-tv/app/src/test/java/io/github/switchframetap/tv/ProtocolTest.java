@@ -49,6 +49,19 @@ public final class ProtocolTest {
         }
         try { SftProtocol.readPacket(new Silent(50_000_000L), () -> false); throw new AssertionError("silent console not noticed"); }
         catch (IOException e) { check("The Switch stopped answering".equals(e.getMessage()), "silent console: " + e.getMessage()); }
+        // the limit starts with the first keep-alive (an empty header), not before it
+        final class HelloThenSilent implements SftProtocol.Source {
+            final byte[] hello = wire(0, 0, 0, 0, new byte[0]); int at; boolean seen;
+            @Override public int read(byte[] b, int o, int n) {
+                if (at >= hello.length) { try { Thread.sleep(5); } catch (InterruptedException e) { return -1; } return 0; }
+                int k = Math.min(n, hello.length - at); System.arraycopy(hello, at, b, o, k); at += k; return k;
+            }
+            @Override public void keepAliveSeen() { seen = true; }
+            @Override public long idleLimitNs() { return seen ? 50_000_000L : Long.MAX_VALUE; }
+            @Override public void close() { }
+        }
+        try { SftProtocol.readPacket(new HelloThenSilent(), () -> false); throw new AssertionError("silence after a keep-alive not noticed"); }
+        catch (IOException e) { check("The Switch stopped answering".equals(e.getMessage()), "after a keep-alive: " + e.getMessage()); }
         final long until = System.nanoTime() + 200_000_000L;
         try { SftProtocol.readPacket(new Silent(Long.MAX_VALUE), () -> System.nanoTime() - until > 0); throw new AssertionError("stop ignored"); }
         catch (IOException e) { check("Connection stopped".equals(e.getMessage()), "idle USB kept: " + e.getMessage()); }

@@ -33,6 +33,9 @@ final class SftProtocol {
         /** v0.7.27: silence that means the console is gone, though nothing closed the
          *  connection. Over USB a console may say nothing for as long as it likes. */
         default long idleLimitNs() { return Long.MAX_VALUE; }
+        /** The console says it is there with no picture to send (an empty header or a
+         *  status): one that does so every second, not an older, silent one. */
+        default void keepAliveSeen() { }
         /** "SFTK": the console sends a keyframe now instead of at its next one
          *  (up to 4 s away over the network). Consoles before v0.7.13 ignore it. */
         default void requestKeyframe() { request(KEYFRAME_REQUEST); }
@@ -83,7 +86,7 @@ final class SftProtocol {
             if (input != null && ((raw & AUDIO) == 0 || (raw & STATUS) != 0)) input.seen((raw & INPUT) != 0);
             w = u32(h, 8); height = u32(h, 12); n = u32(h, 20);
             // An empty header is the console checking that a viewer reads (USB): nothing follows.
-            if (flags == 0 && n == 0) continue;
+            if (flags == 0 && n == 0) { source.keepAliveSeen(); continue; }
             break;
         }
         if ((flags & ~(VIDEO | KEY | AUDIO | STATUS | CROP | CROP_MID | REPORT)) != 0) throw new IOException("Unsupported stream format");
@@ -98,6 +101,7 @@ final class SftProtocol {
             if (flags != (AUDIO | STATUS) || n < 8 || n > MAX_STATUS) throw new IOException("Invalid status packet");
             byte[] data = new byte[(int)n];
             readFully(source, data, false, stopped);
+            source.keepAliveSeen();
             return new Packet(flags, 0, 0, u32(h, 28), u32(h, 16), data, receivedNs);
         }
         boolean audio = (flags & AUDIO) != 0;

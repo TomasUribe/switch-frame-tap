@@ -267,7 +267,17 @@ typedef struct {
     int64_t bytes;
     int part;
     uint8_t *tmp; size_t tmp_cap;
+    int werr;                  /* v0.7.27: the first write that failed (FFmpeg's error) */
 } rec_file_t;
+
+/* v0.7.27: write errors were ignored - a drive pulled out or full ended in
+ * "saved" with nothing usable written */
+static void rec_write_packet(rec_file_t *f)
+{
+    int r = av_interleaved_write_frame(f->fc, f->pkt);
+    if (r >= 0 && f->fc->pb && f->fc->pb->error < 0) r = f->fc->pb->error;
+    if (r < 0 && !f->werr) f->werr = r;
+}
 
 static int64_t rec_us(Uint64 t, Uint64 t0)
 {
@@ -284,7 +294,7 @@ static void rec_audio_flush_frame(rec_file_t *f)
             av_packet_rescale_ts(f->pkt, f->ac->time_base, f->as->time_base);
             f->pkt->stream_index = f->as->index;
             f->bytes += f->pkt->size;
-            av_interleaved_write_frame(f->fc, f->pkt);
+            rec_write_packet(f);
         }
     }
     f->a_fill = 0;
@@ -329,17 +339,24 @@ static void rec_close_file(rec_file_t *f, const char *why)
         while (avcodec_receive_packet(f->ac, f->pkt) == 0) {
             av_packet_rescale_ts(f->pkt, f->ac->time_base, f->as->time_base);
             f->pkt->stream_index = f->as->index;
-            av_interleaved_write_frame(f->fc, f->pkt);
+            rec_write_packet(f);
         }
     }
-    av_write_trailer(f->fc);
-    avio_closep(&f->fc->pb);
+    const int tr = av_write_trailer(f->fc);
+    const int cr = avio_closep(&f->fc->pb);
+    if (!f->werr) f->werr = tr < 0 ? tr : cr < 0 ? cr : 0;
     avformat_free_context(f->fc);
     f->fc = NULL;
     if (f->ac) avcodec_free_context(&f->ac);
     av_frame_free(&f->af);
     av_packet_free(&f->pkt);
     if (why && !*why) return;
+    if (f->werr) {
+        char e[96] = "";
+        av_strerror(f->werr, e, sizeof(e));
+        rec_msg("could not write %s (%s) - the file may be incomplete", g_rec.path, e);
+        return;
+    }
     rec_msg("saved %s (%.0f MB, %.0f s)%s%s", g_rec.path, g_rec.mb, g_rec.secs, why ? " - " : "", why ? why : "");
 }
 
@@ -357,6 +374,7 @@ static int rec_open_file(rec_file_t *f, const rec_item_t *key)
         snprintf(g_rec.path, sizeof(g_rec.path), "%s/switch_%s.mp4", g_rec.dir, stamp);
 #endif
     }
+    free(f->tmp);
     memset(f, 0, sizeof(*f));
     f->w = key->w; f->h = key->h;
     f->t0 = key->t;
@@ -448,7 +466,7 @@ static void rec_video_write(rec_file_t *f, const rec_item_t *it)
     f->pkt->stream_index = f->vs->index;
     f->pkt->flags = it->key ? AV_PKT_FLAG_KEY : 0;
     f->bytes += (int64_t)n;
-    av_interleaved_write_frame(f->fc, f->pkt);
+    rec_write_packet(f);
     f->pkt->data = NULL; f->pkt->size = 0;
     g_rec.secs = (double)rec_us(it->t, f->t0) / 1e6;
     g_rec.mb = (double)f->bytes / 1e6;
@@ -476,6 +494,7 @@ static int rec_main(void *arg)
     rec_file_t f;
     memset(&f, 0, sizeof(f));
     int check = 0;
+    int dead = 0;                      /* v0.7.27: stopped on an error - what is still queued must not open a new file */
     for (;;) {
         SDL_LockMutex(g_rec.m);
         while (!g_rec.head && !g_rec.stop_req) SDL_CondWaitTimeout(g_rec.cv, g_rec.m, 200);
@@ -489,6 +508,7 @@ static int rec_main(void *arg)
             if (g_rec.state == REC_OFF && f.fc) rec_close_file(&f, NULL);
             continue;
         }
+        if (dead) { free(it); continue; }
         if (!it->audio) {
             if (f.fc && (it->w != f.w || it->h != f.h)) {
                 /* v0.7.19: a size change in the first half second is the console
@@ -514,14 +534,17 @@ static int rec_main(void *arg)
                     if (f.ac) avcodec_free_context(&f.ac);
                     av_frame_free(&f.af); av_packet_free(&f.pkt);
                     g_rec.state = REC_OFF;
+                    dead = 1;
                     free(it);
                     continue;
                 }
             }
             rec_video_write(&f, it);
+            if (f.werr) { rec_close_file(&f, NULL); g_rec.state = REC_OFF; dead = 1; free(it); continue; }
             if (++check % 120 == 0 && !g_rec.fixed_path && rec_free_bytes(g_rec.dir) < RecMinFreeKeep) {
                 rec_close_file(&f, "stopped: the disk is almost full");
                 g_rec.state = REC_OFF;
+                dead = 1;
             }
         } else if (f.fc) {
             rec_audio_write(&f, it);
@@ -543,7 +566,7 @@ static void rec_push(int audio, int key, uint32_t w, uint32_t h, Uint64 t, const
     if (g_rec.queued + n > RecQueueBytes) {
         SDL_UnlockMutex(g_rec.m);
         free(it);
-        if (g_rec.state != REC_OFF) { g_rec.state = REC_OFF; g_rec.stop_req = 0; rec_msg("stopped: the disk could not keep up"); }
+        if (g_rec.state != REC_OFF) { g_rec.state = REC_OFF; rec_msg("stopped: the disk could not keep up"); }
         return;
     }
     if (g_rec.tail) g_rec.tail->next = it; else g_rec.head = it;

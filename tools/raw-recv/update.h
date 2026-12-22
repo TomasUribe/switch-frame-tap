@@ -341,7 +341,12 @@ static int upd_get_main(void *arg)
     upd_run(rmo);
     const char *copy[] = { "ditto", app, next, NULL };
     if (upd_run(copy) != 0) { upd_fail(1, "The new app could not be put beside the old one - is its folder read-only?"); return 0; }
-    if (rename(g_upd_self, old) != 0 || rename(next, g_upd_self) != 0) { upd_fail(1, "The app could not be replaced"); return 0; }
+    if (rename(g_upd_self, old) != 0) { upd_fail(1, "The app could not be replaced"); return 0; }
+    if (rename(next, g_upd_self) != 0) {
+        rename(old, g_upd_self);       /* v0.7.27: the old app back, or none would be left */
+        upd_fail(1, "The app could not be replaced");
+        return 0;
+    }
     upd_run(rmo);
 #else
     /* v0.7.17: an AppImage - the download is the new AppImage itself, put in
@@ -354,9 +359,10 @@ static int upd_get_main(void *arg)
         char *data = upd_read(asset, &n);
         FILE *f = data ? fopen(next, "wb") : NULL;
         const int wrote = f && n > 0 && fwrite(data, 1, (size_t)n, f) == (size_t)n;
-        if (f) fclose(f);
+        /* v0.7.27: a full disk can show only at the close - a cut-off file must not replace this one */
+        const int closed = f && fclose(f) == 0;
         free(data);
-        if (!wrote || chmod(next, 0755) != 0 || rename(next, g_upd_self) != 0) {
+        if (!wrote || !closed || chmod(next, 0755) != 0 || rename(next, g_upd_self) != 0) {
             remove(next);
             upd_fail(1, "The AppImage could not be replaced - is its folder writable?");
             return 0;
@@ -376,9 +382,9 @@ static int upd_get_main(void *arg)
     char *data = upd_read(bin, &n);
     FILE *f = data ? fopen(next, "wb") : NULL;
     const int wrote = f && fwrite(data, 1, (size_t)n, f) == (size_t)n;
-    if (f) fclose(f);
+    const int closed = f && fclose(f) == 0;   /* v0.7.27: as above */
     free(data);
-    if (!wrote || chmod(next, 0755) != 0 || rename(next, g_upd_self) != 0) {
+    if (!wrote || !closed || chmod(next, 0755) != 0 || rename(next, g_upd_self) != 0) {
         remove(next);
         upd_fail(1, "The viewer could not be replaced - is it installed where you can write?");
         return 0;
