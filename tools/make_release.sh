@@ -81,7 +81,7 @@ echo "== $ZIP"
 unzip -l "$ZIP"
 
 # the Linux viewer (v0.7.11): one binary for any distribution, FFmpeg/SDL 2/
-# libusb built in, with install.sh (tools/raw-recv/build-linux-portable.sh)
+# libusb built in, with install.sh and uninstall.sh (tools/raw-recv/build-linux-portable.sh)
 echo "== linux viewer"
 bash "$REPO/tools/raw-recv/build-linux-portable.sh" "$VER" | tail -1
 rm -rf "$OUT/build-linux-portable"
