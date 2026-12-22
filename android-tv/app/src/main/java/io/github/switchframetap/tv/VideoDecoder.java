@@ -186,6 +186,9 @@ final class VideoDecoder implements AutoCloseable {
                 }
             }
         }
+        // Every decoder has failed once by now (a hiccup hours apart counts): without
+        // this none was tried again and the picture stayed gone until a reconnect.
+        failedCodecs.clear();
         throw new IOException(lastFailure);
     }
     /** Every 2 s of feeding: fewer than a third of the frames decoded is a decoder

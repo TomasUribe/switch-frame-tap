@@ -28,6 +28,10 @@ final class Transports {
             try { return input.read(data, offset, length); }
             catch (SocketTimeoutException e) { return 0; }
         }
+        // A Switch that slept or left the Wi-Fi closes nothing: the last picture stayed up
+        // for good. The console sends something every second even with no game (0.7.17+);
+        // 10 s leaves room for it setting its engines up again.
+        @Override public long idleLimitNs() { return 10_000_000_000L; }
         @Override public synchronized boolean request(byte[] message) {   // the receiver and the pad both write
             try { socket.getOutputStream().write(message); return true; } catch (IOException e) { return false; }
         }
@@ -74,10 +78,14 @@ final class Transports {
         @Override public int read(byte[] data, int offset, int length) throws IOException {
             if (closed) return -1;
             // 16 KiB works on Android 6/7/8 as well as current Android.
+            long t0 = System.nanoTime();
             int n = connection.bulkTransfer(endpoint, data, offset, Math.min(length, 16384), 200);
             if (closed) return -1;
             if (n < 0) {
                 if (!manager.getDeviceList().containsKey(deviceName)) return -1;
+                // an error comes back at once, a timeout after 200 ms: no tight loop on errors
+                if (System.nanoTime() - t0 < 20_000_000L)
+                    try { Thread.sleep(20); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
                 return 0; // idle; the protocol parser enforces a deadline on partial packets
             }
             return n;

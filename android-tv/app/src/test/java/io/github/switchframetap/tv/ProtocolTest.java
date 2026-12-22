@@ -40,6 +40,19 @@ public final class ProtocolTest {
         return new SftProtocol.Packet(2 | (key ? 4 : 0), w,720,seq,20000,new byte[100],ns);
     }
     public static void main(String[] args) throws Exception {
+        // v0.7.27: a network console that went silent ends the wait; a USB one never does
+        final class Silent implements SftProtocol.Source {
+            final long limit; Silent(long limit) { this.limit = limit; }
+            @Override public int read(byte[] b, int o, int n) { try { Thread.sleep(5); } catch (InterruptedException e) { return -1; } return 0; }
+            @Override public long idleLimitNs() { return limit; }
+            @Override public void close() { }
+        }
+        try { SftProtocol.readPacket(new Silent(50_000_000L), () -> false); throw new AssertionError("silent console not noticed"); }
+        catch (IOException e) { check("The Switch stopped answering".equals(e.getMessage()), "silent console: " + e.getMessage()); }
+        final long until = System.nanoTime() + 200_000_000L;
+        try { SftProtocol.readPacket(new Silent(Long.MAX_VALUE), () -> System.nanoTime() - until > 0); throw new AssertionError("stop ignored"); }
+        catch (IOException e) { check("Connection stopped".equals(e.getMessage()), "idle USB kept: " + e.getMessage()); }
+
         byte[] nal = {0,0,0,1,0x67,0x64,0,0,1,0x68,0x12,0,0,1,0x65,9};
         byte[] audio = {1,2,3,4,5,6,7,8};
         ByteArrayOutputStream concatenated = new ByteArrayOutputStream();

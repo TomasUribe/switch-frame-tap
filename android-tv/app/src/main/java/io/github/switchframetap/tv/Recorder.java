@@ -89,8 +89,11 @@ final class Recorder {
                     : "Nothing was recorded (no picture arrived)";
         } catch (IOException | RuntimeException | InterruptedException e) {
             Log.w(TAG, "recording failed", e);
-            message = "Recording failed: " + e.getMessage();
+            // a full card, an encoder that died: the file so far is good once it is closed
             saved = false;
+            if (started && videoFrames > 0) try { muxer.stop(); saved = true; } catch (RuntimeException ignored) { }
+            message = saved ? "Recording stopped early (" + e.getMessage() + ") - saved up to there in " + target.shown
+                    : "Recording failed: " + e.getMessage();
         } finally {
             if (aac != null) { try { aac.stop(); } catch (RuntimeException ignored) { } aac.release(); aac = null; }
             if (muxer != null) { try { muxer.release(); } catch (RuntimeException ignored) { } muxer = null; }

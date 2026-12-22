@@ -30,6 +30,9 @@ final class SftProtocol {
         /** Returns 0 on an idle timeout, -1 on EOF. Never discard partial reads. */
         int read(byte[] data, int offset, int length) throws IOException;
         @Override void close() throws IOException;
+        /** v0.7.27: silence that means the console is gone, though nothing closed the
+         *  connection. Over USB a console may say nothing for as long as it likes. */
+        default long idleLimitNs() { return Long.MAX_VALUE; }
         /** "SFTK": the console sends a keyframe now instead of at its next one
          *  (up to 4 s away over the network). Consoles before v0.7.13 ignore it. */
         default void requestKeyframe() { request(KEYFRAME_REQUEST); }
@@ -111,15 +114,18 @@ final class SftProtocol {
     }
     private static void readFully(Source s, byte[] data, boolean idleAllowed, Stop stop) throws IOException {
         int done = 0;
-        long deadline = idleAllowed ? Long.MAX_VALUE : System.nanoTime() + 5_000_000_000L;
+        long limit = idleAllowed ? s.idleLimitNs() : 5_000_000_000L;
+        boolean limited = limit != Long.MAX_VALUE;
+        long deadline = limited ? System.nanoTime() + limit : 0;
         while (done < data.length) {
             if (stop.stopped()) throw new IOException("Connection stopped");
-            if (System.nanoTime() > deadline) throw new IOException("Incomplete packet: read timed out");
+            if (limited && System.nanoTime() - deadline > 0)
+                throw new IOException(done == 0 && idleAllowed ? "The Switch stopped answering" : "Incomplete packet: read timed out");
             int n = s.read(data, done, data.length - done);
             if (n < 0) throw new EOFException("The Switch closed the connection");
             if (n > data.length - done) throw new IOException("Read exceeds buffer bounds");
             if (n > 0) {
-                if (done == 0 && idleAllowed) deadline = System.nanoTime() + 5_000_000_000L;
+                if (done == 0 && idleAllowed) { limited = true; deadline = System.nanoTime() + 5_000_000_000L; }
                 done += n;
             }
         }
