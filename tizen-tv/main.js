@@ -72,8 +72,15 @@
         try { ws = new WebSocket('ws://' + ip + ':' + WS_PORT + '/'); } catch (e) { setStatus('Cannot connect', String(e)); return; }
         ws.binaryType = 'arraybuffer';
         sock = ws;
-        var opened = false;
+        var opened = false, silent = false;
+        /* the console answers one viewer at a time: with another one connected
+         * (or a router that drops the port) the socket stays "connecting"
+         * without an error (#156) - say so, and try again */
+        var openTimer = setTimeout(function () {
+            if (sock === ws && !opened) { silent = true; try { ws.close(); } catch (e) { } if (sock === ws) { ws.onclose(); } }
+        }, 8000);
         ws.onopen = function () {
+            clearTimeout(openTimer);
             opened = true;
             try { localStorage.setItem('sft_ip', ip); } catch (e) { }
             setStatus('Connected - waiting for a game', 'Start a game on the Switch.');
@@ -88,12 +95,13 @@
             dbg.msgs++;
         };
         ws.onclose = function () {
+            clearTimeout(openTimer);
             if (sock !== ws) { return; }
             sock = null;
             resetPlayback();
             showHome(true);
-            setStatus(opened ? 'The Switch went away - trying again' : 'No Switch at ' + ip + ' - trying again',
-                      opened ? '' : 'Is Connection set to network in the Switch Frame Tap app (and the console restarted once)?');
+            setStatus(opened ? 'The Switch went away - trying again' : silent ? ip + ' does not answer - trying again' : 'No Switch at ' + ip + ' - trying again',
+                      opened ? '' : silent ? 'Close Switch Frame Tap on the PC or phone first (one viewer at a time). The Switch needs version 0.7.27.' : 'Is Connection set to network in the Switch Frame Tap app (and the console restarted once)?');
             retryTimer = setTimeout(function () { connect(ip); }, 3000);
         };
         ws.onerror = function () { };
