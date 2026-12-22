@@ -183,6 +183,32 @@ elif [ ! -f /etc/udev/rules.d/70-switch-frame-tap.rules ]; then
 fi
 SH
 chmod +x "$P/install.sh"
+cat > "$P/uninstall.sh" <<'SH'
+#!/bin/sh
+# Switch Frame Tap viewer: remove the copy installed for this user by install.sh.
+set -e
+BIN="$HOME/.local/bin/switch-frame-tap-viewer"
+ICON="$HOME/.local/share/icons/hicolor/scalable/apps/switch-frame-tap.svg"
+APPS="$HOME/.local/share/applications/switch-frame-tap.desktop"
+refresh_menu() {
+    update-desktop-database "$(dirname "$APPS")" 2>/dev/null || true
+    gtk-update-icon-cache -q "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+    command -v kbuildsycoca6 >/dev/null && kbuildsycoca6 --noincremental 2>/dev/null || true
+}
+if [ ! -e "$BIN" ] && [ ! -e "$ICON" ] && [ ! -e "$APPS" ]; then
+    echo "Switch Frame Tap viewer is not installed for this user"
+else
+    rm -f "$BIN" "$ICON" "$APPS"
+    refresh_menu
+    echo "removed: Switch Frame Tap viewer (and its menu entry)"
+fi
+if [ -f /etc/udev/rules.d/70-switch-frame-tap.rules ] || [ -f /etc/udev/rules.d/99-switch-frame-tap.rules ]; then
+    echo
+    echo "The system-wide USB rule is still installed; remove it once with:"
+    echo "  sudo rm -f /etc/udev/rules.d/70-switch-frame-tap.rules /etc/udev/rules.d/99-switch-frame-tap.rules && sudo udevadm control --reload-rules && sudo udevadm trigger"
+fi
+SH
+chmod +x "$P/uninstall.sh"
 cat > "$P/README.txt" <<TXT
 Switch Frame Tap $VER - the Linux viewer, for any distribution (x86_64)
 
@@ -192,7 +218,9 @@ installs it for your user (the applications menu: Switch Frame Tap) and shows
 the one command, with sudo, that lets it open the Switch over USB. Or run it
 from here: ./switch-frame-tap-viewer --app
 
-  ./install.sh --remove     uninstall it again
+  ./uninstall.sh            uninstall it again (prints the sudo command to
+                            remove the USB rule)
+  ./install.sh --remove     the same from install.sh
 
 KDE Plasma: the launcher uses Wayland natively; if the window ever freezes,
 run "switch-frame-tap-viewer --app" in a terminal to see the reason and the

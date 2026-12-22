@@ -293,7 +293,7 @@ Bazzite, SteamOS - x86_64). Unpack `switch-frame-tap-<version>-linux.tar.gz` and
 run `./install.sh`: it puts **Switch Frame Tap** in the applications menu and
 prints the one `sudo` command that installs the USB rule (lets the viewer open
 the Switch). It is a single program with FFmpeg, SDL 2 and libusb built in.
-`./install.sh --remove` uninstalls it.
+`./uninstall.sh` uninstalls it again (`./install.sh --remove` does the same).
 
 Or, without installing anything, the **AppImage**
 `switch-frame-tap-<version>-linux-x86_64.AppImage`: make it executable
