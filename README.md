@@ -48,7 +48,7 @@ the viewer on your PC, start a game.
 ## What you need
 
 - A Switch running [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere/releases)
-  (firmware 21 to 23; tested on 22.5.0 with Atmosphère 1.11.2, users run 23.0.0 to 23.5.0 with 1.12; 23.6.0 since v0.7.27-beta6, not confirmed yet)
+  (firmware 21 to 23; tested on 22.5.0 with Atmosphère 1.11.2, users run 23.0.0 to 23.6.0 with 1.12; 23.6.0 needs v0.7.27-beta6 or later)
 - A PC with Windows 10/11, Linux or macOS 12+ - or an Android / Android TV
   device (Android 6+, over the network)
 - A USB-C to USB-A cable, or the Switch and the PC on the same network
@@ -97,7 +97,9 @@ The full guide, with every option, is in [Install](#install).
   v1.4.0 or later) works with **Stream the HOME menu** on since v0.7.21: its
   menu streams from boot, and the two hand the memory back and forth when you
   go HOME and back (thanks to bshurikan). Its menu shows in the viewer a few
-  seconds after it shows on the console.
+  seconds after it shows on the console. CardsNX works the same way since
+  v0.7.27-beta6; until the first game is opened after a boot, its menu streams
+  at about 15 fps.
 - **It is experimental homebrew**, tested on a few consoles and games. Read
   [Limitations](#limitations) before installing it.
 
@@ -346,7 +348,8 @@ with a file manager that can install apps (Android asks once to allow it). It
 plays the stream over the network (set the Switch's Connection to Network) or
 USB, with sound. Made by didix16.
 
-**2e. Samsung TV** (v0.7.27, beta; Tizen TVs from 2017 on). Install
+**2e. Samsung TV** (beta; Tizen TVs from 2017 on; the Switch needs
+v0.7.27-beta3 or later too - v0.7.26 has no TV support). Install
 `switch-frame-tap-<version>-samsung-tv.wgt` - a Samsung TV takes apps from a
 PC in developer mode: on the TV, Apps, type 1 2 3 4 5 on the remote, turn
 Developer mode on with this PC's address and restart the TV; on the PC, with

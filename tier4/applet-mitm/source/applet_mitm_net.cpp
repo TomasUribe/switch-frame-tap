@@ -267,9 +267,20 @@ namespace ams::mitm::applet {
             size_t have = 0;
             u8 wraw[256];                  /* v0.7.27: WebSocket frames not unpacked yet */
             size_t wraw_n = 0;
+            u32 ip = 0, mask = 0;
+            u64 nifm_at_ns = 0;            /* when nifm was asked last */
             for (;; ++tick) {
                 VPadTick();
-                u32 ip = 0, mask = 0, gw = 0, dns1 = 0, dns2 = 0;
+                /* v0.7.27 (#112): with a viewer connected nifm is asked every 5 s,
+                 * not on every pass - that was 4 times a second, and once for each
+                 * controller message, next to the stream's own sends. A lost
+                 * network ends the connection by itself; then it is asked again
+                 * at once. */
+                const u64 pass_ns = armTicksToNs(armGetSystemTick());
+                if (g_client.load() < 0 || ip == 0 || pass_ns - nifm_at_ns >= UINT64_C(5000000000)) {
+                nifm_at_ns = pass_ns;
+                u32 gw = 0, dns1 = 0, dns2 = 0;
+                ip = 0; mask = 0;
                 if (R_FAILED(nifmGetCurrentIpConfigInfo(&ip, &mask, &gw, &dns1, &dns2))) {
                     mask = 0;
                     if (R_FAILED(nifmGetCurrentIpAddress(&ip))) { ip = 0; }
@@ -288,6 +299,7 @@ namespace ams::mitm::applet {
                     }
                 } else {
                     g_net_wired.store(false, std::memory_order_relaxed);
+                }
                 }
                 if (ip != last_ip) {
                     char s[20];

@@ -440,7 +440,12 @@ namespace ams {
              * battle transitions (just over 1 s) flashed the screen on and off
              * (#20) */
             const u64 qt = mitm::applet::g_queue_tick.load(std::memory_order_relaxed);
-            const bool drawing = qt != 0 && armTicksToNs(armGetSystemTick() - qt) < UINT64_C(2500000000);
+            /* v0.7.27 (#142): a HOME replacement that was up before us streams
+             * without its presents (the boot seed) - it never counted as drawing,
+             * and the screen stayed on until the first game */
+            const bool seeded_menu = mitm::applet::g_album_seed_no_binder.load(std::memory_order_relaxed) &&
+                                     mitm::applet::g_app_pid.load(std::memory_order_relaxed) == 0;
+            const bool drawing = seeded_menu || (qt != 0 && armTicksToNs(armGetSystemTick() - qt) < UINT64_C(2500000000));
             /* v0.7.25 (PR #126, VLPLAY-Games): and dark between two sessions -
              * a game -> HOME handoff or a restart for a new picture size ended
              * one session and lit the screen before the next one started.

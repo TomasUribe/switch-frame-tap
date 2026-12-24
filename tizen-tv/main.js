@@ -101,7 +101,7 @@
             resetPlayback();
             showHome(true);
             setStatus(opened ? 'The Switch went away - trying again' : silent ? ip + ' does not answer - trying again' : 'No Switch at ' + ip + ' - trying again',
-                      opened ? '' : silent ? 'Close Switch Frame Tap on the PC or phone first (one viewer at a time). The Switch needs version 0.7.27.' : 'Is Connection set to network in the Switch Frame Tap app (and the console restarted once)?');
+                      opened ? '' : silent ? 'Close Switch Frame Tap on the PC or phone first (one viewer at a time). The Switch needs version 0.7.27.' : 'The Switch needs version 0.7.27 (0.7.26 has no TV support), and Connection set to network (then a restart).');
             retryTimer = setTimeout(function () { connect(ip); }, 3000);
         };
         ws.onerror = function () { };
