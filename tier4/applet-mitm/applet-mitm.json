@@ -44,7 +44,8 @@
         "dispdrv",
         "aud:a",
         "audrec:u",
-        "audout:u"
+        "audout:u",
+        "ns:am2"
     ],
     "service_host": [
         "vi:u",
