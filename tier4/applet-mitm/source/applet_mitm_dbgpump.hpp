@@ -38,6 +38,8 @@ namespace ams::mitm::applet {
         u32 last_fail_rc;
         u32 per_core[4];        /* which core each continue ran on */
         u64 max_hold_ns;        /* longest wake -> continued, i.e. our share of a break */
+        u64 sum_hold_ns;        /* v0.7.27: all of them */
+        u32 slow_holds;         /* v0.7.27: those of 4 ms or more */
         bool gone;              /* the game exited or we were detached */
     };
 

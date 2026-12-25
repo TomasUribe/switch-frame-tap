@@ -13,7 +13,8 @@
  * suspended, so nothing slow may sit between the wake and the continue; the
  * counters are read and logged by whoever owns the stream.
  *
- * The pump runs one notch above the IPC thread (svc 48 vs 49). It is never
+ * The pump runs above every other thread on core 3 but the kernel's (svc 25,
+ * v0.7.27 - it was svc 48, see PumpPriority). It is never
  * runnable for long: every path blocks or returns within microseconds, and a
  * handle that stays signalled with nothing to drain (the game exited) makes
  * the pump stop, not spin - a spin at this priority would starve the IPC
@@ -27,7 +28,13 @@ namespace ams::mitm::applet {
 
     namespace {
 
-        /* os priorities are svc - 28: 20 is svc 48, main/IPC is svc 49.
+        /* os priorities are svc - 28: main/IPC is svc 49.
+         * The pump was at 20 (svc 48), behind the file system's workers (os 16
+         * to 19) on the same core 3: a game that starts or ends a thread while
+         * it loads stood still until the loading let go of the core - 71 ms in
+         * Unicorn Overlord (47 threads a second, #57), 630 ms in #159. The
+         * wait shows on the console and in the stream. dmnt's own pump
+         * (CheatDebugEvents) runs at -1 for the same job.
          * A helper continues on a game core, where svc 48 sits below any
          * game thread from svc 47 up: DuckStation's busy emulation threads
          * kept a helper off its core while the new thread's event held the
@@ -35,9 +42,10 @@ namespace ams::mitm::applet {
          * the CPU. -4 is svc 24, the NPDM's best and above every application
          * priority (28 and up); a helper runs one ContinueDebugEvent and
          * blocks again. */
-        constexpr s32 PumpPriority   = 20;
+        constexpr s32 PumpPriority   = -3;
         constexpr s32 HelperPriority = -4;
         constexpr s64 WaitTimeoutNs  = 50'000'000;
+        constexpr u64 SlowHoldNs     = 4'000'000;   /* a quarter of a 60 fps frame */
         constexpr u32 PumpCore       = 3;
         constexpr u32 NumHelpers     = 3;   /* cores 0, 1, 2 */
 
@@ -149,6 +157,8 @@ namespace ams::mitm::applet {
             g_pump_stats.other   += other;
             g_pump_stats.faults  += faults;
             if (held > g_pump_stats.max_hold_ns) { g_pump_stats.max_hold_ns = held; }
+            g_pump_stats.sum_hold_ns += held;
+            if (held >= SlowHoldNs) { ++g_pump_stats.slow_holds; }
             if (R_SUCCEEDED(rc)) {
                 ++g_pump_stats.continues;
                 ++g_pump_stats.per_core[ran_on & 3];
@@ -266,10 +276,10 @@ namespace ams::mitm::applet {
     void DebugPumpLogStats(const char *who) {
         DebugPumpStats s;
         DebugPumpGetStats(std::addressof(s));
-        LogLine("   %s: debug events %u (+%u threads, -%u threads, %u other, %u faults left to the game) in %u wakes; continued %u (cores 0-3: %u/%u/%u/%u), busy %u, failed %u (last rc 0x%x); longest hold %llu us%s",
+        LogLine("   %s: debug events %u (+%u threads, -%u threads, %u other, %u faults left to the game) in %u wakes; continued %u (cores 0-3: %u/%u/%u/%u), busy %u, failed %u (last rc 0x%x); longest hold %llu us, %llu us in all, %u over 4 ms%s",
                 who, s.events, s.created, s.exited, s.other, s.faults, s.wakes, s.continues,
                 s.per_core[0], s.per_core[1], s.per_core[2], s.per_core[3], s.busy, s.failed, s.last_fail_rc,
-                static_cast<unsigned long long>(s.max_hold_ns / 1000), s.gone ? "; GAME GONE" : "");
+                static_cast<unsigned long long>(s.max_hold_ns / 1000), static_cast<unsigned long long>(s.sum_hold_ns / 1000), s.slow_holds, s.gone ? "; GAME GONE" : "");
     }
 
 }
