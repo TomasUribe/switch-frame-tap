@@ -264,6 +264,9 @@ namespace ams::mitm::applet {
      * to the moment it stops, whatever comes after (HOME, a manual, the
      * viewer leaving); g_live_state lags behind those */
     extern std::atomic<bool> g_streaming_now;
+    /* v0.7.27: sessions that ended because the viewer went away (mute console:
+     * the next viewer is a new stream, however soon it comes) */
+    extern std::atomic<u32>  g_viewer_left;
     extern std::atomic<u32>  g_live_w, g_live_h, g_live_fps_x10, g_live_game_fps_x10, g_live_sessions;
 
     /* Spawn the worker. The VIC probe MUST NOT run on the binder dispatch
