@@ -88,6 +88,12 @@ namespace ams::mitm::applet {
                     R_SUCCEED();
                 }
 
+                Result SetMuteConsole(u8 on) {
+                    SetMuteConsoleNow(on != 0);
+                    LogLine("sftap: mute console while streaming %s (overlay)", on ? "ON" : "OFF");
+                    R_SUCCEED();
+                }
+
                 Result SetStreamVolume(u32 percent) {
                     g_stream_volume.store(sft::volume::Normalize(percent), std::memory_order_relaxed);
                     R_SUCCEED();

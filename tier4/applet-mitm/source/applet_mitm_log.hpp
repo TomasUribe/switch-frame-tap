@@ -119,6 +119,7 @@ namespace ams::mitm::applet {
      * UsbOutPark before usb:ds goes, UsbOutUnpark once it is back. */
     bool UsbViewerSaidBye();
     void SetScreenOffNow(bool on);   /* v0.7.12: sftap 4 */
+    void SetMuteConsoleNow(bool on); /* v0.7.27: sftap 6 */
     void UsbByeStop();
     void StartUsbOutReader();
     void UsbOutPark();
