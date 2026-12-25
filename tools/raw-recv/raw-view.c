@@ -2975,6 +2975,35 @@ static void app_events(SDL_Window *win, SDL_Renderer *ren, SDL_Texture *tex)
     report_tick();
 }
 
+/* v0.7.27 (#162, the mouse froze while the viewer waited on USB): on Windows
+ * every libusb scan opens the hubs and asks EVERY device for its descriptors
+ * again (init_device -> cache_config_descriptors; nothing is kept once the
+ * list is freed), and the waiting loop did up to three scans each 250 ms.
+ * Windows' own device list says whether there is something to open without
+ * talking to any device. Bit 0: the Switch, bit 1: SysDVR's gadget; -1: could
+ * not tell (scan as before). Elsewhere libusb keeps its list by itself. */
+static int usb_present(void)
+{
+#ifdef _WIN32
+    static const wchar_t *const want[2] = { L"USB\\VID_1209&PID_5F1E\\", L"USB\\VID_18D1&PID_4EE0\\" };
+    HDEVINFO set = SetupDiGetClassDevsW(NULL, L"USB", NULL, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    if (set == INVALID_HANDLE_VALUE) return -1;
+    int bits = 0;
+    for (DWORD i = 0;; i++) {
+        SP_DEVINFO_DATA d = { .cbSize = sizeof(d) };
+        if (!SetupDiEnumDeviceInfo(set, i, &d)) break;
+        wchar_t id[512];
+        if (!SetupDiGetDeviceInstanceIdW(set, &d, id, sizeof(id) / sizeof(id[0]), NULL)) continue;
+        for (int k = 0; k < 2; k++)
+            if (!_wcsnicmp(id, want[k], wcslen(want[k]))) bits |= 1 << k;
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return bits;
+#else
+    return -1;
+#endif
+}
+
 /* v0.2: is the Switch on the bus, and if so why can it not be opened? A
  * present device that will not open is a missing driver on Windows (WinUSB,
  * installed once with Zadig) or a missing udev rule on Linux. */
@@ -3061,6 +3090,8 @@ static int app_wait_device(libusb_context *ctx, SDL_Window *win, SDL_Renderer *r
     g_menu_state = MENU_WAITING;
     open_drawer_at_start();
     const Uint32 t_enter = SDL_GetTicks();   /* dock mode: hide only if it stays gone */
+    int seen = -2;                           /* usb_present() at the last scan */
+    Uint32 t_scan = 0;
     for (int tick = 0;; tick++) {
         if (dock_active() && g_dock_shown && !g_dock_hold_open && SDL_GetTicks() - t_enter >= DOCK_HIDE_MS) dock_hide(win);
         else if (!dock_active() && !g_dock_shown) { SDL_ShowWindow(win); g_dock_shown = 1; }   /* switched to the network */
@@ -3090,7 +3121,20 @@ static int app_wait_device(libusb_context *ctx, SDL_Window *win, SDL_Renderer *r
         }
         finder_stop();                     /* USB only */
         if (tick % 5 != 0) { menu_draw(ren); SDL_Delay(50); continue; }
-        libusb_device_handle *h = libusb_open_device_with_vid_pid(ctx, SFT_VID, SFT_PID);
+        const int here = usb_present();
+        if (here >= 0) {
+            /* nothing to open: no scan. Something that did not open last
+             * time (no driver yet, SysDVR): again every 2 s */
+            if (here == 0 ? !said : (here == seen && SDL_GetTicks() - t_scan < 2000)) {
+                seen = here;
+                menu_draw(ren); SDL_Delay(50); continue;
+            }
+            seen = here;
+        }
+        t_scan = SDL_GetTicks();
+        libusb_device_handle *h = here == 0 ? NULL : libusb_open_device_with_vid_pid(ctx, SFT_VID, SFT_PID);
+        if (here > 0 && SDL_GetTicks() - t_scan > 500)
+            fprintf(stderr, "usb: looking at the USB devices took %u ms\n", (unsigned)(SDL_GetTicks() - t_scan));
         if (h) {
             libusb_set_auto_detach_kernel_driver(h, 1);
             if (libusb_claim_interface(h, SFT_IFACE) == 0) {
@@ -3107,11 +3151,11 @@ static int app_wait_device(libusb_context *ctx, SDL_Window *win, SDL_Renderer *r
         } else {
             int err = 0;
             char other[96];
-            if (switch_on_bus(ctx, &err)) {
+            if (here != 0 && switch_on_bus(ctx, &err)) {
                 if (said != 1) fprintf(stderr, "usb: the Switch is present but cannot be opened (%s)\n", libusb_error_name(err));
                 app_title_cannot_open(win, err);
                 said = 1;
-            } else if (conflict_on_bus(ctx, other, sizeof(other))) {
+            } else if (here != 0 && conflict_on_bus(ctx, other, sizeof(other))) {
                 snprintf(g_menu_other, sizeof(g_menu_other), "%s", other);
                 if (said != 2) {
                     fprintf(stderr, "usb: the Switch is presenting %s, not Switch Frame Tap - remove/disable that program and reboot\n", other);
