@@ -80,6 +80,32 @@ namespace ams::mitm::applet {
             return true;
         }
 
+        /* v0.7.27 (#112, #159): pauses of about a second on Wi-Fi with nothing
+         * here busy. What TCP was doing is asked only after a send that took
+         * SlowSendNs, so a stream that runs well never makes the extra call:
+         * retransmits up and a small window = packets lost on the air;
+         * neither = the PC's window was full or the Wi-Fi held them. */
+        constexpr u64 SlowSendNs = 300'000'000;
+        struct SlowSend { u64 at_ns; u32 ms, bytes; s32 rc; u32 rexmit, cwnd, peer_wnd, mss, rtt_us, rto_us; };
+        constinit os::SdkMutex g_slow_lock;
+        constinit SlowSend g_slow[8] = {};
+        constinit u32 g_slow_n = 0;
+
+        void NoteSend(int s, u64 t0, size_t len) {
+            const u64 now = armTicksToNs(armGetSystemTick());
+            if (now - t0 < SlowSendNs) { return; }
+            SlowSend e = {};
+            e.at_ns = now; e.ms = static_cast<u32>((now - t0) / 1'000'000); e.bytes = static_cast<u32>(len);
+            tcp_info ti = {};
+            socklen_t tl = sizeof(ti);
+            e.rc = bsdGetSockOpt(s, IPPROTO_TCP, TCP_INFO, &ti, &tl) == 0 ? 0 : g_bsdErrno;
+            e.rexmit = ti.tcpi_snd_rexmitpack; e.cwnd = ti.tcpi_snd_cwnd; e.peer_wnd = ti.tcpi_snd_wnd;
+            e.mss = ti.tcpi_snd_mss; e.rtt_us = ti.tcpi_rtt; e.rto_us = ti.tcpi_rto;
+            std::scoped_lock lk(g_slow_lock);
+            if (g_slow_n < std::size(g_slow)) { g_slow[g_slow_n] = e; }
+            ++g_slow_n;
+        }
+
         /* all of len, or false (the client is gone). v0.7.27: to a WebSocket
          * client each send is one binary message (the receiver joins them
          * back into the byte stream). */
@@ -185,6 +211,7 @@ namespace ams::mitm::applet {
                 const u64 t0 = armTicksToNs(armGetSystemTick());
                 const bool ok = s >= 0 && SendAll(s, buf, len);
                 s_busy_ns += armTicksToNs(armGetSystemTick()) - t0;
+                if (ok) { NoteSend(s, t0, len); }
                 {
                     std::scoped_lock lk(g_tx_lock);
                     g_tx_ok = ok;
@@ -460,6 +487,7 @@ namespace ams::mitm::applet {
         const bool ok = SendAll(s, static_cast<const u8 *>(buf), len);
         s_busy_ns += armTicksToNs(armGetSystemTick()) - t0;
         if (!ok) { ++s_send_fail; return false; }
+        NoteSend(s, t0, len);
         return true;
     }
 
@@ -506,6 +534,22 @@ namespace ams::mitm::applet {
     void NetLogStats(const char *who) {
         LogLine("   %s: network - %llu MB sent, %u viewers connected this boot, %u send failures", who,
                 static_cast<unsigned long long>(s_bytes.load() / (1024 * 1024)), s_clients.load(), s_send_fail.load());
+        SlowSend sl[std::size(g_slow)];
+        u32 n;
+        {
+            std::scoped_lock lk(g_slow_lock);
+            std::memcpy(sl, g_slow, sizeof(sl));
+            n = g_slow_n;
+            g_slow_n = 0;
+        }
+        if (n == 0) { return; }
+        LogLine("   %s: %u send(s) of 300 ms or more; TCP after each (the first %u):", who, n, static_cast<u32>(std::min<size_t>(n, std::size(sl))));
+        const u64 now = armTicksToNs(armGetSystemTick());
+        for (u32 i = 0; i < n && i < std::size(sl); ++i) {
+            const SlowSend &e = sl[i];
+            LogLine("   %s:   %llu ms ago, took %u ms for %u B: %u packets sent again so far, window %u B (the PC's %u B), mss %u, round trip %u us, retry after %u us (errno %d)",
+                    who, static_cast<unsigned long long>((now - e.at_ns) / 1'000'000), e.ms, e.bytes, e.rexmit, e.cwnd, e.peer_wnd, e.mss, e.rtt_us, e.rto_us, e.rc);
+        }
     }
 
 }

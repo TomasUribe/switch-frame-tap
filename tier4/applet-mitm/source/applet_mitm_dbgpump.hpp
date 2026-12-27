@@ -40,6 +40,7 @@ namespace ams::mitm::applet {
         u64 max_hold_ns;        /* longest wake -> continued, i.e. our share of a break */
         u64 sum_hold_ns;        /* v0.7.27: all of them */
         u32 slow_holds;         /* v0.7.27: those of 4 ms or more */
+        s32 exit_reason;        /* v0.7.27 (#160): 0 it left by itself, 1 terminated, 2 a fault; -1: it did not exit */
         bool gone;              /* the game exited or we were detached */
     };
 

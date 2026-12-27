@@ -103,6 +103,7 @@ namespace ams::mitm::applet {
             u32 n = 0, created = 0, exited = 0, other = 0, faults = 0;
             u32 core = PumpCore;
             bool process_exited = false;
+            s32 exit_reason = -1;
             ::ams::svc::DebugEventInfo ev;
             while (n < 256 && R_SUCCEEDED(::ams::svc::GetDebugEvent(std::addressof(ev), h))) {
                 ++n;
@@ -118,7 +119,7 @@ namespace ams::mitm::applet {
                         break;
                     }
                     case ::ams::svc::DebugEvent_ExitThread:  ++exited; break;
-                    case ::ams::svc::DebugEvent_ExitProcess: ++other; process_exited = true; break;
+                    case ::ams::svc::DebugEvent_ExitProcess: ++other; process_exited = true; exit_reason = static_cast<s32>(ev.info.exit_process.reason); break;
                     case ::ams::svc::DebugEvent_Exception:
                         ++other;
                         if (ev.info.exception.type != ::ams::svc::DebugException_DebuggerAttached &&
@@ -156,6 +157,7 @@ namespace ams::mitm::applet {
             g_pump_stats.exited  += exited;
             g_pump_stats.other   += other;
             g_pump_stats.faults  += faults;
+            if (process_exited) { g_pump_stats.exit_reason = exit_reason; }
             if (held > g_pump_stats.max_hold_ns) { g_pump_stats.max_hold_ns = held; }
             g_pump_stats.sum_hold_ns += held;
             if (held >= SlowHoldNs) { ++g_pump_stats.slow_holds; }
@@ -249,6 +251,7 @@ namespace ams::mitm::applet {
         {
             std::scoped_lock lk(g_stats_lock);
             g_pump_stats = {};
+            g_pump_stats.exit_reason = -1;
         }
         g_handle = dbg;
         g_gone.store(false, std::memory_order_release);
@@ -280,6 +283,9 @@ namespace ams::mitm::applet {
                 who, s.events, s.created, s.exited, s.other, s.faults, s.wakes, s.continues,
                 s.per_core[0], s.per_core[1], s.per_core[2], s.per_core[3], s.busy, s.failed, s.last_fail_rc,
                 static_cast<unsigned long long>(s.max_hold_ns / 1000), static_cast<unsigned long long>(s.sum_hold_ns / 1000), s.slow_holds, s.gone ? "; GAME GONE" : "");
+        if (s.exit_reason >= 0) {
+            LogLine("   %s: the game's process ended: %s", who, s.exit_reason == 0 ? "it closed itself" : s.exit_reason == 1 ? "it was terminated from outside" : s.exit_reason == 2 ? "a crash" : "unknown reason");
+        }
     }
 
 }
