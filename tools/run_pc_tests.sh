@@ -34,6 +34,8 @@ run "keyframe spacing over USB / network (usb_keyframe_interval)" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/gop_test.cpp -o $tmp/gop_test && $tmp/gop_test"
 run "audout read boundaries preserve interleaved PCM frames" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/audout_frames_test.cpp -o $tmp/audout_frames_test && $tmp/audout_frames_test"
+run "720p/1080p check: a flat colour outside the corner is not a docked picture (#114)" \
+    bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/size_vote_test.cpp -o $tmp/size_vote_test && $tmp/size_vote_test"
 run "mute console while streaming: mute once, user unmute and volume keys win, restore only ours" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/console_mute_test.cpp -o $tmp/console_mute_test && $tmp/console_mute_test"
 run "stream volume: PCM gain, mute/unity, persistence and transport preservation" \

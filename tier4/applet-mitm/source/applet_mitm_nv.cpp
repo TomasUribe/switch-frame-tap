@@ -53,6 +53,7 @@
 #include "applet_mitm_audio.hpp"
 #include "applet_mitm_uvc.hpp"
 #include "applet_mitm_net.hpp"
+#include "size_vote.hpp"
 #include "applet_mitm_slotmatch.hpp"
 #include "applet_mitm_idlework.hpp"
 #include "applet_mitm_gop.hpp"
@@ -6382,7 +6383,7 @@ namespace ams::mitm::applet {
          * a hash of the same 140 points outside the corner and of 64 inside,
          * compared from one check to the next - a 720p picture changes inside
          * only. */
-        struct ContentProbe { bool ok, outside_black, inside_black; u32 outside_hash, inside_hash; };
+        using ContentProbe = sft::sizevote::Probe;   /* size_vote.hpp */
 
         /* v0.7.3: what the last size check decided, for the session it
          * restarts: its first frame cannot tell a 720p picture framed by an
@@ -6392,12 +6393,17 @@ namespace ams::mitm::applet {
 
         ContentProbe ProbeContent(::ams::svc::Handle dbg, u64 base, u32 stride_px, u32 bh_log2) {
             auto off = [&](u32 x, u32 y) -> u64 { return BlOffset(x, y, stride_px, bh_log2); };
-            ContentProbe r = { true, true, true, 2166136261u, 2166136261u };
+            ContentProbe r = { true, true, true, true, 2166136261u, 2166136261u };
+            u32 first_out = 0; bool have_out = false;
             alignas(8) u8 px[8];
             auto sample = [&](u32 x, u32 y, u32 *h, bool outside) {
                 if (!r.ok) { return; }
                 if (!DbgRead(dbg, px, base + off(x, y), 4)) { r.ok = false; return; }
                 if ((px[0] | px[1] | px[2]) != 0) { (outside ? r.outside_black : r.inside_black) = false; }
+                if (outside) {
+                    const u32 c = px[0] | static_cast<u32>(px[1]) << 8 | static_cast<u32>(px[2]) << 16;
+                    if (!have_out) { first_out = c; have_out = true; } else if (c != first_out) { r.outside_flat = false; }
+                }
                 for (u32 i = 0; i < 3; ++i) { *h = (*h ^ px[i]) * 16777619u; }
             };
             for (u32 y = 10; y < 1080; y += 100) { for (u32 x = 1300; x < 1920; x += 100) { sample(x, y, std::addressof(r.outside_hash), true); } }
@@ -6442,7 +6448,8 @@ namespace ams::mitm::applet {
             u32 crop_small_streak = 0;      /* v0.7.15: checks in a row with a crop inside 1280x720 */
             u32 crop_720_streak = 0;        /* v0.7.15: ... of exactly 1280x720 */
             bool was_full = false;          /* v0.7.15: a 1920x1080 crop this session */
-            ContentProbe last[8] = {};      /* per slot */
+            sft::sizevote::Reader reader;   /* each slot against its own last check */
+            u32 still_streak = 0;           /* v0.7.27 (#114): a picture came up outside the corner and stands still */
             u64 next_ns = 0;
 
             static bool CropFull(u32 crop) { return (crop >> 16) >= 1920 && (crop & 0xFFFF) >= 1080; }
@@ -6451,7 +6458,7 @@ namespace ams::mitm::applet {
             static bool CropBig(u32 crop) { return crop != 0 && ((crop >> 16) > 1280 || (crop & 0xFFFF) > 720); }
 
             explicit SizeCheck(bool corner) : started_corner(corner),
-                was_full(CropFull(g_queue_crop_wh.load(std::memory_order_relaxed))),
+                was_full(CropFull(g_queue_crop_wh.load(std::memory_order_relaxed))), reader(corner),
                 next_ns(armTicksToNs(armGetSystemTick()) + UINT64_C(250000000)) {}
 
             /* nullptr, or why the stream restarts at the other size (g_size_hint set) */
@@ -6480,24 +6487,15 @@ namespace ams::mitm::applet {
                     return nullptr;
                 }
                 const ContentProbe pr = ProbeContent(dbg, addr, stride_px, bh_log2);
-                ContentProbe &prev = last[static_cast<u32>(slot) & 7];
                 const u64 tid = g_app_tid.load(std::memory_order_relaxed);
                 const bool stale_ok = pid == 0 || (g_stale_unreliable_pid != pid && (tid == 0 || g_stale_unreliable_tid != tid));   /* v0.7.18, v0.7.19 */
-                s32 vote = -1;    /* 1: 720p (black outside), 2: 720p (old picture outside), 0: 1080p, -1: no evidence */
-                if (pr.ok) {
-                    const bool moved_in  = prev.ok && pr.inside_hash != prev.inside_hash;
-                    const bool moved_out = prev.ok && pr.outside_hash != prev.outside_hash;
-                    if (crop_full)                                { vote = 0; }
-                    else if (pr.outside_black && pr.inside_black) { vote = -1; }
-                    else if (pr.outside_black)                    { vote = 1; }
-                    else if (moved_out)                           { vote = 0; }
-                    else if (moved_in && stale_ok)                { vote = 2; }
-                }
-                prev = pr;
+                const s32 vote = reader.Read(static_cast<u32>(slot), pr, crop_full, stale_ok);
                 /* 720p after 8 checks in a row (2 s), 1080p after 2 (0.5 s) */
                 small_streak = (vote == 1 || vote == 2) ? small_streak + 1 : 0;
                 stale_streak = vote == 2 ? stale_streak + 1 : 0;
                 big_streak   = vote == 0 ? big_streak + 1 : 0;
+                still_streak = vote == 3 ? still_streak + 1 : vote == 1 ? 0 : still_streak;
+                if (started_corner && still_streak >= sft::sizevote::ArrivedChecks) { return Switch(false, "the game switched to a 1080p picture (a still one)"); }
                 if (!started_corner && small_streak >= 8) {
                     if (stale_streak != 0) { g_stale_switch_pid = pid; g_stale_switch_ns = now; }
                     return Switch(true, stale_streak != 0 ? "the game switched to a 720p picture (an unchanging old picture outside the corner)"
