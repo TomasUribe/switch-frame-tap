@@ -106,6 +106,16 @@ namespace ams::mitm::applet {
             ++g_slow_n;
         }
 
+        /* the whole connection, when it or a stream ends (#112: gaps of 60-170 ms
+         * on Wi-Fi are too short to hold a send back, so NoteSend misses them) */
+        void LogTcp(const char *who, int s) {
+            tcp_info ti = {};
+            socklen_t tl = sizeof(ti);
+            if (s < 0 || bsdGetSockOpt(s, IPPROTO_TCP, TCP_INFO, &ti, &tl) != 0) { return; }
+            LogLine("%s: TCP - %u packets sent again on this connection, round trip %u us (varies %u us), window %u B (the PC's %u B)", who,
+                    ti.tcpi_snd_rexmitpack, ti.tcpi_rtt, ti.tcpi_rttvar, ti.tcpi_snd_cwnd, ti.tcpi_snd_wnd);
+        }
+
         /* all of len, or false (the client is gone). v0.7.27: to a WebSocket
          * client each send is one binary message (the receiver joins them
          * back into the byte stream). */
@@ -517,6 +527,7 @@ namespace ams::mitm::applet {
         }
         const int s = g_client.exchange(-1);
         if (s >= 0) {
+            LogTcp("net", s);
             bsdClose(s);
             LogLine("net: viewer disconnected (%s)", why);
             VPadRelease("the network viewer left");   /* v0.7.20 */
@@ -534,6 +545,7 @@ namespace ams::mitm::applet {
     void NetLogStats(const char *who) {
         LogLine("   %s: network - %llu MB sent, %u viewers connected this boot, %u send failures", who,
                 static_cast<unsigned long long>(s_bytes.load() / (1024 * 1024)), s_clients.load(), s_send_fail.load());
+        LogTcp("   nvstream", g_client.load());
         SlowSend sl[std::size(g_slow)];
         u32 n;
         {
