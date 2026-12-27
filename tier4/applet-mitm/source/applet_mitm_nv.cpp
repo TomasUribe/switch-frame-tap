@@ -1977,6 +1977,7 @@ namespace ams::mitm::applet {
     constinit std::atomic<bool> g_app_excluded{false};
     constinit std::atomic<u32>  g_live_state{LiveState_Starting};
     constinit std::atomic<bool> g_streaming_now{false};
+    constinit std::atomic<u32>  g_viewer_left{0};
     constinit std::atomic<u32>  g_live_w{0}, g_live_h{0}, g_live_fps_x10{0}, g_live_game_fps_x10{0}, g_live_sessions{0};
 
     namespace {
@@ -3680,6 +3681,7 @@ namespace ams::mitm::applet {
                                                  "restarting (new settings or a game's new buffers)", "turned off, or an applet needs the memory",
                                                  "a 1080p picture - setting up again on the full memory loan" };
             LogLine("   live[%u]: HOME-menu session ended - %s; detached from vi", sessions, names[static_cast<int>(end)]);
+            if (end == StreamEnd::ViewerGone) { g_viewer_left.fetch_add(1, std::memory_order_relaxed); }
             if (end == StreamEnd::Failed) { os::SleepThread(TimeSpan::FromSeconds(5)); }
             return true;
         }
@@ -4107,6 +4109,7 @@ namespace ams::mitm::applet {
                                                      "the picture size changed - restarting at the new size", "turned off from the overlay",
                                                      "a 1080p picture - setting up again on the full memory loan" };
                 LogLine("   live[%u]: session ended - %s; detached", sessions, names[static_cast<int>(end)]);
+                if (end == StreamEnd::ViewerGone) { g_viewer_left.fetch_add(1, std::memory_order_relaxed); }
                 if (end == StreamEnd::GameGone && target_exited) { AutoSkipIfClosedAtOnce(attached); }
                 /* Viewer closed while capturing: CaptureRelease alone leaves the
                  * donor mapped. A later HOME into SwitchU Album then races that

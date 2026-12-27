@@ -37,6 +37,7 @@
 #include "applet_mitm_overlay.hpp"
 #include "applet_mitm_featmem.hpp"
 #include "applet_mitm_vpad.hpp"
+#include "console_mute.hpp"
 
 /* Force libnx's nv layer to use "nvdrv:s" instead of picking a service via
  * appletGetAppletType() - that call is meaningless here and is what made a
@@ -354,6 +355,7 @@ namespace ams {
         alignas(os::ThreadStackAlignment) constinit u8 g_hb_stack[8_KB];   /* v0.7.13: 16, 4 used */
         constinit os::ThreadType g_hb_thread;
         constinit std::atomic<bool> g_screen_off{false};   /* v0.7.12: config screen_off = 1 */
+        constinit std::atomic<bool> g_mute_console{false}; /* v0.7.27: config mute_console = 1 */
 
         /* v0.7.10 diagnostic: the Applet resource-limit group (ours, shared with
          * every library applet) - current/limit of memory, threads, events,
@@ -430,15 +432,22 @@ namespace ams {
          * / UI→game handoffs can turn the panel back on after we first darken
          * it. Edge-only lblSwitchBacklightOff then never fires again (want
          * still true, dark still true). Re-assert Off while we want dark. */
-        void ScreenFollowStream() {
-            static bool dark = false, lbl_ok = false;
-            static u32 reassert = 0;
-            /* and the game is drawing: HOME with detach_on_home = 0 keeps the
-             * session, but the screen should come back for the HOME menu.
-             * v0.7.17: 2.5 s without a frame, not 1 - since v0.7.16 a session
-             * outlives a game's short pauses, and Final Fantasy Resonance's
-             * battle transitions (just over 1 s) flashed the screen on and off
-             * (#20) */
+        /* Shared by screen off and mute console. live: a stream runs and the
+         * game is drawing - HOME with detach_on_home = 0 keeps the session,
+         * but the screen should come back for the HOME menu.
+         * v0.7.17: 2.5 s without a frame, not 1 - since v0.7.16 a session
+         * outlives a game's short pauses, and Final Fantasy Resonance's
+         * battle transitions (just over 1 s) flashed the screen on and off
+         * (#20).
+         * handoff: v0.7.25 (PR #126, VLPLAY-Games) - between two sessions,
+         * a game -> HOME handoff or a restart for a new picture size ended
+         * one session and lit the screen before the next one started.
+         * Only for 4 s: a viewer closed with the cable still in leaves USB
+         * configured, and the screen must come back then. Only counts for a
+         * caller that is already dark / muted. */
+        struct StreamPresence { bool live; bool handoff; u64 now_ns; };
+        StreamPresence GetStreamPresence() {
+            static u64 s_streamed_ns = 0;
             const u64 qt = mitm::applet::g_queue_tick.load(std::memory_order_relaxed);
             /* v0.7.27 (#142): a HOME replacement that was up before us streams
              * without its presents (the boot seed) - it never counted as drawing,
@@ -446,18 +455,20 @@ namespace ams {
             const bool seeded_menu = mitm::applet::g_album_seed_no_binder.load(std::memory_order_relaxed) &&
                                      mitm::applet::g_app_pid.load(std::memory_order_relaxed) == 0;
             const bool drawing = seeded_menu || (qt != 0 && armTicksToNs(armGetSystemTick() - qt) < UINT64_C(2500000000));
-            /* v0.7.25 (PR #126, VLPLAY-Games): and dark between two sessions -
-             * a game -> HOME handoff or a restart for a new picture size ended
-             * one session and lit the screen before the next one started.
-             * Only for 4 s: a viewer closed with the cable still in leaves USB
-             * configured, and the screen must come back then. */
-            static u64 s_streamed_ns = 0;
             const u64 now_ns = armTicksToNs(armGetSystemTick());
             const bool streaming = mitm::applet::g_streaming_now.load(std::memory_order_relaxed);
             if (streaming) { s_streamed_ns = now_ns; }
-            const bool handoff = dark && !streaming && s_streamed_ns != 0 && now_ns - s_streamed_ns < UINT64_C(4000000000) &&
+            const bool handoff = !streaming && s_streamed_ns != 0 && now_ns - s_streamed_ns < UINT64_C(4000000000) &&
                                  mitm::applet::g_stream_enabled.load(std::memory_order_relaxed);
-            const bool want = g_screen_off.load(std::memory_order_relaxed) && ((drawing && streaming) || handoff);
+            return { drawing && streaming, handoff, now_ns };
+        }
+
+        void ScreenFollowStream() {
+            static bool dark = false, lbl_ok = false;
+            static u32 reassert = 0;
+            const StreamPresence p = GetStreamPresence();
+            const u64 now_ns = p.now_ns;
+            const bool want = g_screen_off.load(std::memory_order_relaxed) && (p.live || (dark && p.handoff));
             /* v0.7.26 (#113): lbl only once the screen should go dark, and again
              * every 5 s while it is unavailable. It was opened at boot, once:
              * with screen off unused it held one of lbl's few sessions for good,
@@ -494,6 +505,101 @@ namespace ams {
             const Result r = lblSwitchBacklightOn(0);
             dark = false;
             mitm::applet::LogLine("screen: on (rc=0x%x)", r.GetValue());
+        }
+
+        /* v0.7.27: "Mute console while streaming" - the speaker and the
+         * headphone jack muted through audctl while a stream runs. The
+         * stream's sound comes from the recorders, before the console's
+         * output volume, so it is not affected. Muted once per stream; the
+         * volume buttons (or anything else unmuting) win until the next one
+         * (console_mute.hpp). audctl is opened only while it is needed.
+         * console-muted on the SD card says a mute of ours may still be on:
+         * the first call after boot takes it off again, after a crash or a
+         * forced power-off mid-stream. */
+        constexpr const char MutedMarker[] = "sdmc:/config/switch-frame-tap/console-muted";
+        constexpr AudioTarget MuteTargets[sft::consolemute::Targets] = { AudioTarget_Speaker, AudioTarget_Headphone };
+
+        void MutedMarkerSet(bool on) {
+            static bool s_on = false;
+            if (on == s_on) { return; }
+            s_on = on;
+            if (on) {
+                static_cast<void>(fs::CreateDirectory("sdmc:/config/switch-frame-tap"));
+                static_cast<void>(fs::CreateFile(MutedMarker, 0));
+            } else {
+                static_cast<void>(fs::DeleteFile(MutedMarker));
+            }
+        }
+
+        bool AudctlOpen() {
+            mitm::applet::SmUse sm;
+            return R_SUCCEEDED(audctlInitialize());
+        }
+
+        void ConsoleMuteRecoverAtBoot() {
+            fs::DirectoryEntryType t;
+            if (R_FAILED(fs::GetEntryType(std::addressof(t), MutedMarker))) { return; }
+            if (!AudctlOpen()) { mitm::applet::LogLine("mute: console-muted left from the last boot, audctl unavailable"); return; }
+            const ::Result r0 = audctlSetTargetMute(MuteTargets[0], false);
+            const ::Result r1 = audctlSetTargetMute(MuteTargets[1], false);
+            audctlExit();
+            static_cast<void>(fs::DeleteFile(MutedMarker));
+            mitm::applet::LogLine("mute: unmuted after the last boot left it on (rc=0x%x/0x%x)", r0, r1);
+        }
+
+        void SoundFollowStream() {
+            static bool s_booted = false;
+            static bool s_open = false;
+            static bool s_muted_for_stream = false;
+            static u64 s_retry_ns = 0;
+            static u32 s_fails = 0;
+            static sft::consolemute::Follower s_follow;
+            static u32 s_viewer_left = 0;
+            if (!s_booted) { s_booted = true; ConsoleMuteRecoverAtBoot(); }
+
+            const StreamPresence p = GetStreamPresence();
+            /* a viewer that left ends the stream here at once: the next one
+             * mutes again, even within the 4 s a game/HOME handoff gets */
+            const u32 left = mitm::applet::g_viewer_left.load(std::memory_order_relaxed);
+            const bool viewer_left = left != s_viewer_left;
+            s_viewer_left = left;
+            const bool want = !viewer_left && g_mute_console.load(std::memory_order_relaxed) && (p.live || (s_muted_for_stream && p.handoff));
+            if (!want && !s_open) { return; }
+            if (!s_open) {
+                if (p.now_ns < s_retry_ns) { return; }
+                s_open = AudctlOpen();
+                if (!s_open) {
+                    if (s_fails++ < 3) { mitm::applet::LogLine("mute: audctl unavailable - again in 5 s while the console should be muted"); }
+                    s_retry_ns = p.now_ns + UINT64_C(5000000000);
+                    return;
+                }
+            }
+
+            if (viewer_left && (s_follow.Owns() || s_follow.UserOverride())) { mitm::applet::LogLine("mute: the viewer left - the stream is over"); }
+            sft::consolemute::Reading rd[sft::consolemute::Targets] = {};
+            for (int i = 0; i < sft::consolemute::Targets; ++i) {
+                bool m = false;
+                s32 v = 0;
+                rd[i].ok = R_SUCCEEDED(audctlIsTargetMute(std::addressof(m), MuteTargets[i])) &&
+                           R_SUCCEEDED(audctlGetTargetVolume(std::addressof(v), MuteTargets[i]));
+                rd[i].muted = m;
+                rd[i].volume = v;
+            }
+            const bool was_override = s_follow.UserOverride();
+            s_follow.Step(want, rd, [&](int i, bool mute) {
+                const ::Result r = audctlSetTargetMute(MuteTargets[i], mute);
+                mitm::applet::LogLine("mute: %s %s (volume %d, rc=0x%x)", i == 0 ? "speaker" : "headphones", mute ? "muted" : "unmuted",
+                                      static_cast<int>(rd[i].volume), r);
+                return R_SUCCEEDED(r);
+            });
+            if (!was_override && s_follow.UserOverride()) { mitm::applet::LogLine("mute: unmuted by the user - left on until the next stream"); }
+            s_muted_for_stream = want;
+            MutedMarkerSet(s_follow.Owns());
+
+            if (!want) {
+                audctlExit();
+                s_open = false;
+            }
         }
 
         /* v0.7.13 test: config/switch-frame-tap/ballast.txt = "N [S]" holds N MB
@@ -593,6 +699,7 @@ namespace ams {
                     LogAppletLimits();
                     mitm::applet::UiProbeStep();   /* v0.7.14 research: off without probe-ui.txt */
                     ScreenFollowStream();
+                    SoundFollowStream();
                     mitm::applet::RefreshViewerFocus();
                 }
                 /* v0.7.15 (#33): no breadcrumb while a stream runs - its SD
@@ -740,6 +847,7 @@ namespace ams {
             /* (home_menu is read at boot only: the Album's dispdrv mitm and the
              * HOME menu's start are set up then) */
             g_screen_off.store(mitm::applet::armfile::Contains(g_arm_buf, g_arm_len, "screenoff"), std::memory_order_relaxed);
+            g_mute_console.store(mitm::applet::armfile::Contains(g_arm_buf, g_arm_len, "muteconsole"), std::memory_order_relaxed);
             /* v0.7.18: homebrew told the console is docked - the next one started */
             mitm::applet::g_hb_docked.store(mitm::applet::armfile::Contains(g_arm_buf, g_arm_len, "hbdocked"), std::memory_order_relaxed);
             /* v0.7.20: the viewer's controller - at once (off lets it go at the next tick) */
@@ -1264,6 +1372,7 @@ namespace ams {
                                                                                : "copied (stream-copy.txt)");
         }
         g_screen_off.store(ArmFileContains("screenoff"), std::memory_order_relaxed);
+        g_mute_console.store(ArmFileContains("muteconsole"), std::memory_order_relaxed);
         mitm::applet::g_early_collect = ArmFileContains("earlyoff") ? 0 : ArmFileContains("earlyab") ? 2 : 1;
         mitm::applet::g_mid_collect   = ArmFileContains("midoff") ? 0 : ArmFileContains("midon") ? 1 : ArmFileContains("midab") ? 2 : mitm::applet::MidCollectDefault;
         mitm::applet::g_usb_gop.store(ArmFileNumber("usbgop", mitm::applet::keyframe::UsbGopDefault), std::memory_order_relaxed);
@@ -1796,6 +1905,7 @@ namespace ams::mitm::applet {
     }
 
     void SetScreenOffNow(bool on) { ::ams::g_screen_off.store(on, std::memory_order_relaxed); }
+    void SetMuteConsoleNow(bool on) { ::ams::g_mute_console.store(on, std::memory_order_relaxed); }
 
     /* v0.7.20: the viewer's messages over USB are read by a thread of their
      * own. A buffer now always waits on the OUT endpoint, so a controller's

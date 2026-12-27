@@ -42,6 +42,8 @@ the viewer on your PC, start a game.
 - **Optional GPU upscaling** in the viewer (AMD FSR 1, NVIDIA NIS, RTX Video
   Super Resolution on Windows).
 - **Screen off while streaming**, to save battery when you play on the PC.
+- **Mute console while streaming**: the Switch's speaker and headphone jack go
+  quiet while the stream keeps its sound; a volume button unmutes.
 - **A Switch app and an overlay** for every setting, so you never have to edit
   files.
 

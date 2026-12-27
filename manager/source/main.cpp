@@ -226,6 +226,7 @@ namespace {
         bool shot_album = false;  /* v0.7.11: screenshots next to the system's (Album) */
         bool detach_home = true;  /* v0.7.11 (PR #13): end the stream on HOME; kept when saving */
         bool screen_off = false;  /* v0.7.12: the console's screen dark while streaming */
+        bool mute_console = false;/* v0.7.27: the console's speaker and headphone jack muted while streaming */
         std::string early = "1";  /* v0.7.12: early_collect (1 / 0 / ab); kept when saving */
         int usb_gop = 240;        /* usb_keyframe_interval (0..250); kept when saving */
         bool home_menu = false;   /* v0.7.14: stream the HOME menu and system applets too (beta); from the next boot */
@@ -280,6 +281,7 @@ namespace {
         if (IniGet(ini, "screenshot_location", &v)) { s.shot_album = v == "album"; }
         if (IniGet(ini, "detach_on_home", &v)) { s.detach_home = v != "0"; }
         if (IniGet(ini, "screen_off", &v)) { s.screen_off = v == "1"; }
+        if (IniGet(ini, "mute_console", &v)) { s.mute_console = v == "1"; }
         if (IniGet(ini, "early_collect", &v) && (v == "0" || v == "1" || v == "ab")) { s.early = v; }
         if (IniGet(ini, "usb_keyframe_interval", &v) && !v.empty() && v.find_first_not_of("0123456789") == std::string::npos && v.size() <= 3 && std::atoi(v.c_str()) <= 250) { s.usb_gop = std::atoi(v.c_str()); }
         if (IniGet(ini, "stream_volume", &v)) { s.volume = sft::volume::Parse(v.c_str()); }
@@ -339,6 +341,9 @@ namespace {
             "detach_on_home = %d\n"
             "# screen_off: 1 = the console's screen goes dark while a stream runs (back on when it stops, or with HOME)\n"
             "screen_off = %d\n"
+            "# mute_console: 1 = the console's speaker and headphone jack are muted while a stream runs (the stream keeps\n"
+            "#               its sound; a volume button unmutes until the viewer disconnects)\n"
+            "mute_console = %d\n"
             "# early_collect: 1 = send a finished 1080p frame without waiting for the next one | 0 = the old way | ab = test both\n"
             "early_collect = %s\n"
             "# audio: 1 = send the game's sound to the PC viewer\n"
@@ -361,7 +366,7 @@ namespace {
             "# update_betas: 1 = Check for updates in the app also offers betas (pre-releases)\n"
             "update_betas = %d\n",
             QualityKeys[s.quality], KeyframeFrames[s.keyframe], s.usb_gop, s.cap720 ? "720" : "1080", s.scale1080 ? 1 : 0, s.mem_boost ? 1 : 0,
-            DelaySeconds[s.delay], s.any_fw ? 1 : 0, s.shot ? 1 : 0, s.shot_combo, custom, s.shot_album ? "album" : "app", s.detach_home ? 1 : 0, s.screen_off ? 1 : 0, s.early.c_str(),
+            DelaySeconds[s.delay], s.any_fw ? 1 : 0, s.shot ? 1 : 0, s.shot_combo, custom, s.shot_album ? "album" : "app", s.detach_home ? 1 : 0, s.screen_off ? 1 : 0, s.mute_console ? 1 : 0, s.early.c_str(),
             s.audio ? 1 : 0, s.volume, ConnKeys[s.conn], s.home_menu ? 1 : 0, s.overlays ? 1 : 0, s.hb_docked ? 1 : 0, s.viewer_input ? 1 : 0, s.update_betas ? 1 : 0);
         std::fclose(f);
         return true;
@@ -739,6 +744,10 @@ namespace {
                     "Turns the Switch's own screen dark while the stream runs, to save battery when you play on the PC. "
                     "It comes back on the moment the stream stops: close the viewer, press HOME, or switch the stream "
                     "off. Handheld only - a TV is not affected."));
+                p.rows.push_back(Toggle("Mute console while streaming", [this] { return set.mute_console; }, [this](int) { set.mute_console = !set.mute_console; Saved(); },
+                    "Mutes the Switch's own speaker and headphone jack while the stream runs, so the sound only comes from "
+                    "the PC or TV. The stream keeps its sound. Press a volume button to unmute until the viewer disconnects; the "
+                    "sound also comes back the moment the stream stops. A TV on the dock is not affected."));
                 p.rows.push_back(Action("Apps never streamed", [this] {
                         char b[32];
                         std::snprintf(b, sizeof(b), confirm_clear ? "Press A to clear" : excluded == 1 ? "1 app" : "%zu apps", excluded);

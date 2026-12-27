@@ -103,6 +103,13 @@ namespace {
         serviceDispatchIn(&g_sftap, 4, v);
     }
 
+    /* v0.7.27: mute console while streaming - now (sftap 6); config.ini keeps it */
+    void SftapSetMuteConsole(bool on) {
+        if (!SftapConnect()) { return; }
+        const u8 v = on ? 1 : 0;
+        serviceDispatchIn(&g_sftap, 6, v);
+    }
+
     void SftapSetEnabled(bool on) {
         if (!SftapConnect()) { return; }
         const u8 v = on ? 1 : 0;
@@ -282,6 +289,17 @@ namespace {
                         SftapSetScreenOff(on);
                     });
                     list->addItem(scr);
+                }
+                {
+                    std::string v;
+                    bool on = false;
+                    tsl::hlp::doWithSDCardHandle([&] { on = sftini::Get("mute_console", &v) && v == "1"; });
+                    auto *mute = new tsl::elm::ToggleListItem("Mute console while streaming", on);
+                    mute->setStateChangedListener([](bool on) {
+                        tsl::hlp::doWithSDCardHandle([&] { sftini::Set("mute_console", on ? "1" : "0"); });
+                        SftapSetMuteConsole(on);
+                    });
+                    list->addItem(mute);
                 }
                 list->addItem(new tsl::elm::CustomDrawer([this](tsl::gfx::Renderer *r, s32 x, s32 y, s32 w, s32 h) {
                     r->drawString(m_status.c_str(), false, x + 15, y + 22, 18, r->a(tsl::style::color::ColorText));
