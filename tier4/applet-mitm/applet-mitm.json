@@ -138,6 +138,7 @@
                 "svcContinueDebugEvent": "0x64",
                 "svcQueryDebugProcessMemory": "0x69",
                 "svcReadDebugProcessMemory": "0x6a",
+                "svcWriteDebugProcessMemory": "0x6b",
                 "svcGetDebugThreadParam": "0x6d",
                 "svcGetSystemInfo": "0x6f",
                 "svcCallSecureMonitor": "0x7F",

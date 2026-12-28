@@ -40,6 +40,8 @@ run "mute console while streaming: mute once, user unmute and volume keys win, r
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/console_mute_test.cpp -o $tmp/console_mute_test && $tmp/console_mute_test"
 run "stream volume: PCM gain, mute/unity, persistence and transport preservation" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/stream_volume_test.cpp -o $tmp/stream_volume_test && $tmp/stream_volume_test"
+run "homebrew that handles its own faults: libnx's debugger flag found, nothing else touched" \
+    bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/libnx_faults_test.cpp -o $tmp/libnx_faults_test && $tmp/libnx_faults_test"
 run "version order for the updaters (common/sft_version.h)" \
     bash -c "gcc -std=c99 -Wall common/test/version_test.c -o $tmp/version_test && $tmp/version_test"
 run "viewer messages: old words, controller state, TCP split anywhere (v0.7.20)" \

@@ -2766,8 +2766,9 @@ namespace ams::mitm::applet {
          * DebugActiveProcess STOPS the target. Our logger does an SD write per
          * line, which would freeze the game for hundreds of ms, so everything
          * is collected silently while attached and logged only after detaching.
-         * Closing the debug handle resumes the process. Read-only: the NPDM
-         * deliberately omits WriteDebugProcessMemory and TerminateDebugProcess.
+         * Closing the debug handle resumes the process. Read-only, but
+         * for one flag of libnx's (KeepHandlingFaults, applet_mitm_dmdbg.cpp);
+         * the NPDM deliberately omits TerminateDebugProcess.
          *
          * The three kernel gates, read straight out of mesosphere (M34):
          *

@@ -8,6 +8,7 @@
 #include "applet_mitm_dmdbg.hpp"
 #include "applet_mitm_sm.hpp"
 #include "applet_mitm_log.hpp"
+#include "libnx_faults.hpp"
 #include <cstring>
 
 namespace ams::mitm::applet {
@@ -68,6 +69,49 @@ namespace ams::mitm::applet {
             return serviceDispatchInOut(std::addressof(g_cht), 65104, addr, *mi);
         }
 
+        /* A homebrew port that runs on handled faults (Need for Speed: Most
+         * Wanted 1.0-2.0.0, other ReXGlue recompilations) closed at its first
+         * fault after our attach: libnx keeps faults from the program's
+         * handler while a debugger is attached, unless the program says
+         * otherwise with __nx_exception_ignoredebug (libnx_faults.hpp). Say it
+         * for the program. The one write this module ever makes into another
+         * process: this u32, 0 -> 1, only where libnx's own code reads it, in
+         * writable memory, while the process is still stopped by the attach.
+         * It stays set after the detach - without a debugger nobody reads it.
+         * Nothing here for a retail game or an app with its own debugger check. */
+        void KeepHandlingFaults(svc::Handle dbg) {
+            static constinit u32 s_code[sft::libnxfaults::EntryWords] = {};
+            static constinit os::SdkMutex s_lock;
+            std::scoped_lock lk(s_lock);
+
+            auto read = [&](void *dst, u64 va, size_t len) { return DbgRead(dbg, dst, va, len); };
+            u64 addr = 0;
+            for (u32 steps = 0; steps < 4000; ++steps) {
+                svc::MemoryInfo mi = {};
+                svc::PageInfo   pi = {};
+                if (!DbgQuery(dbg, std::addressof(mi), std::addressof(pi), addr) || mi.size == 0) { return; }
+                if (mi.permission == svc::MemoryPermission_ReadExecute) {
+                    const u64 var = sft::libnxfaults::FindIgnoreDebug(read, mi.base_address, s_code);
+                    svc::MemoryInfo vm = {};
+                    u32 value = 0;
+                    if (var != 0 && DbgQuery(dbg, std::addressof(vm), std::addressof(pi), var) &&
+                        vm.permission == svc::MemoryPermission_ReadWrite && DbgRead(dbg, std::addressof(value), var, sizeof(value))) {
+                        if (value != 0) {
+                            LogLine("dmdbg: homebrew at 0x%010llx handles its own faults with a debugger attached already", static_cast<unsigned long long>(mi.base_address));
+                        } else {
+                            value = 1;
+                            const Result rc = svc::WriteDebugProcessMemory(dbg, reinterpret_cast<uintptr_t>(std::addressof(value)), var, sizeof(value));
+                            LogLine("dmdbg: homebrew at 0x%010llx: its fault handler stays on while we are attached (libnx's ignoredebug at 0x%010llx, rc=0x%x)",
+                                    static_cast<unsigned long long>(mi.base_address), static_cast<unsigned long long>(var), rc.GetValue());
+                        }
+                    }
+                }
+                const u64 next = mi.base_address + mi.size;
+                if (next <= addr) { return; }
+                addr = next;
+            }
+        }
+
     }
 
     /* dmnt first: it stays the game's single debugger (forced open if
@@ -89,6 +133,7 @@ namespace ams::mitm::applet {
         if (R_SUCCEEDED(ra)) {
             LogLine("dmdbg: direct DebugActiveProcess(pid=%llu) ok",
                     static_cast<unsigned long long>(pid));
+            KeepHandlingFaults(*out_dbg);   /* before anyone resumes it */
             g_app_dbg_pid.store(pid, std::memory_order_relaxed);
             g_app_dbg.store(static_cast<u32>(*out_dbg), std::memory_order_release);
             return true;
