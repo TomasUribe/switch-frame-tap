@@ -738,8 +738,40 @@ Help -> Report a problem -> Save report** puts the console's log and the
 viewer's into one text file (in the recordings folder) to attach - no need to
 take the SD card out.
 
-**Debug mode**, below it, saves the console's log live while you play:
-`console.log`, beside the viewer's own `viewer.log`.
+#### Reading the log live (Debug mode)
+
+> Tested on Linux only so far.
+
+**Settings -> Help -> Debug mode** in the PC viewer saves the console's log on
+the PC while you play, so there is no need to take the SD card out. It needs
+the sysmodule of this version; older ones ignore it. New lines arrive while a
+stream runs. Follow them in a terminal (Ctrl+C stops reading, the stream goes
+on):
+
+```bash
+tail -F ~/.local/state/switch-frame-tap/console.log
+```
+
+Only some of it, for example sound and overlays:
+
+```bash
+tail -F ~/.local/state/switch-frame-tap/console.log | grep --line-buffered -E "audio:|overlays:"
+```
+
+| File | What is in it |
+|---|---|
+| `console.log` | what the sysmodule does on the Switch |
+| `viewer.log` | what the viewer does on the PC: frame rate, latencies, decoding |
+| `console.prev.log`, `viewer.prev.log` | the same, from the viewer's previous run |
+
+They are in `$XDG_STATE_HOME/switch-frame-tap/` (normally
+`~/.local/state/switch-frame-tap/`); `--console-log FILE` writes the console's
+log somewhere else. On Windows they should be in
+`%APPDATA%\switch-frame-tap\viewer\` (not tested); in PowerShell:
+
+```powershell
+Get-Content "$env:APPDATA\switch-frame-tap\viewer\console.log" -Wait -Tail 20
+```
 
 ## Building from source
 

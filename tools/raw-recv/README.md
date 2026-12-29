@@ -30,7 +30,8 @@ and falls back to X11 only if it cannot start.
 game streams: its new lines go
 to `console.log` beside `viewer.log` (the run before: `console.prev.log`;
 `--console-log FILE` picks another file). `tail -f` it. It needs a sysmodule
-that knows "SFTV"; older ones ignore the request.
+that knows "SFTV"; older ones ignore the request. Tested on Linux only so far;
+more in the [main README](../../README.md#reading-the-log-live-debug-mode).
 
 `python3 ../sft_tool.py stats|last|artifacts|head` inspects recordings.
 
