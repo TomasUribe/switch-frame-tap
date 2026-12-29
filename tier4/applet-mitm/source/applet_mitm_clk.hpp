@@ -52,6 +52,13 @@ namespace ams::mitm::applet {
     extern std::atomic<bool> g_memory_boost;
     void MemoryBoost(bool on);
 
+    constexpr u32 PcvModule_CPU   = 0x40000001;
+    constexpr u32 PcvModule_GPU   = 0x40000002;
+    constexpr u32 PcvModule_EMC   = 0x40000039;
+
+    /* sets one module's clock through clkrst; the result code */
+    u32 ClockRateSet(u32 pcv_module, u32 hz);
+
     /* The clock clkrst reports for one module. False if it could not be read. */
     bool ClockRateOf(u32 pcv_module, u32 *out_hz);
 
@@ -75,8 +82,13 @@ namespace ams::mitm::applet {
      *   2. SetAndWait(0) then SetAndWait(max) - defeats a cached "no change"
      *   3. Finalize, fresh InitializeWithId, SetAndWait(max)
      * Which step brings it back is itself evidence of how the clock was lost.
-     * Returns the rate clkrst reports, 0 if it never came up. */
-    u32 ClockEnsure(u32 pcv_module, const char *who);
+     * Returns the rate clkrst reports, 0 if it never came up.
+     *
+     * NVENC falls from 979.2 to 460.8 MHz between two streams of one boot and
+     * step 1 does not bring it back (mm:u still has our maximum on file). With
+     * engine_idle - nothing submitted - a slow NVENC goes through steps 2 and 3
+     * as well; whatever it runs at after those is accepted. */
+    u32 ClockEnsure(u32 pcv_module, const char *who, bool engine_idle = false);
 
     /* Ends the clock watch the survey thread runs while it holds clocks. */
     void ClockWatchStop();

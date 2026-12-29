@@ -59,7 +59,7 @@ enum { H_NONE, H_SETTINGS, H_CLOSE, H_BACKDROP, H_CONN, H_IP, H_FULL, H_VSYNC, H
        H_PIC, H_PIC_RESET, H_SOUND, H_VOLUME, H_REC, H_PANEL, H_FSR_SHARP, H_SUPPORT, H_SCROLL,
        H_WIN_MIN, H_WIN_MAX, H_WIN_CLOSE, H_UPD, H_UPD_BETA, H_UPD_AUTO, H_PIN, H_REC1, H_PAD, H_PADKB,
        H_PADMENU, H_PADBACK, H_PADMOUSE, H_PADTAB, H_PADBIND, H_PADMBTN, H_PADMODE, H_PADINV, H_PADSL, H_PADCHANGE,
-       H_PADSWAP, H_PADRESET, H_DOCK, H_DRIVER, H_REPORT, H_HELP, H_RECDIR, H_SETCAT };
+       H_PADSWAP, H_PADRESET, H_DOCK, H_DRIVER, H_REPORT, H_DEBUG, H_HELP, H_RECDIR, H_SETCAT };
 
 typedef struct { SDL_FRect r; int id, arg, window_space; } ui_hit_t;
 static ui_hit_t g_ui_hits[256];
@@ -989,6 +989,15 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
                 }
                 y += ui_d(4);
             }
+            const int dbg = g_debug_mode || g_debug_cli;
+            ui_row(H_DEBUG, 0, y, h);
+            ui_label(ren, cxi, y, h, "Debug mode", dbg ? "On: the Switch's log is saved live, in console.log" : "Saves the Switch's log live while you play", ui_focused(H_DEBUG, 0), cwi);
+            ui_toggle(ren, xri, y + ui_d(12), dbg, H_DEBUG, 1);
+            y += h + ui_d(2);
+            if (dbg && g_console_log_path[0]) {
+                ui_text_fit(ren, g_console_log_path, (int)cxi, (int)y, ui_px(13), 0, UI_FAINT, 0, (int)cwi);
+                y += ui_d(24);
+            }
         }
 
         /* faint support line at the end of this column */
@@ -1443,7 +1452,7 @@ static void menu_draw(SDL_Renderer *ren)
     case MENU_WRONG_DEVICE:
         sc = UI_WARN; pill = "ANOTHER USB PROGRAM";
         head = "Another USB program has the Switch";
-        snprintf(nextbuf, sizeof(nextbuf), "The PC sees \"%s\". Remove it from the SD card and reboot, or use Network.", g_menu_other[0] ? g_menu_other : "SysDVR");
+        snprintf(nextbuf, sizeof(nextbuf), "The PC sees %s. %s", g_menu_other, g_menu_other_fix);
         next = nextbuf;
         break;
     case MENU_PAUSED:
@@ -1799,6 +1808,7 @@ static void ui_change(SDL_Window *win, SDL_Renderer *ren, int id, int arg, int d
     case H_REC: if (d == 0) act_record(win); break;
     case H_UPD: if (d == 0) act_update(); break;
     case H_REPORT: if (d == 0) report_start(); break;
+    case H_DEBUG: act_debug(!(g_debug_mode || g_debug_cli)); break;
     case H_UPD_BETA: g_upd_betas = !g_upd_betas; prefs_save(); if (upd_state() == UPD_LATEST || upd_state() == UPD_FOUND) upd_check(); break;
     case H_UPD_AUTO: g_upd_check = !g_upd_check; prefs_save(); break;
     default: break;
@@ -1956,6 +1966,7 @@ static int ui_event(SDL_Window *win, SDL_Renderer *ren, const SDL_Event *e)
             }
             case H_UPD: act_update(); break;
             case H_REPORT: report_start(); break;
+            case H_DEBUG: act_debug(!(g_debug_mode || g_debug_cli)); break;
             case H_UPD_BETA: g_upd_betas = !g_upd_betas; prefs_save(); if (upd_state() == UPD_LATEST || upd_state() == UPD_FOUND) upd_check(); break;
             case H_UPD_AUTO: g_upd_check = !g_upd_check; prefs_save(); break;
             }

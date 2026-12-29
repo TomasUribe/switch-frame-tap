@@ -9,6 +9,11 @@ namespace ams::mitm::applet {
 
     namespace {
         constinit std::atomic<u64> g_dock_focus_snapshot{0};
+        /* when the game itself was told it is behind the HOME menu (ns); our
+         * own query still answers "in front" for up to 1.3 s after that, and
+         * the stream went back to the game in between */
+        constinit std::atomic<u64> g_own_background_ns{0};
+        constexpr u64 StaleFocusNs = UINT64_C(1500000000);
         constinit os::SdkMutex g_dock_focus_lock;
         /* Weak proxy tracking does not keep an app/session alive. No extra AM
          * object or query is used until a receiver explicitly sends an active HOME-enabled viewer. */
@@ -28,6 +33,12 @@ namespace ams::mitm::applet {
          * Both sources must replace the game even if it keeps presenting. */
         const u8 state = static_cast<u8>(snapshot);
         return (snapshot >> 8) == pid && (state == 2 || state == 3);
+    }
+
+    bool GameIsInFront(u64 pid) {
+        if (!pid || !HomeFocusEnabled()) { return false; }
+        const u64 snapshot = g_dock_focus_snapshot.load(std::memory_order_relaxed);
+        return (snapshot >> 8) == pid && static_cast<u8>(snapshot) == 1;
     }
 
     namespace {
@@ -118,7 +129,7 @@ namespace ams::mitm::applet {
      * obtained its unwrapped common-state object before an active HOME-enabled viewer, or may not query
      * focus again while paused on HOME. Polling that app's proxy covers both
      * cases without globally wrapping retail state getters. The heartbeat
-     * calls this at 4 Hz, not once per video frame. */
+     * calls this at 12 Hz, not once per video frame. */
     void RefreshViewerFocus() {
         std::scoped_lock lock(g_dock_focus_lock);
         if (!HomeFocusEnabled()) {
@@ -145,6 +156,8 @@ namespace ams::mitm::applet {
         const Result rc = serviceDispatchOut(g_dock_getter.get(), 9, state);
         if (R_SUCCEEDED(rc) && HomeFocusEnabled()) {
             const u64 snapshot = (g_dock_getter_pid << 8) | state;
+            const u64 bg_ns = g_own_background_ns.load(std::memory_order_relaxed);
+            if (state == 1 && bg_ns != 0 && armTicksToNs(armGetSystemTick()) - bg_ns < StaleFocusNs && GameIsBackground(g_dock_getter_pid)) { return; }
             const u64 old = g_dock_focus_snapshot.exchange(snapshot, std::memory_order_relaxed);
             if (snapshot != old) {
                 LogLine("am: receiver focus pid %llu state %u", static_cast<unsigned long long>(g_dock_getter_pid), state);
@@ -168,7 +181,9 @@ namespace ams::mitm::applet {
         const sf::cmif::DomainObjectId target{serviceGetObjectId(std::addressof(proxy))};
         LogLine("am: the app's proxy is am's object %u (our table %zu)", static_cast<unsigned>(target.value), AmServerOptions::MaxDomainObjects);   /* v0.7.13: how high am's ids run */
         auto fwd = MakeForward(proxy);
-        if (!IsHomebrewApp(m_client_info) && m_client_info.process_id.value < (UINT64_C(1) << 56)) {
+        /* homebrew too, when it is wrapped (homebrew_docked): one that asked not to be
+         * suspended draws on behind the HOME menu, and only am says it is not in front */
+        if (m_client_info.process_id.value < (UINT64_C(1) << 56)) {
             std::scoped_lock lock(g_dock_focus_lock);
             g_dock_proxy = fwd;
             g_dock_proxy_pid = m_client_info.process_id.value;
@@ -225,10 +240,11 @@ namespace ams::mitm::applet {
         u8 state = 0;
         R_TRY(serviceDispatchOut(m_forward_service.get(), 9, state));
         out.SetValue(state);
-        if (!IsHomebrewApp(m_client_info) && m_client_info.process_id.value < (UINT64_C(1) << 56)) {
+        if (m_client_info.process_id.value < (UINT64_C(1) << 56)) {
+            g_own_background_ns.store((state == 2 || state == 3) ? armTicksToNs(armGetSystemTick()) : 0, std::memory_order_relaxed);
             g_dock_focus_snapshot.store((m_client_info.process_id.value << 8) | state, std::memory_order_relaxed);
         }
-        if (!IsHomebrewApp(m_client_info) && state != m_last_observed_focus.exchange(state, std::memory_order_relaxed)) {
+        if (state != m_last_observed_focus.exchange(state, std::memory_order_relaxed)) {
             LogLine("am: focus pid %llu state %u", static_cast<unsigned long long>(m_client_info.process_id.value), state);
         }
         R_SUCCEED();

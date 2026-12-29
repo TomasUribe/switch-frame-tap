@@ -475,7 +475,13 @@ game whenever you like; the stream picks up again when both are back.
 **1080p.** Install [SaltyNX and ReverseNX-RT](https://github.com/masagrator/ReverseNX-RT)
 and pick **Docked (1080p)** in the Switch Frame Tap overlay (or ReverseNX-RT's
 own): the game renders its docked picture and the stream switches to
-1920x1080 by itself. 1080p60 wants **CPU 1785 MHz** (Nintendo's own boost
+1920x1080 by itself. That lasts until the game closes; **Automatic 1080p** in
+the same place does it for every game that starts while the viewer is open, and
+**This game** makes an exception (*Always 1080p*, *Never*). A mode saved for a
+game in ReverseNX-RT itself is left as it is. **Dock clocks at 1080p** (on)
+gives a game in docked mode Nintendo's docked GPU clock, 768 MHz (460 without
+a charger), while the viewer is open - no clock tool needed. A clock tool that
+sets a lower GPU rate for the game works against it: use one or the other. 1080p60 wants **CPU 1785 MHz** (Nintendo's own boost
 clock; GPU 768 / RAM 1600, the docked values) from a clock tool such as
 Horizon OC or sys-clk. At the stock handheld clocks (CPU 1020, RAM 1331) a
 heavy game streams far below 60 at 1080p - Mario Kart 8 about 25 fps - since
@@ -731,6 +737,9 @@ Easier (v0.7.24): in the PC viewer, with the Switch connected, **Settings ->
 Help -> Report a problem -> Save report** puts the console's log and the
 viewer's into one text file (in the recordings folder) to attach - no need to
 take the SD card out.
+
+**Debug mode**, below it, saves the console's log live while you play:
+`console.log`, beside the viewer's own `viewer.log`.
 
 ## Building from source
 

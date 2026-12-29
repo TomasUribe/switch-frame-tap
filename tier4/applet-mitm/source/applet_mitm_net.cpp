@@ -404,6 +404,7 @@ namespace ams::mitm::applet {
                                 case vm::Kind::Pad:    VPadFromViewer(vm::ReadPad(got + k)); break;
                                 /* v0.7.24: Report a problem */
                                 case vm::Kind::Report: ViewerWantsReport(); break;
+                                case vm::Kind::LiveLog: ViewerWantsLiveLog(true); break;
                                 default: break;
                             }
                             k += m.len;
@@ -437,6 +438,7 @@ namespace ams::mitm::applet {
                     continue;
                 }
                 g_client_ws.store(is_ws, std::memory_order_relaxed);
+                ViewerWantsLiveLog(false);   /* until this one asks */
                 const int one = 1, sndbuf = static_cast<int>(TcpTxMax);
                 bsdSetSockOpt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
                 bsdSetSockOpt(c, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));

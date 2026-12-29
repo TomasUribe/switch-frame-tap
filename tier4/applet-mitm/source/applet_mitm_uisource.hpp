@@ -33,6 +33,19 @@ namespace ams::mitm::applet {
     /* v0.7.16: the last UiSourceStart found nothing of the HOME menu drawing */
     bool UiSourceIdle();
 
+    /* the logos of a game that starts come from the console's screen capture:
+     * is this slot address theirs, the newest one's number, and that one
+     * decoded into out (a whole slot; returns its number) */
+    bool UiLogoAt(u64 addr);
+    u32 UiLogoSerial();
+    u32 UiLogoDecode(u8 *out);
+
+    /* when the HOME menu or an applet last drew a frame (ns, 0 = not yet).
+     * They stop once a game is in front, so a game's frame counts as "the game
+     * is back" only when they have been quiet: a game sent to HOME, or homebrew
+     * that closes, draws on for up to a second. */
+    extern std::atomic<u64> g_ui_drawn_ns;
+
     /* one line: presents fed, layers followed, rescans */
     void UiSourceLogStats(const char *who);
 

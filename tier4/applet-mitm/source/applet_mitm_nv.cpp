@@ -59,6 +59,7 @@
 #include "applet_mitm_gop.hpp"
 #include "applet_mitm_ovlprobe.hpp"
 #include "applet_mitm_overlay.hpp"
+#include "applet_mitm_ovlflip.hpp"
 #include "applet_mitm_vpad.hpp"
 #include <atomic>
 #include <cstring>
@@ -1131,6 +1132,9 @@ namespace ams::mitm::applet {
         constinit const BlendSlot *g_ovl_slots = nullptr;
         constinit u32 g_ovl_nslots = 0;
         constexpr u32 MaxOverlaySlots = 2;
+        /* the overlays over a game that presents upside down (flip-V): only
+         * once OverlayFlipCheck saw the VIC flip them as we expect */
+        constinit bool g_ovl_flip_ok = false;
 
         void FillSlot(vic::VicConfigStruct *c, u32 idx, const BlendSlot &b) {
             vic::SlotConfig *slot = std::addressof(c->slotStruct[idx].slotConfig);
@@ -1140,8 +1144,8 @@ namespace ams::mitm::applet {
             slot->ConstantAlpha       = b.constant_alpha ? 1 : 0;
             slot->SourceRectLeft      = 0;
             slot->SourceRectRight     = static_cast<u64>(b.src.rect_w - 1) << 16;
-            slot->SourceRectTop       = 0;
-            slot->SourceRectBottom    = static_cast<u64>(b.src.rect_h - 1) << 16;
+            slot->SourceRectTop       = static_cast<u64>(b.src.rect_y) << 16;
+            slot->SourceRectBottom    = static_cast<u64>(b.src.rect_y + b.src.rect_h - 1) << 16;
             slot->DestRectLeft        = b.dst_l;
             slot->DestRectRight       = b.dst_r;
             slot->DestRectTop         = b.dst_t;
@@ -1186,10 +1190,10 @@ namespace ams::mitm::applet {
          * of its 1920x1080 surface and the viewer shows only that; Ultrahand,
          * placed over the whole surface, came out zoomed 1.5x with its left
          * half outside the picture. */
-        u32 OverlaySlotsFor(const OutDesc &out, u32 vx, u32 vy, u32 vw, u32 vh, BlendSlot *ov) {
+        u32 OverlaySlotsFor(const OutDesc &out, u32 vx, u32 vy, u32 vw, u32 vh, bool flip, BlendSlot *ov) {
             if (vw == 0 || vh == 0 || vx + vw > out.w || vy + vh > out.h) { vx = vy = 0; vw = out.w; vh = out.h; }
             OverlayPlane p[MaxOverlaySlots];
-            const u32 n = OverlayPlanes(p, MaxOverlaySlots);
+            const u32 n = OverlayPlanes(p, MaxOverlaySlots, flip);
             for (u32 i = 0; i < n; ++i) {
                 BlendSlot &b = ov[i];
                 b = {};
@@ -1201,6 +1205,15 @@ namespace ams::mitm::applet {
                 b.dst_r = (r > vx + vw ? vx + vw : r) - 1;
                 b.dst_b = (bt > vy + vh ? vy + vh : bt) - 1;
                 b.k1 = 1023;
+                if (flip) {
+                    /* the output flip turns this round again: the surface is
+                     * upside down (its padding on top), its place mirrored */
+                    b.src.h      = ovlflip::PaddedRows(p[i].h);
+                    b.src.rect_y = ovlflip::FirstRow(p[i].h);
+                    const u32 top = b.dst_t;
+                    b.dst_t = out.h - 1 - b.dst_b;
+                    b.dst_b = out.h - 1 - top;
+                }
             }
             return n;
         }
@@ -1302,6 +1315,34 @@ namespace ams::mitm::applet {
          * open. Every later engine probe in this boot refuses to run. */
 
 
+
+        /* A VIC job handed in before the game's GPU has finished the picture it
+         * reads (see Session::Capture). The engine runs its jobs in order, and
+         * the console's own job for that picture - it scales a 1080p picture to
+         * the 720p screen - is in front and waits for the same GPU work. Ours
+         * is good only if it provably started after that work was done:
+         * `proven` is set when the picture was seen whole while a job in front
+         * of ours was still unfinished (or before ours was handed in). */
+        struct VicEarly { u32 fence_n; u64 fence[4]; bool proven; };
+        constinit VicEarly *g_vic_early = nullptr;
+        /* polled while a stream's VIC job waits: the previous frame's encode */
+        constinit EncodeIdleWork *g_vic_wait_idle = nullptr;
+
+        u32 CtrlFd();
+        /* every syncpoint of a present's fence reached; an unreadable one is not */
+        bool GpuFenceReached(u32 n, const u64 fence[4]) {
+            const u32 cfd = CtrlFd();
+            if (n == 0 || n > 4 || cfd == 0) { return false; }
+            for (u32 k = 0; k < n; ++k) {
+                const u32 id = static_cast<u32>(fence[k] >> 32), want = static_cast<u32>(fence[k]);
+                if (id == 0xFFFFFFFFu || id >= 192) { continue; }
+                struct { u32 id; u32 value; } q = { id, 0 };
+                u32 e = 0;
+                if (R_FAILED(NvIoctl(cfd, NvHostIocCtrlSyncptRead, std::addressof(q), sizeof(q), std::addressof(e))) || e != 0) { return false; }
+                if (static_cast<s32>(q.value - want) < 0) { return false; }
+            }
+            return true;
+        }
 
         struct JobCtx {
             u32 vfd, cmd_handle, syncpt;
@@ -1426,8 +1467,9 @@ namespace ams::mitm::applet {
             /* Prefill with a poison pattern rather than zero. "All zero" cannot
              * distinguish "engine wrote zeros" from "engine never touched our
              * memory"; surviving 0xAB proves the latter outright. */
+            const bool dst_used = !g_vic_quiet || c.out_is_dst_buf;   /* a stream's job writes to its own arena */
             if (!g_vic_quiet && c.out_is_dst_buf) { std::memset(g_vic_dst_buf, 0xAB, DstSize); }
-            armDCacheFlush(g_vic_dst_buf, DstSize);
+            if (dst_used) { armDCacheFlush(g_vic_dst_buf, DstSize); }
             armDCacheFlush(g_vic_cfg_buf, VicCfgSize);
             armDCacheFlush(g_vic_cmd_buf, VicCmdSize);
             const u64 job_t0 = armTicksToNs(armGetSystemTick());
@@ -1446,6 +1488,8 @@ namespace ams::mitm::applet {
 
             const u32 req = (UINT32_C(3) << 30) | (sz << 16) | (0x00u << 8) | 0x01u;
             u32 nverr = 0, fence_val = 0;
+            VicEarly *const ve = g_vic_quiet ? g_vic_early : nullptr;
+            if (ve != nullptr && GpuFenceReached(ve->fence_n, ve->fence)) { ve->proven = true; }   /* whole before the job exists */
             ::Result rc = NvIoctl(c.vfd, req, sb, sz, std::addressof(nverr));
             std::memcpy(std::addressof(fence_val), sb + fence_off, 4);
             if (!g_vic_quiet) {
@@ -1467,6 +1511,26 @@ namespace ams::mitm::applet {
 
             bool completed = false;
             const u32 cfd = CtrlFd();       /* opened once, never closed per job */
+            if (cfd != 0 && ve != nullptr && !ve->proven) {
+                /* Polled, never the wait ioctl: each look reads the game's
+                 * fence first and our syncpoint second. Whole at the first
+                 * read and a job in front of ours unfinished at the second
+                 * (our job's one increment makes it fence_val, so less than
+                 * fence_val - 1 means one before it has not ended): ours had
+                 * not started when the picture was whole. */
+                struct { u32 id; u32 value; } r = { c.syncpt, 0 };
+                u32 e2 = 0;
+                const u64 pw0 = armTicksToNs(armGetSystemTick());
+                for (;;) {
+                    const bool whole = GpuFenceReached(ve->fence_n, ve->fence);
+                    r.value = 0;
+                    NvIoctl(cfd, NvHostIocCtrlSyncptRead, std::addressof(r), sizeof(r), std::addressof(e2));
+                    if (whole && static_cast<s32>(r.value - (fence_val - 1)) < 0) { ve->proven = true; }
+                    completed = (r.value >= fence_val);
+                    if (completed || ve->proven || armTicksToNs(armGetSystemTick()) - pw0 > UINT64_C(500000000)) { break; }
+                    os::SleepThread(TimeSpan::FromMicroSeconds(100));
+                }
+            }
             if (cfd != 0) {
                 struct { u32 id; u32 thresh; u32 timeout; } a = { c.syncpt, fence_val, 100 };
                 nverr = 0;
@@ -1496,6 +1560,9 @@ namespace ams::mitm::applet {
                      * console hung a few seconds later */
                     const u32 spins = 5000;
                     for (u32 spin = 0; spin < spins && !completed; ++spin) {
+                        /* a stream's job behind the console's own can wait a whole
+                         * frame: the previous frame's encode is sent meanwhile */
+                        if (g_vic_quiet && g_vic_wait_idle != nullptr) { g_vic_wait_idle->Poll(); }
                         os::SleepThread(TimeSpan::FromMicroSeconds(100));
                         r.value = 0;
                         NvIoctl(cfd, NvHostIocCtrlSyncptRead, std::addressof(r), sizeof(r), std::addressof(e2));
@@ -1535,7 +1602,7 @@ namespace ams::mitm::applet {
             /* The VIC wrote through the device side; our cache still holds the
              * zeros we just stored. Without this invalidate the read-back is
              * guaranteed to look empty no matter what the engine did. */
-            armDCacheFlush(g_vic_dst_buf, DstSize);
+            if (dst_used) { armDCacheFlush(g_vic_dst_buf, DstSize); }
             if (g_vic_quiet) { return completed; }
             if (!c.out_is_dst_buf) {
                 LogLine("   [%s] output went to a caller-owned buffer at %#x - the caller checks and saves it", stage, c.dst_addr);
@@ -1684,6 +1751,36 @@ namespace ams::mitm::applet {
             VicStage("csc:done");
         }
 
+        /* The same cards with the output flipped upside down: does the flip
+         * mirror slot 1's place and picture too, and does its source rect
+         * start where told? Slot 1: the 16 rows of the overlay card from row 8
+         * (8 black, 8 white) at the top of the output. Flipped they must come
+         * out at the bottom, black last. If not, a game that presents upside
+         * down gets no overlays, as before. */
+        void OverlayFlipCheck(const JobCtx &ctx, BlendSlot b) {
+            constexpr u32 H = 32, Stride = 256;
+            b.src.rect_y = 8;
+            b.src.rect_h = 16;
+            b.dst_t = 0;
+            b.dst_b = 15;
+            g_ovl_slots = std::addressof(b);
+            g_ovl_nslots = 1;
+            g_strip_flip = 2;
+            std::memset(g_vic_dst_buf, 0xAB, DstSize);
+            const bool done = RunOneJob("ovl:flip", VicJob::BlitStrip, true, ctx);
+            g_strip_flip = 0;
+            g_ovl_slots = nullptr;
+            g_ovl_nslots = 0;
+            /* the red byte in the middle of rows 4 (background), 12 (too), 20 (white), 28 (black) */
+            u8 v[4];
+            for (u32 i = 0; i < 4; ++i) { v[i] = g_vic_dst_buf[(i * (H / 4) + 4) * Stride * 4 + 32 * 4]; }
+            auto near = [](u32 a, u32 want) { return (a > want ? a - want : want - a) <= 3; };
+            g_ovl_flip_ok = done && near(v[0], 40) && near(v[1], 40) && near(v[2], 255) && near(v[3], 0);
+            LogLine("   overlays: flip check %s - rows %02x %02x %02x %02x (want 28 28 ff 00)%s",
+                    !done ? "DID NOT COMPLETE" : (g_ovl_flip_ok ? "passed" : "FAILED"), v[0], v[1], v[2], v[3],
+                    g_ovl_flip_ok ? "" : " - no overlays over games that present upside down");
+        }
+
         /* ---- v0.7.14: the overlays' blend check ----------------------------
          * Before overlays are blended into the stream, one VIC job on cards we
          * own checks what they rely on: the format the stream reads game
@@ -1739,6 +1836,7 @@ namespace ams::mitm::applet {
             LogLine("   overlays: blend check %s - transparent %02x%02x%02x (bg %02x%02x%02x), black %02x%02x%02x, white %02x%02x%02x, half %02x%02x%02x",
                     !done ? "DID NOT COMPLETE" : (ok ? "passed" : "FAILED"),
                     o[0][0], o[0][1], o[0][2], Bg[0], Bg[1], Bg[2], o[1][0], o[1][1], o[1][2], o[2][0], o[2][1], o[2][2], o[3][0], o[3][1], o[3][2]);
+            if (ok) { OverlayFlipCheck(ctx, b); }
             return ok;
         }
 
@@ -3579,6 +3677,10 @@ namespace ams::mitm::applet {
              * All-Stars runs its games with OfflineWeb open; pressing "-"
              * moved its menu onto a layer of its own, this session followed
              * it (upside down) and the console went down a second later */
+            /* nor the HOME menu over such a game: it came up fine, but closing
+             * the game from there lets OfflineWeb grow to ~490 of the 500 MB
+             * within one look at the pool, and with our 42 MB still in it the
+             * console went down (LibAppletOf 2003-0008) */
             if (WebAppletOpen()) {
                 static bool said = false;
                 if (!said) { LogLine("   live-ui: a web applet is open - the HOME menu is not streamed meanwhile"); said = true; }
@@ -3730,13 +3832,21 @@ namespace ams::mitm::applet {
          * never-attach list, as "Stream this app" off in the overlay does, so
          * its next start runs untouched. Not the Homebrew Menu over a game
          * (hbl runs under the game's program id, which would then be skipped)
-         * nor the Album's homebrew. */
+         * nor the Album's homebrew.
+         * Only the first attach in the app's life counts, and only the second
+         * start in a row that ends so: Kingdom Hearts, attached to again after
+         * a look at the HOME menu and closed by the player 2.5 s later, was
+         * skipped nine minutes into the game. */
         constexpr u64 AutoSkipNs = UINT64_C(6000000000);
         struct AttachRecord { u64 tid; u64 ns; bool candidate; };
 
         AttachRecord NoteAttach(u64 pid, bool applet_target) {
             AttachRecord r = { g_app_tid.load(std::memory_order_relaxed), armTicksToNs(armGetSystemTick()), false };
-            if (applet_target || r.tid == 0 || g_pmdmnt_rc != 0) { return r; }
+            static constinit u64 s_attached_pid = 0;
+            if (applet_target) { return r; }
+            const bool again = s_attached_pid == pid;
+            s_attached_pid = pid;
+            if (again || r.tid == 0 || g_pmdmnt_rc != 0) { return r; }
             os::NativeHandle h = os::InvalidNativeHandle;
             ncm::ProgramLocation loc = {};
             cfg::OverrideStatus st = {};
@@ -3749,7 +3859,15 @@ namespace ams::mitm::applet {
 
         void AutoSkipIfClosedAtOnce(const AttachRecord &a) {
             const u64 ms = (armTicksToNs(armGetSystemTick()) - a.ns) / UINT64_C(1000000);
-            if (!a.candidate || ms * UINT64_C(1000000) > AutoSkipNs) { return; }
+            static constinit u64 s_once_tid = 0;
+            if (!a.candidate) { return; }
+            if (ms * UINT64_C(1000000) > AutoSkipNs) { if (s_once_tid == a.tid) { s_once_tid = 0; } return; }
+            if (s_once_tid != a.tid) {
+                s_once_tid = a.tid;
+                LogLine("   live: %016llx closed itself %llu ms after the stream attached - skipped if its next start ends so too",
+                        static_cast<unsigned long long>(a.tid), static_cast<unsigned long long>(ms));
+                return;
+            }
             SetExcluded(a.tid, true);
             LogLine("   live: %016llx closed itself %llu ms after the stream attached (anti-debug, as TiCo) - skipped from now on; \"Stream this app\" in the overlay brings it back",
                     static_cast<unsigned long long>(a.tid), static_cast<unsigned long long>(ms));
@@ -3779,6 +3897,8 @@ namespace ams::mitm::applet {
             u32 skip_gen = 0;          /* v0.7.17: ...or for its next buffer set (PokeMMO: a splash first, its game buffers 7 s later) */
             bool said_wait_viewer = false, said_wait_game = false;
             u64 hidden_since_ns = 0;   /* app alive but not presenting - load vs HOME */
+            u64 covered_ns = 0;        /* when a game's session ended because the system said something is in front of it */
+            u64 covered_pid = 0;       /* ...and that game */
             bool said_hidden_wait = false;
             u32 sessions = 0;
             bool said_off = false;
@@ -3884,9 +4004,20 @@ namespace ams::mitm::applet {
                     skip_pid = 0;
                     said_wait_game = false;
                 }
-                if ((have_app && pid.value != skip_pid) || applet_pid != 0) {
-                    /* presenting? a suspended or loading-from-boot game is not */
+                if (applet_pid != 0) {
                     os::SleepThread(TimeSpan::FromMilliSeconds(200));
+                } else if (have_app && pid.value != skip_pid) {
+                    /* presenting? a suspended or loading-from-boot game is not.
+                     * Up to 200 ms, but no longer than the answer takes: these
+                     * waits were most of the ~0.8 s a window opened over a game
+                     * (controller settings) took to show. A game not streamed
+                     * yet gets all of them: its buffers may still be coming. */
+                    const bool known = pid.value == covered_pid;
+                    /* just left with the HOME button (am does not always say so): a short look will do */
+                    const bool left = known && HomeButtonRecent(3000) && armTicksToNs(armGetSystemTick()) - covered_ns < UINT64_C(3000000000);
+                    for (u32 w = 0; w < (left ? 8u : 40u) && !GameIsBackground(pid.value) && !(known && g_queue_count.load(std::memory_order_relaxed) != q_before); ++w) {
+                        os::SleepThread(TimeSpan::FromMilliSeconds(5));
+                    }
                 }
                 bool presenting = g_queue_count.load(std::memory_order_relaxed) != q_before;
                 if (have_app && GameIsBackground(pid.value)) { presenting = false; }
@@ -3924,13 +4055,24 @@ namespace ams::mitm::applet {
                      * nothing of the HOME menu drew: not again for a second */
                     static u64 s_ui_look_ns = 0;
                     const u64 look_now = armTicksToNs(armGetSystemTick());
-                    const bool look = !have_app || !UiSourceIdle() || look_now - s_ui_look_ns >= UINT64_C(1000000000);
+                    /* just after HOME the menu does not draw yet: looked at again
+                     * at once, and nothing is given back meanwhile - closing the
+                     * engines and setting them up again took 4.5 s */
+                    const auto home_soon = [&] {
+                        /* the same for a window over the game: it draws a moment after the game is told */
+                        const bool covered = covered_ns != 0 && armTicksToNs(armGetSystemTick()) - covered_ns < UINT64_C(3000000000) &&
+                                             have_app && GameIsBackground(pid.value) && !WebAppletOpen();
+                        return (HomeButtonRecent(3000) || covered) && UiSourceIdle() && !SwitchUOpen() && !AppletHoldActive() &&
+                               !g_applet_needs_memory.load(std::memory_order_relaxed) && applet_pid == 0;
+                    };
+                    const bool look = !have_app || !UiSourceIdle() || look_now - s_ui_look_ns >= UINT64_C(1000000000) || home_soon();
                     if (g_ui_stream_armed && look) {
                         s_ui_look_ns = look_now;
                         if (RunUiSession(vfd, nvmap_fd, cmd_handle, syncpt, cfg_addr, sessions)) {
                             said_wait_game = false;
                             continue;
                         }
+                        if (home_soon()) { os::SleepThread(TimeSpan::FromMilliSeconds(10)); continue; }
                         /* home_menu on but UI could not start: free now on confirm
                          * so SwitchU / Album is not racing a mapped donor. */
                         if (g_donor_mode && g_detach_on_home) {
@@ -4127,7 +4269,13 @@ namespace ams::mitm::applet {
                 /* v0.7.14: with the HOME menu streaming, its session follows a
                  * game's at once - the 1 s pause was most of the 1.35 s the
                  * viewer stood still when a game was quit (ovl3d) */
-                else if (end == StreamEnd::GameGone && g_ui_stream_armed) { os::SleepThread(TimeSpan::FromMilliSeconds(300)); }
+                else if (end == StreamEnd::GameGone && g_ui_stream_armed) {
+                    /* the system says what is in front, or HOME was pressed and the
+                     * game stopped drawing: nothing to wait for (these waits were
+                     * ~0.7 s of the 1.5 s HOME took to show) */
+                    if (!target_exited && !applet_target && (GameIsBackground(pid.value) || HomeButtonRecent(1500))) { covered_ns = armTicksToNs(armGetSystemTick()); covered_pid = pid.value; }
+                    else { covered_ns = 0; os::SleepThread(TimeSpan::FromMilliSeconds(300)); }
+                }
                 else if (end != StreamEnd::Reconfigure && end != StreamEnd::Disabled && end != StreamEnd::Regrow) { os::SleepThread(TimeSpan::FromSeconds(1)); }
                 else if (end == StreamEnd::Reconfigure && g_size_restart_gen != ~0u && g_size_restart_gen == g_game_surface.generation) {
                     /* v0.7.24 (#114, #98): only the picture size changed, in the
@@ -6488,7 +6636,11 @@ namespace ams::mitm::applet {
                 }
                 const ContentProbe pr = ProbeContent(dbg, addr, stride_px, bh_log2);
                 const u64 tid = g_app_tid.load(std::memory_order_relaxed);
-                const bool stale_ok = pid == 0 || (g_stale_unreliable_pid != pid && (tid == 0 || g_stale_unreliable_tid != tid));   /* v0.7.18, v0.7.19 */
+                /* a game known to be in docked mode has not gone back to 720p: its
+                 * picture stands still (Super Mario 3D All-Stars' menu was cut to
+                 * its top left corner for 4 s) */
+                const bool docked = pid != 0 && g_docked_mode_pid.load(std::memory_order_relaxed) == pid;
+                const bool stale_ok = !docked && (pid == 0 || (g_stale_unreliable_pid != pid && (tid == 0 || g_stale_unreliable_tid != tid)));   /* v0.7.18, v0.7.19 */
                 const s32 vote = reader.Read(static_cast<u32>(slot), pr, crop_full, stale_ok);
                 /* 720p after 8 checks in a row (2 s), 1080p after 2 (0.5 s) */
                 small_streak = (vote == 1 || vote == 2) ? small_streak + 1 : 0;
@@ -6702,7 +6854,7 @@ namespace ams::mitm::applet {
              * unless slot_base is a region exactly the swapchain's size and
              * the slots are offsets in it (MK8) */
             void PrepareSlots(::ams::svc::Handle dbg, u64 slot_base, const char *who) {
-                sep = sep_locked = still_guessed = false;
+                sep = sep_locked = still_guessed = guess_trusted = false;
                 sig_points = SigPoints;
                 u64 span = buf_bytes;
                 for (u32 k = 0; k < nslots; ++k) { if (slot_off[k] + static_cast<u64>(buf_bytes) > span) { span = slot_off[k] + static_cast<u64>(buf_bytes); } }
@@ -6818,10 +6970,14 @@ namespace ams::mitm::applet {
                  * Stardew Valley's 14-19 candidates took 28-43 ms a frame
                  * (17-23 fps) and never matched. Its slots were among those the
                  * display maps. Direct reads keep every candidate as before. */
-                if ((!sep_layout || DbgIsDmnt(dbg)) && ncand > nslots) {
+                /* and for direct reads when the display maps exactly as many as
+                 * there are slots: Super Mario 64 (3D All-Stars) has 3 of 11,
+                 * never matched in the 2.5 s, or matched slot 2 to a copy the
+                 * display does not map (625/1000) */
+                if (ncand > nslots) {
                     u32 kept = 0;
                     for (u32 c = 0; c < ncand; ++c) { if (devc[c] >= 2) { ++kept; } }
-                    if (kept >= nslots && kept < ncand) {
+                    if ((!sep_layout || DbgIsDmnt(dbg) || kept == nslots) && kept >= nslots && kept < ncand) {
                         u32 k2 = 0;
                         for (u32 c = 0; c < ncand; ++c) { if (devc[c] >= 2) { cand[k2] = cand[c]; devc[k2] = devc[c]; ++k2; } }
                         LogLine("   %s: %u of %u candidates kept - the regions mapped for 2 or more devices (the display's too)", who, kept, ncand);
@@ -7271,6 +7427,47 @@ namespace ams::mitm::applet {
             /* M95: something to do while the GPU finishes (collecting the
              * previous encode); called between polls until it returns true */
             EncodeIdleWork idle_work;
+            /* The VIC job handed in early (VicEarly). A game whose GPU ends a
+             * picture after its NEXT present (Paper Mario TTYD at 1080p on the
+             * handheld screen: ~47 ms after the present, 33 ms a frame) had our
+             * job land behind the console's job for that next picture, which
+             * waits for the next picture's GPU work: 25-30 ms in the queue,
+             * every frame (console latency 100-120 ms). Handed in when the next
+             * present arrives, ours sits behind the console's job for the SAME
+             * picture and runs right after it. */
+            bool early_ok = false;         /* set per capture by the stream: reading in place, live */
+            bool early_taken = false;      /* this capture's present is not drawn yet: early_fn/early_fence */
+            bool vic_was_slow = false;     /* the last job waited in the queue: we are behind, skip ahead */
+            u32 early_fn = 0;
+            u64 early_fence[4] = {};
+            u32 early_jobs = 0, early_redone = 0, early_skips = 0, early_bad_run = 0, early_off = 0;
+            static constexpr u64 EarlyMinAgeNs = UINT64_C(17000000);   /* a refresh: the console has taken the present */
+            /* only for a game that draws slower than ~40 fps. At 60 fps every
+             * present is nearly a refresh old when the next one comes: a homebrew
+             * game had pictures handed in early, and skipped, in its heavy
+             * scenes - 47 of its 59 fps were sent. early_gap_ns: the time
+             * between its presents, averaged */
+            static constexpr u64 EarlyMinGapNs = UINT64_C(25000000);
+            u64 early_gap_ns = 0, early_last_tick = 0;
+            u32 early_last_count = 0;
+            void EarlyNotePresent(u32 count, u64 tick) {
+                const u32 n = count - early_last_count;
+                if (early_last_tick != 0 && tick > early_last_tick && n >= 1 && n <= 8) {
+                    const u64 gap = armTicksToNs(tick - early_last_tick) / n;
+                    if (gap < UINT64_C(200000000)) { early_gap_ns = early_gap_ns == 0 ? gap : (early_gap_ns * 15 + gap) / 16; }
+                }
+                early_last_tick = tick;
+                early_last_count = count;
+            }
+            bool EarlyAllowed() const { return early_ok && early_off == 0 && early_gap_ns >= EarlyMinGapNs; }
+            void EarlyFailed() {
+                ++early_redone;
+                if (++early_bad_run >= 3) {
+                    early_bad_run = 0;
+                    early_off = 300;
+                    LogLine("   early VIC: 3 jobs in a row ran before the picture was whole - off for 300 frames");
+                }
+            }
             bool early_poll = false;   /* v0.7.12 (PR #12): poll it while waiting for a present too */
             /* v0.7.21: poll it between the 2 MB pieces of a long read too. Run v0713-test3 (a heavy scene):
              * the read took 14 ms and the previous frame's encode, done after ~8, waited for the end of
@@ -7291,13 +7488,16 @@ namespace ams::mitm::applet {
              * longer wait only delays the stream; it never deadlocks it. */
             static constexpr u64 FenceTimeoutNs = UINT64_C(250000000);
 
-            void WaitPresentFence(u32 n, const u64 fence[4]) {
-                if (n == 0 || n > 4) { ++fence_unknown; return; }
+            /* false: left before the fence was reached - a newer present than
+             * `count` is there and this one is a refresh old (EarlyAllowed only) */
+            bool WaitPresentFence(u32 n, const u64 fence[4], u32 count = 0, u64 tick = 0) {
+                if (n == 0 || n > 4) { ++fence_unknown; return true; }
                 const u32 cfd = CtrlFd();
-                if (cfd == 0) { ++fence_unknown; return; }
+                if (cfd == 0) { ++fence_unknown; return true; }
                 const u64 t0 = armTicksToNs(armGetSystemTick());
-                bool timed_out = false;
-                for (u32 k = 0; k < n; ++k) {
+                const bool may_leave = count != 0 && this->EarlyAllowed();
+                bool timed_out = false, left = false;
+                for (u32 k = 0; k < n && !left; ++k) {
                     const u64 f = fence[k];
                     const u32 id = static_cast<u32>(f >> 32), want = static_cast<u32>(f);
                     if (id == 0xFFFFFFFFu || id >= 192) { continue; }   /* an unused entry */
@@ -7307,6 +7507,8 @@ namespace ams::mitm::applet {
                         if (R_FAILED(NvIoctl(cfd, NvHostIocCtrlSyncptRead, std::addressof(r), sizeof(r), std::addressof(e))) || e != 0) { break; }
                         if (static_cast<s32>(r.value - want) >= 0) { break; }
                         if (armTicksToNs(armGetSystemTick()) - t0 > FenceTimeoutNs) { timed_out = true; break; }
+                        if (may_leave && static_cast<s32>(g_queue_count.load(std::memory_order_acquire) - count) > 0 &&
+                            armTicksToNs(armGetSystemTick() - tick) >= EarlyMinAgeNs) { left = true; break; }
                         if (idle_work.Poll()) { continue; }
                         os::SleepThread(TimeSpan::FromMicroSeconds(250));
                     }
@@ -7316,6 +7518,7 @@ namespace ams::mitm::applet {
                 fence_wait_sum += w;
                 if (w > fence_wait_max) { fence_wait_max = w; }
                 if (timed_out) { ++fence_timeouts; }
+                return !left;
             }
 
             /* M96: 1 = every syncpoint reached, 0 = the GPU is still drawing,
@@ -7397,9 +7600,16 @@ namespace ams::mitm::applet {
             void HoldForMatch(::ams::svc::Handle dbg) {
                 if (hold_done || !sep || sep_locked || still_guessed || guess_trusted) { return; }
                 hold_done = true;
+                /* only the slots themselves left to tell apart: their order is all
+                 * that is open (Super Mario Galaxy and Sunshine: 0 and 1 swapped),
+                 * a moving picture shows it within 24 frames */
+                const u64 max_ns = chain_display && ncand == nslots ? UINT64_C(1200000000) : UINT64_C(2500000000);
                 const u64 t0 = armTicksToNs(armGetSystemTick());
                 u32 c = g_queue_count.load(std::memory_order_acquire);
-                while (!sep_locked && !still_guessed && armTicksToNs(armGetSystemTick()) - t0 < UINT64_C(2500000000)) {
+                /* not while an applet waits for our memory: it starts after 1.5 s
+                 * whether it is back or not (Super Mario Galaxy opened OfflineWeb
+                 * just as this began, and got it with 0.1 s to spare) */
+                while (!sep_locked && !still_guessed && !g_applet_needs_memory.load(std::memory_order_relaxed) && armTicksToNs(armGetSystemTick()) - t0 < max_ns) {
                     if (g_queue_count.load(std::memory_order_acquire) == c) { os::SleepThread(TimeSpan::FromMilliSeconds(1)); continue; }
                     ++c;
                     PresentSnap p;
@@ -7415,9 +7625,14 @@ namespace ams::mitm::applet {
 
             bool Capture(::ams::svc::Handle dbg, u64 slot_base, u64 *read_ns, u32 *sig, u32 *dropped = nullptr) {
                 this->HoldForMatch(dbg);
-                for (u32 spins = 0; g_queue_count.load(std::memory_order_acquire) == seen && spins < 50; ++spins) {
+                early_taken = false;
+                if (early_off != 0) { --early_off; }
+                /* with an encode in flight, look as often as WaitPresentFence does:
+                 * at 1 ms a finished frame waited ~0.5 ms for the next look */
+                const u64 spin_t0 = armTicksToNs(armGetSystemTick());
+                while (g_queue_count.load(std::memory_order_acquire) == seen && armTicksToNs(armGetSystemTick()) - spin_t0 < UINT64_C(50000000)) {
                     if (early_poll) { idle_work.Poll(); }
-                    os::SleepThread(TimeSpan::FromMilliSeconds(1));
+                    os::SleepThread(TimeSpan::FromMicroSeconds(early_poll && idle_work.fn != nullptr ? 250 : 1000));
                 }
                 for (u32 retry = 0; ; ) {
                 /* collect before picking a slot: the USB send can block, so
@@ -7437,8 +7652,16 @@ namespace ams::mitm::applet {
                         oldest = p; have_oldest = true;
                     }
                     if (!have_pick && have_oldest) {
-                        this->WaitPresentFence(oldest.fence_n, oldest.fence);
+                        early_taken = !this->WaitPresentFence(oldest.fence_n, oldest.fence, oldest.count, oldest.tick);
                         pick = oldest; have_pick = true;
+                        ++pick_waited;
+                    } else if (have_pick && have_oldest && vic_was_slow && this->EarlyAllowed() && oldest.fence_n >= 1 && oldest.fence_n <= 4) {
+                        /* behind: the drawn one would wait in the queue for the
+                         * next one's GPU work anyway - take the next one, early */
+                        pick = oldest;
+                        early_taken = true;
+                        ++early_skips;
+                        ++fence_waits;
                         ++pick_waited;
                     } else if (have_pick) {
                         ++fence_waits;     /* a wait of 0, so the average stays per capture */
@@ -7448,13 +7671,17 @@ namespace ams::mitm::applet {
                         if (dropped != nullptr && pick.count - seen > 1) { *dropped += pick.count - seen - 1; }
                         seen = pick.count;
                         present_tick = pick.tick;
+                        this->EarlyNotePresent(pick.count, pick.tick);
                         present_flip = pick.transform & 3;
                         cap_crop = pick.crop;
                         cap_crop_c = pick.crop_c;
                         cap_crop_o = pick.crop_o;
                         cap_crop_ow = pick.crop_ow;
                         const s32 slot = pick.slot;
+                        if (early_taken) { early_fn = pick.fence_n; for (u32 k = 0; k < 4; ++k) { early_fence[k] = pick.fence[k]; } }
                         if (InPlace(dbg, slot_base, slot, pick.count, read_ns, sig)) { return true; }
+                        /* copied after all: only a picture that is whole */
+                        if (early_taken) { early_taken = false; this->WaitPresentFence(pick.fence_n, pick.fence); }
                         this->Calibrate(dbg, pick.count, slot);
                         if (!this->ReadSlot(dbg, this->SlotAddr(slot_base, slot), read_ns, sig)) { return false; }
                         /* v0.7.1: the slot is the game's again once the present
@@ -7536,6 +7763,7 @@ namespace ams::mitm::applet {
              * knows the slot MAY be the game's again: Smash's menus re-read
              * 78 frames in one session, each a full copy). */
             u64 last_read = 0;
+            u32 logo_serial = 0;   /* the screen capture in g_ind_buf (UiLogoAt) */
 
             bool ChangedSinceRead(::ams::svc::Handle dbg) const {
                 for (u32 k = 0; k < 8; ++k) {
@@ -7590,6 +7818,7 @@ namespace ams::mitm::applet {
              * there, and Vic() converts the slot where it is */
             bool InPlace(::ams::svc::Handle dbg, u64 slot_base, s32 slot, u32 count, u64 *read_ns, u32 *sig) {
                 ip_slot = -1;
+                if (UiLogoAt(slot_base)) { return false; }
                 if (!ip_ready || ip_hold || InPlaceId(slot) == 0) { return false; }
                 /* v0.7.27 (#57): the VIC cannot read at 0 - look once where the
                  * object of a slot at its start sits, before its first frame */
@@ -7620,6 +7849,7 @@ namespace ams::mitm::applet {
 
             bool ReadSlot(::ams::svc::Handle dbg, u64 base, u64 *read_ns, u32 *sig) {
                 const u64 t0 = armTicksToNs(armGetSystemTick());
+                const bool same_place = last_read == base;
                 last_read = base;
                 mid_poll_ns = 0;
                 /* v0.7.14: never past the capture region (the first frame is
@@ -7632,6 +7862,15 @@ namespace ams::mitm::applet {
                         if (!said) { LogLine("   slot read of %zu KB refused: the capture region is %zu KB", need / 1024, g_ind_size / 1024); said = true; }
                         return false;
                     }
+                }
+                if (UiLogoAt(base)) {   /* a screen capture: decoded here in place of the copy */
+                    if (!same_place || logo_serial != UiLogoSerial()) {
+                        logo_serial = UiLogoDecode(g_ind_buf);
+                        armDCacheFlush(g_ind_buf, ReadBytes());
+                    }
+                    *sig = logo_serial;
+                    *read_ns = armTicksToNs(armGetSystemTick()) - t0;
+                    return true;
                 }
                 if (CornerFast()) {
                     for (u32 br = 0; br < CornerBlockRows; ++br) {
@@ -7865,8 +8104,10 @@ namespace ams::mitm::applet {
                 CropCentered(g_strip_src, g_strip_out);             /* v0.7.16 */
                 CropOffset(g_strip_src);                            /* v0.7.20 */
                 g_strip_flip = present_flip;
-                /* v0.7.14: the overlays showing now, over the game (not on a
-                 * flipped present: the output flip would mirror them) */
+                /* v0.7.14: the overlays showing now, over the game. On an
+                 * upside-down present (flip-V: Doom, Paper Mario) they are
+                 * stored and placed upside down, and the output flip rights
+                 * them; not on a mirrored one (flip-H, 180 degrees) */
                 BlendSlot ov[MaxOverlaySlots];
                 u32 vx = 0, vy = 0, vw = g_strip_out.w, vh = g_strip_out.h;
                 if (dyn_out != 0) {
@@ -7875,7 +8116,9 @@ namespace ams::mitm::applet {
                     vh = dyn_out & 0xFFFF;
                     if (dyn_center) { vx = ((g_strip_out.w - vw) / 2) & ~1u; vy = ((g_strip_out.h - vh) / 2) & ~1u; }   /* as the viewer's frame_crop */
                 }
-                g_ovl_nslots = present_flip == 0 ? OverlaySlotsFor(g_strip_out, vx, vy, vw, vh, ov) : 0;
+                const bool ovl_flip = present_flip == 2 && g_ovl_flip_ok;
+                g_ovl_nslots = (present_flip == 0 || ovl_flip) && !UiLogoAt(last_read) ?   /* a screen capture has them already */
+                                OverlaySlotsFor(g_strip_out, vx, vy, vw, vh, ovl_flip, ov) : 0;
                 g_ovl_slots = g_ovl_nslots != 0 ? ov : nullptr;
                 ON_SCOPE_EXIT { g_strip_flip = 0; g_ovl_slots = nullptr; g_ovl_nslots = 0; };
                 JobCtx vc{ vfd, cmd_handle, vsyncpt, cfg_addr, arena_vic + (cur != 0 ? cur : Lay().off_cur), slot_vic, 0, 0, 0, 0, SelfSrc };
@@ -7977,8 +8220,8 @@ namespace ams::mitm::applet {
 
             /* the clock, re-ensured: before the first submit, and in a long run
              * whenever a periodic read finds it below 400 MHz */
-            bool EnsureClock(const char *who, u32 *hz) {
-                const u32 ensured = ClockEnsure(PcvModule_NVENC, who);
+            bool EnsureClock(const char *who, u32 *hz, bool engine_idle = true) {
+                const u32 ensured = ClockEnsure(PcvModule_NVENC, who, engine_idle);
                 *hz = 0;
                 return ensured != 0 && ClockRateOf(PcvModule_NVENC, hz) && *hz != 0;
             }
@@ -8421,8 +8664,12 @@ namespace ams::mitm::applet {
                     if (qt != 0) {
                         const u64 age_ms = armTicksToNs(armGetSystemTick() - qt) / UINT64_C(1000000);
                         const char *home_why = nullptr;
-                        /* v0.7.17: 0.5 s with a web applet's menu over the game */
-                        const bool web_fast = age_ms >= 500 && WebMenuUp();
+                        /* v0.7.17: 0.5 s with a web applet's menu over the game.
+                         * Not while am says the game is in front: Super Mario
+                         * 64 (3D All-Stars) stands still ~0.55 s between two
+                         * areas with OfflineWeb open as always, and each door
+                         * cost ~6 s of black picture */
+                        const bool web_fast = age_ms >= 500 && !GameIsInFront(g_live_pid.load(std::memory_order_relaxed)) && WebMenuUp();
                         if (web_fast || HomeDetachShouldFire(age_ms, g_home_detach_ms, g_home_fallback_ms, std::addressof(home_why))) {
                             why = "HOME / game stopped presenting";
                             if (web_fast && home_why == nullptr) { home_why = "web menu over game"; }
@@ -8765,6 +9012,30 @@ namespace ams::mitm::applet {
             u32 w_n = 0, w_sent0 = 0, w_fwait0 = 0, w_ready0 = 0, w_waited0 = 0, w_drop0 = 0;
             u64 w_t0 = armTicksToNs(armGetSystemTick());
             InFlight fl = {};
+            /* The worker's own priority (53 for the kernel) is below the game's
+             * threads and the file system's (44-47): every wake-up between the
+             * engines and USB waited for them, 2-3 times as long in a busy game
+             * as in a menu. Reading in place, a frame costs little CPU, so the
+             * stream runs just below the threads that answer the game (40) - on
+             * core 3 only, never in front of the game on its own cores. With the
+             * frame copied it stays low: megabytes a frame up here would hold up
+             * the file system. */
+            constexpr s32 StreamThreadPriority = ServerThreadPriority + 1;
+            const s32 low_prio = os::GetThreadPriority(os::GetCurrentThread());
+            bool prio_up = false;
+            auto stream_prio = [&](bool up) {
+                if (up == prio_up) { return; }
+                prio_up = up;
+                if (up) {
+                    if (g_stream_any_core) { os::SetThreadCoreMask(os::GetCurrentThread(), 3, 0x8); }
+                    os::ChangeThreadPriority(os::GetCurrentThread(), StreamThreadPriority);
+                } else {
+                    os::ChangeThreadPriority(os::GetCurrentThread(), low_prio);
+                    if (g_stream_any_core) { os::SetThreadCoreMask(os::GetCurrentThread(), 3, 0xF); }
+                }
+                LogLine("   nvstream: thread priority %s", up ? "raised (reading in place)" : "back to normal");
+            };
+            ON_SCOPE_EXIT { stream_prio(false); };
             const u32 curs[2]    = { L.off_cur, L.off_cur2 };
             const u32 curs_uv[2] = { L.off_cur_uv, L.off_cur2_uv };
             auto log_stalls = [&]() {
@@ -8789,6 +9060,37 @@ namespace ams::mitm::applet {
              * (VIC, setup), -> noticed encoded, -> sent */
             u64 sp_copied = 0, sp_submit = 0, sp_enc = 0, sp_sent = 0;
             u32 sp_n = 0;
+            /* v0.3: the game audio since the last time, as its own packet - only
+             * with nothing else in flight on the endpoint. flags bit 3: 16-bit
+             * stereo PCM; width = rate, height = channels. False: stop the loop
+             * (why/end set). */
+            auto send_audio = [&]() -> bool {
+                if (!live || !g_audio_active.load(std::memory_order_relaxed)) { return true; }
+                const size_t an = g_audio_stage != nullptr ? AudioTake(g_audio_stage, AudioStageSize) : 0;
+                if (an == 0) { return true; }
+                const u64 ta = armTicksToNs(armGetSystemTick());
+                SftHdrWire ah = {};
+                ah.magic = 0x52544653u;
+                ah.version = 2;
+                ah.flags = 8;
+                ah.width = 48000; ah.height = 2;
+                ah.length = static_cast<u32>(an);
+                ah.kind = audio_seq++;
+                std::memcpy(g_usb_hdr, std::addressof(ah), sizeof(ah));
+                size_t as = 0;
+                if (!UsbSendBuffer(g_usb_hdr, sizeof(SftHdrWire), std::addressof(as)) ||
+                    !UsbSendBuffer(g_audio_stage, an, std::addressof(as))) {
+                    why = "USB audio send failed (viewer gone?)"; end = StreamEnd::ViewerGone; return false;
+                }
+                audio_bytes += an;
+                w_u_audio += armTicksToNs(armGetSystemTick()) - ta; ++w_u_audio_n;
+                return true;
+            };
+            /* Over USB the audio goes out while NVENC works on the frame, not
+             * between the finished frame and its send: there it held every
+             * picture up by 0.4-1.2 ms. A network send can block for long, so
+             * that keeps the audio in front of the frame. */
+            const bool audio_early = live && !uvc && !g_tx_net;
             /* true: stop the loop (why/end set) */
             auto collect = [&](InFlight &f) -> bool {
                 f.active = false;
@@ -8854,29 +9156,7 @@ namespace ams::mitm::applet {
                 }
                 const u64 t3w = armTicksToNs(armGetSystemTick());
                 w_u_wait += t3w - t3;
-                /* v0.3: the game audio since the last frame, as its own packet -
-                 * nothing else is in flight on the endpoint at this point.
-                 * flags bit 3: 16-bit stereo PCM; width = rate, height = channels. */
-                if (live && g_audio_active.load(std::memory_order_relaxed)) {
-                    const size_t an = g_audio_stage != nullptr ? AudioTake(g_audio_stage, AudioStageSize) : 0;
-                    if (an != 0) {
-                        SftHdrWire ah = {};
-                        ah.magic = 0x52544653u;
-                        ah.version = 2;
-                        ah.flags = 8;
-                        ah.width = 48000; ah.height = 2;
-                        ah.length = static_cast<u32>(an);
-                        ah.kind = audio_seq++;
-                        std::memcpy(g_usb_hdr, std::addressof(ah), sizeof(ah));
-                        size_t as = 0;
-                        if (!UsbSendBuffer(g_usb_hdr, sizeof(SftHdrWire), std::addressof(as)) ||
-                            !UsbSendBuffer(g_audio_stage, an, std::addressof(as))) {
-                            why = "USB audio send failed (viewer gone?)"; end = StreamEnd::ViewerGone; return true;
-                        }
-                        audio_bytes += an;
-                        w_u_audio += armTicksToNs(armGetSystemTick()) - t3w; ++w_u_audio_n;
-                    }
-                }
+                if (!audio_early && !send_audio()) { return true; }
                 /* v0.7.24: Report a problem - a piece of the log a frame, while asked */
                 if (!ViewerReportPump(ReportLink::Stream, 1)) { why = "USB report send failed (viewer gone?)"; end = StreamEnd::ViewerGone; return true; }
                 const u64 t4 = armTicksToNs(armGetSystemTick());
@@ -8981,8 +9261,12 @@ namespace ams::mitm::applet {
                     if (qt != 0) {
                         const u64 age_ms = armTicksToNs(armGetSystemTick() - qt) / UINT64_C(1000000);
                         const char *home_why = nullptr;
-                        /* v0.7.17: 0.5 s with a web applet's menu over the game */
-                        const bool web_fast = age_ms >= 500 && WebMenuUp();
+                        /* v0.7.17: 0.5 s with a web applet's menu over the game.
+                         * Not while am says the game is in front: Super Mario
+                         * 64 (3D All-Stars) stands still ~0.55 s between two
+                         * areas with OfflineWeb open as always, and each door
+                         * cost ~6 s of black picture */
+                        const bool web_fast = age_ms >= 500 && !GameIsInFront(g_live_pid.load(std::memory_order_relaxed)) && WebMenuUp();
                         if (web_fast || HomeDetachShouldFire(age_ms, g_home_detach_ms, g_home_fallback_ms, std::addressof(home_why))) {
                             why = "HOME / game stopped presenting";
                             if (web_fast && home_why == nullptr) { home_why = "web menu over game"; }
@@ -9052,6 +9336,8 @@ namespace ams::mitm::applet {
                     s.idle_work = { [](void *p) -> bool { return (*static_cast<decltype(hook) *>(p))(); }, std::addressof(hook) };
                 }
                 s.ip_hold = live && ShotRequestPending();   /* a screenshot needs the copy */
+                stream_prio(live && s.ip_ready && !s.ip_hold);
+                s.early_ok = live && !uvc && s.ip_ready && !s.ip_hold;
                 const bool got = s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg), std::addressof(dropped));
                 if (got && early) { s.idle_work.Poll(); }   /* NVENC done during the copy: send before the VIC */
                 s.idle_work = {};
@@ -9063,11 +9349,36 @@ namespace ams::mitm::applet {
                 const u64 t1 = armTicksToNs(armGetSystemTick());
                 /* pipelined, frame i goes to the picture frame i-1 is NOT being encoded from */
                 const u32 k = pipe ? (i & 1) : 0;
-                if (!s.Vic("ns:vic", curs[k])) { why = "VIC did not complete"; end = StreamEnd::Failed; break; }
+                {
+                    const bool ev = s.early_taken && s.ip_slot >= 0;
+                    const s32 ev_slot = s.ip_slot;
+                    VicEarly ve = { s.early_fn, { s.early_fence[0], s.early_fence[1], s.early_fence[2], s.early_fence[3] }, false };
+                    EncodeIdleWork vic_idle = {};
+                    if (early && fl.active) { vic_idle = { [](void *p) -> bool { return (*static_cast<decltype(hook) *>(p))(); }, std::addressof(hook) }; }
+                    if (ev) { g_vic_early = std::addressof(ve); ++s.early_jobs; }
+                    else if (s.early_taken) { s.early_taken = false; s.WaitPresentFence(s.early_fn, s.early_fence); }   /* not in place after all */
+                    g_vic_wait_idle = std::addressof(vic_idle);
+                    bool vic_ok = s.Vic("ns:vic", curs[k]);
+                    g_vic_early = nullptr;
+                    if (vic_ok && ev && !ve.proven) {
+                        /* it may have read a picture the GPU was still drawing: again, once it is whole */
+                        s.EarlyFailed();
+                        s.WaitPresentFence(ve.fence_n, ve.fence);
+                        s.ip_slot = s.ip_ready ? ev_slot : -1;
+                        vic_ok = s.Vic("ns:vic", curs[k]);
+                    } else if (ev) {
+                        s.early_bad_run = 0;
+                    }
+                    g_vic_wait_idle = nullptr;
+                    s.early_taken = false;
+                    if (!vic_ok) { why = "VIC did not complete"; end = StreamEnd::Failed; break; }
+                    if (hook_stop) { break; }
+                    s.vic_was_slow = !ev && armTicksToNs(armGetSystemTick()) - t1 > UINT64_C(8000000);
+                }
                 last_vic = i;
                 /* M99: a screenshot from the frame just read (the stream
                  * pauses while the PNG is written, ~0.5 s) */
-                if (live && TakeShotRequest()) { static_cast<void>(ShotFromSession(s)); }
+                if (live && TakeShotRequest()) { stream_prio(false); static_cast<void>(ShotFromSession(s)); }
                 const u64 t2 = armTicksToNs(armGetSystemTick());
 
                 /* collect frame i-1 before touching the setups or the bitstream */
@@ -9172,6 +9483,18 @@ namespace ams::mitm::applet {
                 if (NvfSubmit(s.x, fl.pic, j, std::addressof(fl.fence), std::addressof(fl.t_submit)) != 0) {
                     fl.active = false; why = "NVENC submit rejected"; end = StreamEnd::Failed; break;
                 }
+                if (audio_early) {
+                    const u64 te = armTicksToNs(armGetSystemTick());
+                    if (pending) {
+                        size_t got_prev = 0;
+                        pending = false;
+                        if (!UsbWaitAsync(urb, std::addressof(got_prev))) { why = "USB transfer did not complete (viewer gone?)"; end = StreamEnd::ViewerGone; break; }
+                        ++sent;
+                        w_u_wait += armTicksToNs(armGetSystemTick()) - te;
+                    }
+                    if (!send_audio()) { break; }
+                    if (armTicksToNs(armGetSystemTick()) - te > UINT64_C(500000000)) { need_idr = true; ++viewer_gaps; }   /* M86b, as in collect */
+                }
                 if (!pipe && collect(fl)) { break; }
                 const u64 t3s = armTicksToNs(armGetSystemTick());
                 lp_cap += t1 - t0; lp_vic += t2 - t1; lp_col += t2c - t2; lp_sub += t3s - t2c; ++lp_n;
@@ -9236,6 +9559,10 @@ namespace ams::mitm::applet {
                                 static_cast<unsigned long long>(w_vic / wd / 1000), static_cast<unsigned long long>(w_enc / wd / 1000),
                                 static_cast<unsigned long long>(fw ? (s.fence_wait_sum - w_fence0) / fw / 1000 : 0),
                                 s.pick_ready - w_ready0, s.pick_waited - w_waited0, dropped - w_drop0);
+                        if (s.early_jobs != 0) {
+                            LogLine("   nvstream early VIC (session so far): %u job(s) handed in before the game's GPU was done, %u redone, %u present(s) skipped to get ahead",
+                                    s.early_jobs, s.early_redone, s.early_skips);
+                        }
 #if SFT_FILTER_AB_PROBE
                         if (g_enlarged_window.exchange(false, std::memory_order_relaxed)) {
                             const bool two = g_enlarge_2tap.load(std::memory_order_relaxed);
@@ -9250,7 +9577,7 @@ namespace ams::mitm::applet {
                     u32 hz = 0;
                     if (!ClockRateOf(PcvModule_NVENC, std::addressof(hz)) || hz < 400000000u) {
                         ++clock_fixes;
-                        static_cast<void>(s.EnsureClock("nvstream", std::addressof(hz)));
+                        static_cast<void>(s.EnsureClock("nvstream", std::addressof(hz), false));   /* a frame may be encoding */
                     }
                     const u64 now = armTicksToNs(armGetSystemTick());
                     const u32 qn = g_queue_count.load(std::memory_order_relaxed);

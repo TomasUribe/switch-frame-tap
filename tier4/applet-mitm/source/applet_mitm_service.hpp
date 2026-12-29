@@ -151,6 +151,10 @@ namespace ams::mitm::applet {
      * and aborts if it fails), and pm can be waiting on sm while it launches a
      * program - a deadlock that would freeze the console. */
     extern std::atomic<u64> g_app_pid;
+    extern std::atomic<u64> g_app_shown_pid;      /* the last application that presented a frame */
+    /* the app ReverseNX-RT holds in docked mode right now (0 = none, or not known) */
+    extern std::atomic<u64> g_docked_mode_pid;
+    extern std::atomic<u64> g_front_applet_pid;   /* the system applet in front (controller screen, keyboard...), 0 = none */
 
     inline bool IsRunningApplication(os::ProcessId pid) {
         const u64 ap = g_app_pid.load(std::memory_order_relaxed);

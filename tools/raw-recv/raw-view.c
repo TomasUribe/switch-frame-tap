@@ -153,6 +153,9 @@ static const char *g_shot = NULL;    /* --shot: save the last frame drawn (overl
 static int g_open_settings = 0;      /* --settings / --padmenu: the drawer open at start, on page 1 / 2 (tests) */
 static const char *g_mp4 = NULL;     /* --mp4 FILE: record into FILE from the start (tests) */
 static const char *g_rec_dir = NULL; /* --rec-dir DIR: where R saves (default Videos/Switch Frame Tap) */
+/* Settings -> Debug mode: the console's log arrives live, in console.log
+ * (report.h); --console-log FILE turns it on for one run */
+static int g_debug_mode = 0, g_debug_cli = 0;
 static char g_viewer_log_path[1200] = "";   /* v0.7.24: viewer.log, for Report a problem (report.h) */
 static int g_win_w = 0, g_win_h = 0;  /* --window WxH: keep the window this size (tests) */
 /* Remembered window box (viewer.ini). Applied at create; kept across stream start. */
@@ -666,6 +669,7 @@ static const char *ip_edit_for_menu(void);   /* NULL unless an address is being 
 #include "menu.h"              /* v0.5: the main screen while there is no picture */
 #include "hud.h"               /* v0.7.2: the stats overlay (O / F3) */
 #include "picture.h"           /* v0.7.12: brightness, contrast... (P) */
+#include "pacing.h"            /* Smooth pacing: when to show each frame */
 #include "zerocopy.h"          /* VAAPI frames drawn without a copy (Linux, EGL) */
 #include "update.h"            /* v0.7.14: the viewer updates itself from GitHub's releases */
 #include "winusb.h"            /* v0.7.24: the Windows viewer installs the Switch's USB driver */
@@ -807,6 +811,7 @@ static void prefs_load(void)
         if (sscanf(line, "stats_overlay=%d", &hm) == 1 && hm >= 0 && hm < HUD_MODES) g_hud = hm;
         if (sscanf(line, "vsync=%d", &hm) == 1) g_vsync = hm != 0;
         if (sscanf(line, "smooth_pacing=%d", &hm) == 1) g_pacing = hm != 0;
+        if (sscanf(line, "debug_mode=%d", &hm) == 1) g_debug_mode = hm != 0;
         if (sscanf(line, "volume=%d", &hm) == 1 && hm >= 0 && hm <= 100) SDL_AtomicSet(&g_volume, hm);
         if (sscanf(line, "upscaler=%127s", v) == 1) up_set_by_key(v);
         if (sscanf(line, "fsr_sharpness=%d", &hm) == 1 && hm >= 0 && hm <= 100) g_fsr_sharpness = hm;
@@ -937,6 +942,7 @@ static void prefs_save(void)
     fprintf(f, "volume=%d\n", SDL_AtomicGet(&g_volume));
     fprintf(f, "fsr_sharpness=%d\n", g_fsr_sharpness);
     fprintf(f, "smooth_pacing=%d\n", g_pacing);
+    fprintf(f, "debug_mode=%d\n", g_debug_mode);
     fprintf(f, "render_scale=%d\n", g_up_scale);
     fprintf(f, "one_file_recording=%d\n", g_rec_one_file);
     pad_prefs_save(f);
@@ -1532,12 +1538,14 @@ static void key_send_pending(void)
      * size the recording started at (it scales the picture), so the MP4 stays
      * one file; "SFTU" lets it follow the game again (#44). */
     /* v0.7.19: "SFTL" only with "One file per recording" on (Settings) */
-    static const unsigned char msg_crop[12] = { 'S', 'F', 'T', 'K', 'S', 'F', 'T', 'C', 'S', 'F', 'T', 'U' };
-    static const unsigned char msg_nocrop[12] = { 'S', 'F', 'T', 'K', 'S', 'F', 'T', 'D', 'S', 'F', 'T', 'L' };
-    static const unsigned char msg_nocrop_free[12] = { 'S', 'F', 'T', 'K', 'S', 'F', 'T', 'D', 'S', 'F', 'T', 'U' };
+    /* + "SFTV" with Debug mode on - the console's log lines as they are written (console.log, report.h) */
+    static const unsigned char msg_crop[16] = { 'S', 'F', 'T', 'K', 'S', 'F', 'T', 'C', 'S', 'F', 'T', 'U', 'S', 'F', 'T', 'V' };
+    static const unsigned char msg_nocrop[16] = { 'S', 'F', 'T', 'K', 'S', 'F', 'T', 'D', 'S', 'F', 'T', 'L', 'S', 'F', 'T', 'V' };
+    static const unsigned char msg_nocrop_free[16] = { 'S', 'F', 'T', 'K', 'S', 'F', 'T', 'D', 'S', 'F', 'T', 'U', 'S', 'F', 'T', 'V' };
     const unsigned char *msg = rec_active() ? (g_rec_one_file ? msg_nocrop : msg_nocrop_free) : msg_crop;
+    const int msg_len = g_debug_mode || g_debug_cli ? 16 : 12;
     SDL_LockMutex(g_tx_m);
-    if (g_sock != SOCK_BAD) { send(g_sock, (const char *)msg, sizeof(msg_crop), 0); }
+    if (g_sock != SOCK_BAD) { send(g_sock, (const char *)msg, msg_len, 0); }
     else if (g_usb) {
         /* v0.7.18: the console takes a request only while a buffer of its own
          * waits for it - between two, the 20 ms run out and the request was
@@ -1545,7 +1553,7 @@ static void key_send_pending(void)
          * tries 150 ms apart. */
         static int tries = 0;
         int n = 0;
-        const int rc = libusb_bulk_transfer(g_usb, SFT_EP_OUT, (unsigned char *)msg, sizeof(msg_crop), &n, 20);
+        const int rc = libusb_bulk_transfer(g_usb, SFT_EP_OUT, (unsigned char *)msg, msg_len, &n, 20);
         if (rc == LIBUSB_ERROR_TIMEOUT && n == 0 && ++tries < 14) { SDL_AtomicSet(&g_want_key, 1); s_retry_at = SDL_GetTicks64() + 150; }
         else { tries = 0; s_retry_at = 0; }
     }
@@ -1604,6 +1612,7 @@ static int reader_main(void *arg)
             static uint8_t abuf[64 * 1024];
             if (hdr.length > sizeof(abuf)) { static uint8_t sink[4096]; for (uint32_t k = 0; k < hdr.length; k += sizeof(sink)) read_exact(sink, (hdr.length - k) < sizeof(sink) ? (hdr.length - k) : sizeof(sink), 5000); continue; }
             if (read_exact(abuf, hdr.length, 5000) != (int)hdr.length) continue;
+            if (hdr.flags & SFT_FLAG_LIVELOG) { console_log_packet(abuf, hdr.length); continue; }
             if (hdr.flags & SFT_FLAG_REPORT) { report_packet(abuf, hdr.length, hdr.height == 1); continue; }   /* v0.7.24 */
             if (hdr.flags & SFT_FLAG_STATUS) { status_packet(abuf, hdr.length); continue; }
             audio_packet(abuf, hdr.length, hdr.width, hdr.height);
@@ -2357,6 +2366,18 @@ static void act_pacing(int on)
     fprintf(stderr, "\nsmooth pacing %s\n", g_pacing ? "on" : "off");
 }
 
+/* the console's log, live (report.h). Off: its lines are no longer written; the
+ * console stops sending them when the connection starts anew */
+static void act_debug(int on)
+{
+    g_debug_mode = on;
+    if (!on) g_debug_cli = 0;
+    prefs_save();
+    if (on) key_request();     /* the request goes along with this message */
+    hud_toast(on ? "Debug mode on: the Switch's log is saved live" : "Debug mode off");
+    fprintf(stderr, "\ndebug mode %s\n", on ? "on" : "off");
+}
+
 static void act_rec_one_file(int on)
 {
     g_rec_one_file = on != 0;
@@ -2545,11 +2566,7 @@ static void view_clamp_pan_ren(SDL_Renderer *ren)
     int ow = 0, oh = 0, tw = 1280, th = 720;
     SDL_GetRendererOutputSize(ren, &ow, &oh);
     if (g_paint_tex) {
-        if (g_paint_crop.w > 0 && g_paint_crop.h > 0) {
-            tw = g_paint_crop.w; th = g_paint_crop.h;
-        } else {
-            SDL_QueryTexture(g_paint_tex, NULL, NULL, &tw, &th);
-        }
+        SDL_QueryTexture(g_paint_tex, NULL, NULL, &tw, &th);   /* a crop fills the whole picture (view_video_copy) */
     }
     view_clamp_pan(ow, oh, tw, th);
 }
@@ -2580,8 +2597,10 @@ static void view_video_copy(SDL_Renderer *ren, SDL_Texture *tex, const SDL_Rect 
     if (!ren || !tex) return;
     int ow = 0, oh = 0, tw = 0, th = 0;
     SDL_GetRendererOutputSize(ren, &ow, &oh);
-    if (crop && crop->w > 0 && crop->h > 0) { tw = crop->w; th = crop->h; }
-    else SDL_QueryTexture(tex, NULL, NULL, &tw, &th);
+    /* the whole picture's shape, not the crop's: the Switch stretches the part
+     * a game drew over the screen - 1488x1056 of 1920x1080 (Super Mario Galaxy)
+     * stood between black bars, another size every frame */
+    SDL_QueryTexture(tex, NULL, NULL, &tw, &th);
     if (ow < 1 || oh < 1 || tw < 1 || th < 1) return;
 
     const int rot = g_orient;
@@ -2975,17 +2994,36 @@ static void app_events(SDL_Window *win, SDL_Renderer *ren, SDL_Texture *tex)
     report_tick();
 }
 
+/* What else a Switch can be on the bus: it is one USB device at a time, and the
+ * program that took the port last is the one the PC sees. Not in the list:
+ * 057e:2000, the console's own for some seconds at every boot. */
+typedef struct { uint16_t vid, pid; const char *name, *fix; } usb_other_t;
+static const usb_other_t g_usb_others[] = {
+    { 0x18d1, 0x4ee0, "SysDVR", "Remove it from the SD card and reboot, or use Network." },
+    { 0x057e, 0x201d, "USB file transfer (MTP)", "Turn MTP off on the Switch (Sphaira, DBI, ...), or use Network." },
+    { 0x057e, 0x3000, "a homebrew app's USB link", "Close that app on the Switch, or use Network." },
+};
+#define USB_OTHERS ((int)(sizeof(g_usb_others) / sizeof(g_usb_others[0])))
+static const usb_other_t *usb_other(const struct libusb_device_descriptor *dd)
+{
+    for (int k = 0; k < USB_OTHERS; k++)
+        if (dd->idVendor == g_usb_others[k].vid && dd->idProduct == g_usb_others[k].pid) return &g_usb_others[k];
+    return NULL;
+}
+
 /* v0.7.27 (#162, the mouse froze while the viewer waited on USB): on Windows
  * every libusb scan opens the hubs and asks EVERY device for its descriptors
  * again (init_device -> cache_config_descriptors; nothing is kept once the
  * list is freed), and the waiting loop did up to three scans each 250 ms.
  * Windows' own device list says whether there is something to open without
- * talking to any device. Bit 0: the Switch, bit 1: SysDVR's gadget; -1: could
+ * talking to any device. Bit 0: the Switch, bit 1 on: g_usb_others; -1: could
  * not tell (scan as before). Elsewhere libusb keeps its list by itself. */
 static int usb_present(void)
 {
 #ifdef _WIN32
-    static const wchar_t *const want[2] = { L"USB\\VID_1209&PID_5F1E\\", L"USB\\VID_18D1&PID_4EE0\\" };
+    wchar_t want[1 + USB_OTHERS][32];
+    for (int k = 0; k <= USB_OTHERS; k++)
+        _snwprintf(want[k], 32, L"USB\\VID_%04X&PID_%04X\\", k ? g_usb_others[k - 1].vid : SFT_VID, k ? g_usb_others[k - 1].pid : SFT_PID);
     HDEVINFO set = SetupDiGetClassDevsW(NULL, L"USB", NULL, DIGCF_ALLCLASSES | DIGCF_PRESENT);
     if (set == INVALID_HANDLE_VALUE) return -1;
     int bits = 0;
@@ -2994,7 +3032,7 @@ static int usb_present(void)
         if (!SetupDiEnumDeviceInfo(set, i, &d)) break;
         wchar_t id[512];
         if (!SetupDiGetDeviceInstanceIdW(set, &d, id, sizeof(id) / sizeof(id[0]), NULL)) continue;
-        for (int k = 0; k < 2; k++)
+        for (int k = 0; k <= USB_OTHERS; k++)
             if (!_wcsnicmp(id, want[k], wcslen(want[k]))) bits |= 1 << k;
     }
     SetupDiDestroyDeviceInfoList(set);
@@ -3025,30 +3063,20 @@ static int switch_on_bus(libusb_context *ctx, int *open_err)
     return found;
 }
 
-/* v0.7.14: the console can present another USB gadget first. SysDVR is the
- * common one (18d1:4ee0): its module owns usb:ds, so the viewer waits forever
- * for a 1209:5f1e that will never appear. Say which program is in the way. */
-static int conflict_on_bus(libusb_context *ctx, char *out, size_t cap)
+/* v0.7.14: the console can present another USB gadget first - the viewer would
+ * wait forever for a 1209:5f1e that does not appear. Say which program is in
+ * the way, and what to do about it. */
+static const usb_other_t *conflict_on_bus(libusb_context *ctx)
 {
     libusb_device **list = NULL;
     const ssize_t n = libusb_get_device_list(ctx, &list);
-    int found = 0;
-    out[0] = 0;
-    for (ssize_t i = 0; i < n && !found; i++) {
+    const usb_other_t *o = NULL;
+    for (ssize_t i = 0; i < n && !o; i++) {
         struct libusb_device_descriptor dd;
-        if (libusb_get_device_descriptor(list[i], &dd) != 0) continue;
-        if (dd.idVendor != 0x18d1 || dd.idProduct != 0x4ee0) continue;
-        char product[96] = "";
-        libusb_device_handle *h = NULL;
-        if (libusb_open(list[i], &h) == 0) {
-            if (dd.iProduct) libusb_get_string_descriptor_ascii(h, dd.iProduct, (unsigned char *)product, sizeof(product));
-            libusb_close(h);
-        }
-        snprintf(out, cap, "%s", product[0] ? product : "SysDVR (18d1:4ee0)");
-        found = 1;
+        if (libusb_get_device_descriptor(list[i], &dd) == 0) o = usb_other(&dd);
     }
     if (list) libusb_free_device_list(list, 1);
-    return found;
+    return o;
 }
 
 static void app_title_cannot_open(SDL_Window *win, int err)
@@ -3150,19 +3178,20 @@ static int app_wait_device(libusb_context *ctx, SDL_Window *win, SDL_Renderer *r
             said = 1;
         } else {
             int err = 0;
-            char other[96];
+            const usb_other_t *other = NULL;
             if (here != 0 && switch_on_bus(ctx, &err)) {
                 if (said != 1) fprintf(stderr, "usb: the Switch is present but cannot be opened (%s)\n", libusb_error_name(err));
                 app_title_cannot_open(win, err);
                 said = 1;
-            } else if (here != 0 && conflict_on_bus(ctx, other, sizeof(other))) {
-                snprintf(g_menu_other, sizeof(g_menu_other), "%s", other);
-                if (said != 2) {
-                    fprintf(stderr, "usb: the Switch is presenting %s, not Switch Frame Tap - remove/disable that program and reboot\n", other);
+            } else if (here != 0 && (other = conflict_on_bus(ctx)) != NULL) {
+                if (said != 2 || strcmp(g_menu_other, other->name)) {
+                    fprintf(stderr, "usb: the Switch is presenting %s, not Switch Frame Tap. %s\n", other->name, other->fix);
                     char t[220];
-                    snprintf(t, sizeof(t), "Switch Frame Tap - the Switch is presenting %s, not Switch Frame Tap", other);
+                    snprintf(t, sizeof(t), "Switch Frame Tap - the Switch is presenting %s, not Switch Frame Tap", other->name);
                     SDL_SetWindowTitle(win, t);
                 }
+                g_menu_other = other->name;
+                g_menu_other_fix = other->fix;
                 g_menu_state = MENU_WRONG_DEVICE;
                 said = 2;
             } else if (said) {
@@ -3197,6 +3226,8 @@ static SDL_mutex *g_fm = NULL;
 static SDL_cond *g_f_put = NULL;
 static volatile int g_dec_stop = 0;
 static Uint64 g_t_rx[256];           /* header arrival per frame number */
+static Uint64 g_t_ready[256];        /* decoded, per frame number (Smooth pacing) */
+static int g_title_test = 0;         /* --title-test: the window title every second only in every other 10 s */
 static double g_age_ms[256];         /* the console's own age of that frame */
 static uint32_t g_crop_wh[256];      /* v0.7.16: its dynamic-resolution crop (w << 16 | h), 0: all of it */
 static uint8_t g_crop_mid[256];      /* v0.7.16: that crop sits in the middle */
@@ -3208,9 +3239,13 @@ static uint8_t g_crop_mid[256];      /* v0.7.16: that crop sits in the middle */
 static int frame_crop(const AVFrame *f, uint32_t W, uint32_t H)
 {
     const uint32_t c = g_crop_wh[f->pts & 255];
-    const int cw = (int)(c >> 16) & ~1, ch = (int)(c & 0xFFFF) & ~1;
+    int cw = (int)(c >> 16) & ~1, ch = (int)(c & 0xFFFF) & ~1;
     const int ok = c != 0 && cw >= 64 && ch >= 64 && cw <= (int)W && ch <= (int)H && (cw < (int)W || ch < (int)H);
     const int mid = ok && g_crop_mid[f->pts & 255];   /* Kingdom Hearts: the middle */
+    /* the scaling mixes in the pixels next to the part (and colour comes in
+     * 2x2): keep off that edge, the old picture showed as a line there */
+    if (ok && cw < (int)W) cw -= mid ? 4 : 2;
+    if (ok && ch < (int)H) ch -= mid ? 4 : 2;
     const int cx = mid ? (((int)W - cw) / 2) & ~1 : 0, cy = mid ? (((int)H - ch) / 2) & ~1 : 0;
     g_up_crop_w = ok ? cw : 0; g_up_crop_h = ok ? ch : 0;
     g_up_crop_x = cx; g_up_crop_y = cy;
@@ -3307,6 +3342,7 @@ static int decoder_main(void *arg)
         if (got < 0) { s_undecoded++; continue; }
         if (got == 0) continue;
         s_decoded++;
+        g_t_ready[hdr.kind & 255] = SDL_GetPerformanceCounter();
         SDL_LockMutex(g_fm);
         if (g_fn == FQ) {                      /* the display is far behind: make room */
             av_frame_unref(g_fq[g_fh]);
@@ -3400,7 +3436,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
     int tex_nv12 = 0;
     const Uint64 freq = SDL_GetPerformanceFrequency();
     const Uint64 t_start = SDL_GetPerformanceCounter();
-    Uint64 t_prev_show = 0, t_win = t_start, t_menu = 0;
+    Uint64 t_prev_show = 0, t_win = t_start, t_menu = 0, t_stale = 0;
     long shown = 0, skipped = 0, stale = 0;
     double lat_sum = 0, lat_max = 0, age_sum = 0, age_max = 0; long lat_n = 0, age_n = 0;
     /* this second's window */
@@ -3449,15 +3485,22 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
                  * or in the background, the stream turned off): the menu
                  * instead of a frozen frame */
                 const Uint64 nowm = SDL_GetPerformanceCounter();
+                /* a game that starts or loads: the console still sends its last
+                 * picture, or says that it waits for the game - it is there, and
+                 * the picture stays up to 45 s (a start takes 10-15 s) */
+                char sh[64], sd[128]; uint32_t sr = 0;
+                const int waits = (t_stale && (double)(nowm - t_stale) / (double)freq < 1.5) ||
+                                  (status_for_menu(sh, sizeof sh, sd, sizeof sd, &sr) && (sr == 2 || sr == 10));
+                const double hold_s = waits ? 45.0 : 8.0;
                 /* v0.7.16: 8 s, not 1.5 - a loading screen draws nothing for
                  * a while too (Duke Nukem: ~5 s, Doom 3), and the TV keeps
                  * the last picture meanwhile; the menu only for a longer gap
                  * (the HOME menu itself streams at once with home_menu on) */
-                if (!g_menu && (!t_prev_show || (double)(nowm - t_prev_show) / (double)freq > 8.0)) {
+                if (!g_menu && (!t_prev_show || (double)(nowm - t_prev_show) / (double)freq > hold_s)) {
                     g_menu = 1;
                     vsync_apply(ren);
                     g_menu_state = t_prev_show ? MENU_PAUSED : MENU_CONNECTED;
-                    if (t_prev_show) fprintf(stderr, "\nno new picture for 8 s - showing the menu\n");
+                    if (t_prev_show) fprintf(stderr, "\nno new picture for %.0f s - showing the menu\n", hold_s);
                 }
                 if (g_menu && (double)(nowm - t_menu) / (double)freq > 0.2) { menu_draw(ren); t_menu = nowm; }
             }
@@ -3479,24 +3522,16 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
          * copy, the encoder, USB), so at 30 fps on a 60 Hz screen some frames
          * stayed 1 refresh, others 3. With "Smooth pacing" each frame is
          * shown at its present time on the console (arrival - the console's
-         * age of it) plus a delay most frames make (the 95th percentile of
-         * the last ~2 s) - the game's own rhythm, a little later. */
+         * age of it), put on the Switch's refresh grid, plus a delay most
+         * frames make - the game's own rhythm, a little later (pacing.h) */
         if (g_pacing && g_age_ms[show->pts & 255] >= 0) {
-            static double lat[128];
-            static int lat_n = 0, lat_i = 0;
+            static pacer_t pace;
             const int k = (int)(show->pts & 255);
-            const double now_s = (double)SDL_GetPerformanceCounter() / (double)freq;
-            const double pres = (double)g_t_rx[k] / (double)freq - g_age_ms[k] / 1000.0;
-            const double l = now_s - pres;
-            if (l > 0.0 && l < 0.5) {
-                lat[lat_i] = l; lat_i = (lat_i + 1) % 128; if (lat_n < 128) lat_n++;
-                double sorted[128];
-                memcpy(sorted, lat, sizeof(double) * (size_t)lat_n);
-                for (int i = 1; i < lat_n; i++) { const double v = sorted[i]; int j = i - 1; while (j >= 0 && sorted[j] > v) { sorted[j + 1] = sorted[j]; j--; } sorted[j + 1] = v; }
-                const double d = sorted[(lat_n * 95) / 100 < lat_n ? (lat_n * 95) / 100 : lat_n - 1];
-                const double wait = pres + d - now_s;
-                if (wait > 0.001 && wait < 0.1) SDL_Delay((Uint32)(wait * 1000.0));
-            }
+            const double f = (double)freq, pres = (double)g_t_rx[k] / f - g_age_ms[k] / 1000.0;
+            const double at = pace_next(&pace, pres, (double)g_t_ready[k] / f);
+            const double wait = at - (double)SDL_GetPerformanceCounter() / f;
+            if (wait > 0.002) SDL_Delay((Uint32)(wait * 1000.0) - 1);
+            while ((double)SDL_GetPerformanceCounter() / f < at) { }   /* the last 1-2 ms exactly */
         }
         /* v0.5: while the game is not on screen (HOME menu, suspended) the
          * console keeps re-sending its last frame, ageing: frames older than
@@ -3506,6 +3541,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
         if (g_age_ms[show->pts & 255] > 800.0) {
             av_frame_unref(show);
             stale++;
+            t_stale = SDL_GetPerformanceCounter();
             goto no_picture;
         }
         {
@@ -3618,14 +3654,16 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
                 rec_status(rs, sizeof(rs));
                 snprintf(title, sizeof(title), "Switch Frame Tap  %ux%u  %.1f fps  %.0f Mbps  pc %.1f ms  console %.1f ms%s",
                          W, H, w_shown / secs, mbps, w_lat_n ? w_lat / w_lat_n : 0.0, w_age_n ? w_age / w_age_n : 0.0, rs);
-                if (W) SDL_SetWindowTitle(win, title);
+                const int title_on = !g_title_test || ((long)((double)(now - t_start) / (double)freq) / 10) % 2 == 0;
+                if (W && title_on) SDL_SetWindowTitle(win, title);
                 const double a_kbs = (g_a_bytes - w_a_bytes0) / 1024.0 / secs;
                 const double a_q = g_adev ? SDL_GetQueuedAudioSize(g_adev) / 192.0 : 0.0;
-                fprintf(stderr, "[%7.1f s] decoded %.1f fps, shown %.1f fps, skipped %ld, %.0f Mbps | pc %.1f ms, console %.1f ms | decode %.2f ms (max %.1f), draw+vsync %.1f ms, worst gap %.1f ms, usb queue max %d | audio %.0f KB/s, %.0f ms queued, %ld underruns, %ld resyncs%s\n",
+                fprintf(stderr, "[%7.1f s] decoded %.1f fps, shown %.1f fps, skipped %ld, %.0f Mbps | pc %.1f ms, console %.1f ms | decode %.2f ms (max %.1f), draw+vsync %.1f ms, worst gap %.1f ms, usb queue max %d | audio %.0f KB/s, %.0f ms queued, %ld underruns, %ld resyncs%s%s\n",
                         (double)(now - t_start) / (double)freq, dec / secs, w_shown / secs, w_skipped, mbps,
                         w_lat_n ? w_lat / w_lat_n : 0.0, w_age_n ? w_age / w_age_n : 0.0,
                         dms, s_dec_max, w_shown ? w_draw / w_shown : 0.0, w_gap, w_qmax_seen,
-                        a_kbs, a_q, (long)g_a_underruns, (long)g_a_resyncs, g_mute ? " (muted)" : "");
+                        a_kbs, a_q, (long)g_a_underruns, (long)g_a_resyncs, g_mute ? " (muted)" : "",
+                        !g_title_test ? "" : title_on ? " | title on" : " | title off");
                 {
                     hud_sec hs = { 0 };
                     hs.fps = w_shown / secs; hs.dec_fps = dec / secs; hs.mbps = mbps;
@@ -3786,12 +3824,8 @@ static int run_check(const char *net_host)
         for (ssize_t i = 0; i < n; i++) {
             struct libusb_device_descriptor dd;
             if (libusb_get_device_descriptor(list[i], &dd) != 0) continue;
-            if (dd.idVendor == 0x18d1 && dd.idProduct == 0x4ee0) {
-                char product[96];
-                check_usb_product(list[i], product, sizeof(product));
-                printf("usb: CONFLICT - %s (18d1:4ee0) is presenting the USB gadget\n", product[0] ? product : "SysDVR");
-                wrong++;
-            }
+            const usb_other_t *o = usb_other(&dd);
+            if (o) { printf("usb: CONFLICT - the Switch is presenting %s (%04x:%04x). %s\n", o->name, o->vid, o->pid, o->fix); wrong++; }
         }
         if (!sft && !wrong) printf("usb: no Switch Frame Tap device (is the console on USB mode and the cable in?)\n");
         if (list) libusb_free_device_list(list, 1);
@@ -3887,6 +3921,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--padmenu")) g_open_settings = 2;    /* tests: ...on the Controller page */
         else if (!strncmp(argv[i], "--padtab=", 9)) g_pad_tab = atoi(argv[i] + 9) % 3;
         else if (!strcmp(argv[i], "--ptr")) g_test_ptr = 1;
+        else if (!strcmp(argv[i], "--title-test")) g_title_test = 1;
+        else if (!strcmp(argv[i], "--console-log") && i + 1 < argc) { snprintf(g_console_log_path, sizeof(g_console_log_path), "%s", argv[++i]); g_debug_cli = 1; }
         else if (!strcmp(argv[i], "--report")) g_report_cli = g_report_test = 1;          /* tests: Report a problem, once connected */
         else if (!strncmp(argv[i], "--padscroll=", 12)) g_test_scroll = (float)atoi(argv[i] + 12);   /* tests: the page scrolled */
         else if (!strcmp(argv[i], "--update")) { prefs_load(); return upd_cli(argv, 1); }

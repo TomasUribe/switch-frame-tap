@@ -6,7 +6,8 @@
  * switches:
  *
  *   clkrst (8.0.0+)     0  OpenSession {u32 module, u32 unk} -> IClkrstSession
- *   IClkrstSession      8  GetClockRate -> u32 hz
+ *   IClkrstSession      7  SetClockRate {u32 hz}
+ *                       8  GetClockRate -> u32 hz
  *
  *   mm:u (2.0.0+)       4  InitializeWithId {u32 module, u32 unk, u32 autoclear} -> u32 id
  *                       5  FinalizeWithId   {u32 id}
@@ -216,6 +217,21 @@ namespace ams::mitm::applet {
         return R_SUCCEEDED(rc);
     }
 
+    u32 ClockRateSet(u32 pcv_module, u32 hz) {
+        Service clk = {}, sess = {};
+        SmUse sm_clk;
+        ::Result rc = smGetService(std::addressof(clk), "clkrst");
+        if (R_FAILED(rc)) { return rc; }
+        const struct { u32 module; u32 unk; } in = { pcv_module, 3 };
+        rc = serviceDispatchIn(std::addressof(clk), 0, in, .out_num_objects = 1, .out_objects = std::addressof(sess));
+        if (R_SUCCEEDED(rc)) {
+            rc = serviceDispatchIn(std::addressof(sess), 7, hz);   /* SetClockRate */
+            serviceClose(std::addressof(sess));
+        }
+        serviceClose(std::addressof(clk));
+        return rc;
+    }
+
     void ClockSurvey(const char *label) {
         Service clk = {};
         SmUse sm_clk_212;   /* v0.7.10: sm only while needed */
@@ -275,7 +291,7 @@ namespace ams::mitm::applet {
         return any;
     }
 
-    u32 ClockEnsure(u32 pcv_module, const char *who) {
+    u32 ClockEnsure(u32 pcv_module, const char *who, bool engine_idle) {
         const char *name = EngineName(pcv_module);
         if (!ClocksHoldForEngines(who)) {
             LogLine("   clk-ensure(%s): no mm:u request could be made", who);
@@ -283,12 +299,20 @@ namespace ams::mitm::applet {
         }
         static const char *const Step[3] = { "re-set max", "set 0, then max", "fresh request" };
         constexpr u32 Attempts = 6;
+        constexpr u32 NvencFullHz = 900000000u;   /* it runs at 979.2 MHz, or at 460.8 */
         for (u32 attempt = 0; attempt < Attempts; ++attempt) {
             const u32 step = attempt < 3 ? attempt : 2;
             ::Result rc_last = 0;
             u32 touched = 0;
             {
                 std::scoped_lock lk(g_clk_lock);
+                /* all of them to 0 before any goes back to the maximum: 5 and 6
+                 * move the same clock, so one left at the maximum hides the change */
+                if (step == 1) {
+                    for (size_t i = 0; i < NumMm; ++i) {
+                        if (MmDrives(i, pcv_module) && g_req_ok[i]) { static_cast<void>(MmSetAndWait(g_req_id[i], 0, -1)); }
+                    }
+                }
                 for (size_t i = 0; i < NumMm; ++i) {
                     if (!MmDrives(i, pcv_module)) { continue; }
                     if (step == 2 || !g_req_ok[i]) {
@@ -298,8 +322,6 @@ namespace ams::mitm::applet {
                         if (R_FAILED(rc_last)) { continue; }
                         g_req_id[i] = id;
                         g_req_ok[i] = true;
-                    } else if (step == 1) {
-                        static_cast<void>(MmSetAndWait(g_req_id[i], 0, -1));
                     }
                     rc_last = MmSetAndWait(g_req_id[i], MaxRequestHz, -1);
                     ++touched;
@@ -309,7 +331,11 @@ namespace ams::mitm::applet {
             const bool readable = ClockRateOf(pcv_module, std::addressof(hz));
             LogLine("   clk-ensure(%s) #%u %-15s: %u request(s), SetAndWait rc=0x%x -> clkrst %s=%u Hz%s",
                     who, attempt + 1, Step[step], touched, rc_last, name, hz, readable ? "" : " (UNREADABLE)");
-            if (readable && hz != 0) { return hz; }
+            if (readable && hz != 0) {
+                const bool slow = pcv_module == PcvModule_NVENC && hz < NvencFullHz;
+                if (!slow || !engine_idle || step == 2) { return hz; }
+                continue;
+            }
             os::SleepThread(TimeSpan::FromMilliSeconds(50 * (attempt + 1)));
         }
         return 0;

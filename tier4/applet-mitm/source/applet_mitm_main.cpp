@@ -691,7 +691,12 @@ namespace ams {
         void HeartbeatThread(void *) {
             for (u32 i = 1; ; i++) {
                 for (u32 t = 0; t < 12; ++t) {
-                    os::SleepThread(TimeSpan::FromMilliSeconds(250));
+                    /* 250 ms in all; what is in front of the game is asked for in between too,
+                     * so that a window opened over it is not noticed up to 250 ms late */
+                    for (u32 k = 0; k < 3; ++k) {
+                        if (k != 0) { mitm::applet::RefreshViewerFocus(); }
+                        os::SleepThread(TimeSpan::FromMilliSeconds(k == 0 ? 84 : 83));
+                    }
                     if (g_ballast_mb != 0 && armTicksToNs(armGetSystemTick()) >= static_cast<u64>(g_ballast_delay_s) * UINT64_C(1000000000)) { BallastTake(); }
                     /* v0.7.13: the stacks' high-water marks, 2 and 10 minutes in, then hourly */
                     if (t == 0 && (i == 40 || i == 200 || (i > 200 && i % 1200 == 0))) { mitm::applet::LogStackUse(); }
@@ -1699,8 +1704,40 @@ namespace ams::mitm::applet {
 
     void ViewerWantsReport() { g_report_want.store(true, std::memory_order_relaxed); }
 
+    /* "SFTV": new log lines as they come, flagged audio + live log (512) with
+     * rate 0 - viewers that do not know the flag drop it as they do the report */
+    namespace {
+        constinit std::atomic<bool> g_live_want{false};
+
+        bool ReportSend(ReportLink link, u32 flag, u32 height, size_t n, u32 seq) {
+            const u32 h[8] = { 0x52544653u, 2u | ((8u | flag) << 16), 0, height, 0, static_cast<u32>(n), 0, seq };
+            std::memcpy(g_report_hdr, h, sizeof(h));
+            switch (link) {
+                case ReportLink::Stream:  return UsbSendBuffer(g_report_hdr, sizeof(h), nullptr) && UsbSendBuffer(g_report_buf, n, nullptr);
+                case ReportLink::Net:     return NetSendBuffer(g_report_hdr, sizeof(h)) && NetSendBuffer(g_report_buf, n);
+                case ReportLink::UsbIdle: return UsbPostWait(g_report_hdr, sizeof(h), 300) && UsbPostWait(g_report_buf, static_cast<u32>(n), 300);
+            }
+            return false;
+        }
+
+        /* nothing is logged here: the line would be the next one to send */
+        bool LiveLogPump(ReportLink link, u32 max_pieces) {
+            if (!g_live_want.load(std::memory_order_relaxed)) { return true; }
+            for (u32 k = 0; k < max_pieces; ++k) {
+                u64 next = 0;
+                const size_t n = LiveLogPeek(g_report_buf, 4_KB, std::addressof(next));   /* small: it goes between two frames */
+                if (n == 0) { break; }
+                if (!ReportSend(link, 512u, 0, n, 0)) { return false; }
+                LiveLogSent(next);
+            }
+            return true;
+        }
+    }
+
+    void ViewerWantsLiveLog(bool on) { g_live_want.store(on, std::memory_order_relaxed); }
+
     bool ViewerReportPump(ReportLink link, u32 max_pieces) {
-        if (!g_report_on && !g_report_want.load(std::memory_order_relaxed)) { return true; }   /* every frame: one load */
+        if (!g_report_on && !g_report_want.load(std::memory_order_relaxed)) { return LiveLogPump(link, max_pieces); }
         if (g_report_want.exchange(false, std::memory_order_relaxed)) {
             ReportBegin();
             g_report_on = true;
@@ -1709,17 +1746,10 @@ namespace ams::mitm::applet {
         for (u32 k = 0; g_report_on && k < max_pieces; ++k) {
             bool last = false;
             const size_t n = ReportNext(g_report_buf, sizeof(g_report_buf), std::addressof(last));
-            const u32 h[8] = { 0x52544653u, 2u | ((8u | 256u) << 16), 0, last ? 1u : 0u, 0, static_cast<u32>(n), 0, g_report_seq++ };
-            std::memcpy(g_report_hdr, h, sizeof(h));
+            const u32 seq = g_report_seq++;
             if (last) { g_report_on = false; }
             if (n == 0) { continue; }
-            bool ok = false;
-            switch (link) {
-                case ReportLink::Stream:  ok = UsbSendBuffer(g_report_hdr, sizeof(h), nullptr) && UsbSendBuffer(g_report_buf, n, nullptr); break;
-                case ReportLink::Net:     ok = NetSendBuffer(g_report_hdr, sizeof(h)) && NetSendBuffer(g_report_buf, n); break;
-                case ReportLink::UsbIdle: ok = UsbPostWait(g_report_hdr, sizeof(h), 300) && UsbPostWait(g_report_buf, static_cast<u32>(n), 300); break;
-            }
-            if (!ok) { g_report_on = false; LogLine("report: the send failed"); return false; }
+            if (!ReportSend(link, 256u, last ? 1u : 0u, n, seq)) { g_report_on = false; LogLine("report: the send failed"); return false; }
             if (last) { LogLine("report: sent (%u pieces)", g_report_seq); g_report_seq = 0; }
         }
         return true;
@@ -1945,10 +1975,12 @@ namespace ams::mitm::applet {
                         ViewerLockSize(false);
                         VPadRelease("the viewer closed");
                         g_viewer_can_ask.store(false, std::memory_order_relaxed);
+                        ViewerWantsLiveLog(false);
                         g_out_bye.store(true);
                         break;
                     case vm::Kind::Pad:    VPadFromViewer(vm::ReadPad(p + k)); break;
                     case vm::Kind::Report: ViewerWantsReport(); break;   /* v0.7.24 */
+                    case vm::Kind::LiveLog: ViewerWantsLiveLog(true); break;
                     default: break;
                 }
                 k += static_cast<u32>(m.len);

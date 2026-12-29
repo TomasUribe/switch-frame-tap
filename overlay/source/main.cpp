@@ -84,10 +84,17 @@ namespace {
 
     /* v0.1.1b: the never-attach list - for apps that refuse to run under a
      * debugger (TiCo's protected builds) */
-    void SftapSetAppExcluded(u64 tid, bool excluded) {
-        if (!SftapConnect()) { return; }
+    Result SftapSetAppExcluded(u64 tid, bool excluded) {
+        if (!SftapConnect()) { return MAKERESULT(Module_Libnx, LibnxError_NotFound); }
         const struct { u64 tid; u8 excluded; u8 pad[7]; } in = { tid, static_cast<u8>(excluded ? 1 : 0), {} };
-        serviceDispatchIn(&g_sftap, 3, in);
+        Result rc = serviceDispatchIn(&g_sftap, 3, in);
+        if (R_FAILED(rc)) {
+            /* the session is gone (the module restarted): once more on a new one */
+            serviceClose(&g_sftap);
+            g_sftap_open = false;
+            if (SftapConnect()) { rc = serviceDispatchIn(&g_sftap, 3, in); }
+        }
+        return rc;
     }
 
     /* v0.7.18: the module reads config.ini again (sftap 2, as the app does after saving) */
@@ -214,6 +221,45 @@ namespace {
         r->def = false;
     }
 
+    /* ---- "1080p by itself": the sysmodule puts games in docked mode when
+     * they start (tier4/applet-mitm/source/applet_mitm_auto1080.hpp). It reads
+     * this file for every game that starts. */
+
+    constexpr const char *Auto1080File = "sdmc:/config/switch-frame-tap/auto-1080p.txt";
+
+    /* the running game's line: its program id, "" = no game */
+    std::string Auto1080Key() {
+        u64 pid = 0, tid = 0;
+        if (R_FAILED(pmdmntGetApplicationProcessId(&pid)) || R_FAILED(pmdmntGetProgramId(&tid, pid))) { return ""; }
+        char b[17];
+        std::snprintf(b, sizeof(b), "%016lx", tid);
+        return b;
+    }
+
+    std::string Auto1080Get(const char *key) {
+        std::string v;
+        tsl::hlp::doWithSDCardHandle([&] { if (!sftini::Get(key, &v, Auto1080File)) { v.clear(); } });
+        return v;
+    }
+
+    bool Auto1080Set(const char *key, const char *value) {
+        bool ok = false;
+        tsl::hlp::doWithSDCardHandle([&] { ok = sftini::Set(key, value, Auto1080File); });
+        return ok;
+    }
+
+    /* the running game follows at once, not from its next start */
+    void Auto1080Now(const std::string &key) {
+        if (key.empty()) { return; }
+        const std::string v = Auto1080Get(key.c_str());
+        const bool want = v == "1" || (v != "0" && Auto1080Get("all") == "1");
+        const Mode m = CurrentMode();
+        if (want && m != Mode::Docked) { SetMode(Mode::Docked); }
+        if (!want && m == Mode::Docked) { SetMode(Mode::Default); }
+    }
+
+    const char *Auto1080Name(const std::string &v) { return v == "1" ? "Always 1080p" : v == "0" ? "Never" : "As above"; }
+
     /* ---- dvr-patches: sound in games that block recording --------------- */
 
     /* the shared logic (common/sound_patch.hpp); libtesla keeps no sdmc:
@@ -269,12 +315,23 @@ namespace {
                 list->addItem(m_toggle);
                 m_app = new tsl::elm::ListItem("Stream this app");
                 m_app->setClickListener([this](u64 keys) {
-                    if ((keys & HidNpadButton_A) && m_have && m_st.version >= 3 && m_st.app_tid != 0) {
-                        SftapSetAppExcluded(m_st.app_tid, m_st.app_excluded == 0);
-                        m_tick = 0;
+                    if (!(keys & HidNpadButton_A)) { return false; }
+                    /* what it does, or why not, is on the line at once: a press
+                     * that never reached the module looked like nothing */
+                    m_have = SftapStatus(&m_st);
+                    if (!m_have) { m_app->setValue("Module not reached", true); m_tick = 1; return true; }
+                    if (m_st.version < 3 || m_st.app_tid == 0) { m_app->setValue("No app", true); m_tick = 1; return true; }
+                    const bool skip = m_st.app_excluded == 0;
+                    if (const Result rc = SftapSetAppExcluded(m_st.app_tid, skip); R_FAILED(rc)) {
+                        char b[32];
+                        std::snprintf(b, sizeof(b), "Error 0x%x", rc);
+                        m_app->setValue(b, true);
+                        m_tick = 1;   /* stays for half a second, then the state again */
                         return true;
                     }
-                    return false;
+                    m_app->setValue(skip ? "Off" : "On", skip);
+                    m_tick = 1;
+                    return true;
                 });
                 list->addItem(m_app);
                 {
@@ -370,6 +427,37 @@ namespace {
                 }), 36);
 
                 list->addItem(new tsl::elm::CategoryHeader("Display mode (ReverseNX-RT)"));
+                {
+                    auto *all = new tsl::elm::ToggleListItem("Automatic 1080p", Auto1080Get("all") == "1");
+                    all->setStateChangedListener([this, all](bool on) {
+                        if (!Auto1080Set("all", on ? "1" : "0")) { all->setState(!on); return; }
+                        Auto1080Now(Auto1080Key());
+                        m_tick = 0;
+                    });
+                    list->addItem(all);
+                    /* A goes round: As above -> Always 1080p -> Never */
+                    const std::string key = Auto1080Key();
+                    auto *game = new tsl::elm::ListItem("This game", key.empty() ? "No game" : Auto1080Name(Auto1080Get(key.c_str())));
+                    game->setClickListener([this, game, key](u64 keys) {
+                        if (!(keys & HidNpadButton_A) || key.empty()) { return false; }
+                        const std::string v = Auto1080Get(key.c_str());
+                        const char *next = v == "1" ? "0" : v == "0" ? "auto" : "1";
+                        const bool saved = Auto1080Set(key.c_str(), next);
+                        game->setValue(saved ? Auto1080Name(next) : "Not saved");
+                        if (saved) { Auto1080Now(key); m_tick = 0; }
+                        return true;
+                    });
+                    list->addItem(game);
+                    list->addItem(new tsl::elm::CustomDrawer([](tsl::gfx::Renderer *r, s32 x, s32 y, s32 w, s32 h) {
+                        r->drawString("Now, and at every start with the viewer open", false, x + 15, y + 22, 16, r->a(tsl::style::color::ColorDescription));
+                    }), 36);
+                    auto *clocks = new tsl::elm::ToggleListItem("Dock clocks at 1080p", Auto1080Get("clocks") != "0");
+                    clocks->setStateChangedListener([clocks](bool on) {
+                        if (!Auto1080Set("clocks", on ? "1" : "0")) { clocks->setState(!on); }
+                    });
+                    list->addItem(clocks);
+                    list->addItem(new tsl::elm::CategoryHeader("Now (until the game closes)"));
+                }
                 static const char *const names[] = { "", "Game default", "Handheld (720p)", "Docked (1080p)" };
                 for (int i = 1; i <= 3; ++i) {
                     auto *item = new tsl::elm::ListItem(names[i]);

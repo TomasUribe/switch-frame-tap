@@ -13,9 +13,9 @@ namespace sftini {
 
     constexpr const char *Path = "sdmc:/config/switch-frame-tap/config.ini";
 
-    inline std::string ReadAll() {
+    inline std::string ReadAll(const char *path = Path) {
         std::string s;
-        FILE *f = std::fopen(Path, "rb");
+        FILE *f = std::fopen(path, "rb");
         if (f == nullptr) { return s; }
         char b[1024];
         size_t n;
@@ -43,8 +43,8 @@ namespace sftini {
         return std::string::npos;
     }
 
-    inline bool Get(const char *key, std::string *out) {
-        const std::string s = ReadAll();
+    inline bool Get(const char *key, std::string *out, const char *path = Path) {
+        const std::string s = ReadAll(path);
         size_t end = 0;
         const size_t i = FindKey(s, key, &end);
         if (i == std::string::npos) { return false; }
@@ -56,8 +56,8 @@ namespace sftini {
         return true;
     }
 
-    inline bool Set(const char *key, const char *value) {
-        std::string s = ReadAll();
+    inline bool Set(const char *key, const char *value, const char *path = Path) {
+        std::string s = ReadAll(path);
         const std::string line = std::string(key) + " = " + value;
         size_t end = 0;
         const size_t i = FindKey(s, key, &end);
@@ -66,7 +66,7 @@ namespace sftini {
             if (!s.empty() && s.back() != '\n') { s += '\n'; }
             s += line + "\n";
         }
-        FILE *f = std::fopen(Path, "wb");
+        FILE *f = std::fopen(path, "wb");
         if (f == nullptr) { return false; }
         const bool ok = std::fwrite(s.data(), 1, s.size(), f) == s.size();
         std::fclose(f);

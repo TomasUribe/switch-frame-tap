@@ -2,12 +2,17 @@
 #include <cstdio>
 #include <cstring>
 #include "applet_mitm_sm.hpp"
+#include "applet_mitm_clk.hpp"
 #include "applet_mitm_log.hpp"
 #include "applet_mitm_gbuf.hpp"
 #include "applet_mitm_nv.hpp"
 #include "applet_mitm_am.hpp"
 #include "applet_mitm_control.hpp"
 #include "applet_mitm_uibinder.hpp"
+#include "applet_mitm_dockclk.hpp"
+#include "applet_mitm_auto1080.hpp"
+#include "applet_mitm_front.hpp"
+#include "applet_mitm_uisource.hpp"
 #include <atomic>
 
 namespace ams::mitm::applet {
@@ -330,9 +335,13 @@ namespace ams::mitm::applet {
             /* v0.7.14: while the HOME menu streams, a game's presents only
              * say that the game is back (the UI session ends on that) */
             if (album) { g_applet_target_pid.store(ci.process_id.value, std::memory_order_relaxed); }
-            else if (ci.process_id.value == g_app_pid.load(std::memory_order_relaxed)) { g_app_present_tick.store(armGetSystemTick(), std::memory_order_relaxed); }
+            else if (ci.process_id.value == g_app_pid.load(std::memory_order_relaxed)) {
+                g_app_present_tick.store(armGetSystemTick(), std::memory_order_relaxed);
+                g_app_shown_pid.store(ci.process_id.value, std::memory_order_relaxed);
+            }
             if (g_ui_session_active.load(std::memory_order_relaxed)) {
-                if (!GameIsBackground(ci.process_id.value)) { g_game_presented_in_ui.store(true, std::memory_order_relaxed); }
+                const bool ui_quiet = armTicksToNs(armGetSystemTick()) - g_ui_drawn_ns.load(std::memory_order_relaxed) >= UINT64_C(150000000);
+                if (ui_quiet && !GameIsBackground(ci.process_id.value)) { g_game_presented_in_ui.store(true, std::memory_order_relaxed); }
             } else {
                 g_present_pid.store(ci.process_id.value, std::memory_order_relaxed);
                 RecordPresent(qs, have_fence, fn, fv, xf, crop);
@@ -491,6 +500,9 @@ namespace ams::mitm::applet {
     /* ---- vi:u root ---------------------------------------------------- */
 
     constinit std::atomic<u64> g_app_pid{0};
+    constinit std::atomic<u64> g_front_applet_pid{0};
+    constinit std::atomic<u64> g_app_shown_pid{0};
+    constinit std::atomic<u64> g_docked_mode_pid{0};
     constinit std::atomic<u64> g_crop_full_pid{0};
 
     namespace {
@@ -611,6 +623,172 @@ namespace ams::mitm::applet {
             LogLine("app left: after 3 s Application memory %llu KB", static_cast<unsigned long long>(mem / 1024));
         }
 
+        /* "1080p by itself" (applet_mitm_auto1080.hpp): SaltyNX's shared
+         * memory, asked for once, as our overlay does (SaltySD
+         * command 7) and kept mapped. Its port takes one session at a time -
+         * a starting game waits for ours to end, so it is over at once. */
+        constinit SharedMemory g_salty_shmem = {};
+        constinit bool g_salty_mapped = false;
+        constinit char g_auto1080_txt[4_KB];
+
+        Result SaltyCall(::Handle port, u32 cmd, u32 payload, ::Handle *out) {
+            void *tls = armGetTls();
+            CmifRequestFormat fmt = {};
+            fmt.request_id = cmd;
+            fmt.data_size  = payload;
+            fmt.send_pid   = 1;
+            CmifRequest req = cmifMakeRequest(tls, fmt);
+            std::memset(req.data, 0, payload);
+            const ::Result rc = svcSendSyncRequest(port);
+            if (R_FAILED(rc)) { return rc; }
+            HipcResponse resp = hipcParseResponse(tls);
+            const auto *hdr = reinterpret_cast<const CmifOutHeader *>((reinterpret_cast<uintptr_t>(resp.data_words) + 15) & ~uintptr_t(15));
+            if (hdr->magic != CMIF_OUT_HEADER_MAGIC) { return MAKERESULT(Module_Libnx, LibnxError_InvalidCmifOutHeader); }
+            if (hdr->result != 0) { return hdr->result; }
+            if (out != nullptr) {
+                if (resp.num_copy_handles == 0) { return MAKERESULT(Module_Libnx, LibnxError_BadInput); }
+                *out = resp.copy_handles[0];
+            }
+            return ResultSuccess();
+        }
+
+        bool MapSaltyShared() {
+            if (g_salty_mapped) { return true; }
+            ::Handle port = INVALID_HANDLE, sh = INVALID_HANDLE;
+            if (R_FAILED(svcConnectToNamedPort(std::addressof(port), "SaltySD"))) { return false; }   /* not installed, or busy with a game */
+            const Result rc = SaltyCall(port, 7, 16, std::addressof(sh));
+            static_cast<void>(SaltyCall(port, 0, 24, nullptr));   /* Term: it closes the session */
+            svcCloseHandle(port);
+            if (R_FAILED(rc)) { LogLine("auto 1080p: SaltyNX gave no shared memory, rc=0x%x", rc.GetValue()); return false; }
+            shmemLoadRemote(std::addressof(g_salty_shmem), sh, auto1080::SharedSize, Perm_Rw);
+            const Result rc_map = shmemMap(std::addressof(g_salty_shmem));
+            if (R_FAILED(rc_map)) {
+                shmemClose(std::addressof(g_salty_shmem));
+                LogLine("auto 1080p: mapping SaltyNX's shared memory failed, rc=0x%x", rc_map.GetValue());
+                return false;
+            }
+            g_salty_mapped = true;
+            LogLine("auto 1080p: SaltyNX found");
+            return true;
+        }
+
+        /* the overlay's file into g_auto1080_txt; its size, 0 = none */
+        size_t ReadAuto1080File() {
+            fs::FileHandle f;
+            if (R_FAILED(fs::OpenFile(std::addressof(f), "sdmc:/config/switch-frame-tap/auto-1080p.txt", fs::OpenMode_Read))) { return 0; }
+            ON_SCOPE_EXIT { fs::CloseFile(f); };
+            s64 sz = 0;
+            if (R_FAILED(fs::GetFileSize(std::addressof(sz), f)) || sz <= 0) { return 0; }
+            const size_t n = std::min<size_t>(static_cast<size_t>(sz), sizeof(g_auto1080_txt));
+            return R_SUCCEEDED(fs::ReadFile(f, 0, g_auto1080_txt, n)) ? n : 0;
+        }
+
+        bool Auto1080Wanted(u64 tid) { return auto1080::Wanted(g_auto1080_txt, ReadAuto1080File(), tid); }
+
+        /* the running app's switch; true while it wants to be called often
+         * (a game that is starting: switched before it asks for its mode, it
+         * draws 1080p from its first frame) */
+        bool Auto1080Step(u64 pid, u64 tid) {
+            static constinit u64 s_pid = 0, s_start_ns = 0, s_try_ns = 0;
+            static constinit bool s_wanted = false;
+            static constinit auto1080::Switcher s_switch;
+            const u64 now = armTicksToNs(armGetSystemTick());
+            if (pid != s_pid) {
+                s_pid = pid;
+                s_start_ns = now;
+                s_try_ns = 0;
+                s_switch = {};
+                s_wanted = tid != 0 && Auto1080Wanted(tid);
+                if (s_wanted) { LogLine("auto 1080p: wanted for %016llx", static_cast<unsigned long long>(tid)); }
+            }
+            /* only for a stream: without a viewer it would cost battery for nothing */
+            if (!s_wanted || s_switch.Done() || g_app_excluded.load(std::memory_order_relaxed) || !ViewerSessionActive()) { return false; }
+            if (!g_salty_mapped) {
+                if (s_try_ns != 0 && now - s_try_ns < UINT64_C(1000000000)) { return false; }
+                s_try_ns = now;
+                if (!MapSaltyShared()) { return false; }
+            }
+            if (s_switch.Step(auto1080::Find(shmemGetAddr(std::addressof(g_salty_shmem))), now, now - s_start_ns)) {
+                LogLine("auto 1080p: %016llx put in docked mode, %llu ms after its start", static_cast<unsigned long long>(tid),
+                        static_cast<unsigned long long>((now - s_start_ns) / 1000000));
+            }
+            return now - s_start_ns < UINT64_C(20000000000);
+        }
+
+        /* the docked GPU clock (applet_mitm_dockclk.hpp), twice a second.
+         * apm:sys 7 GetCurrentPerformanceConfiguration */
+        void DockClocksStep(u64 pid) {
+            static constinit dockclk::Holder s_holder;
+            static constinit Service s_sys = {};
+            static constinit u64 s_pid = 0, s_start_ns = 0, s_next_ns = 0, s_try_ns = 0, s_file_ns = 0;
+            static constinit bool s_on = true, s_failed = false, s_open = false;
+            static constinit u32 s_said = 0;
+            const u64 now = armTicksToNs(armGetSystemTick());
+            if (s_failed || now < s_next_ns) { return; }
+            s_next_ns = now + UINT64_C(500000000);
+            if (pid != s_pid) { s_pid = pid; s_start_ns = now; }
+
+            bool docked = false;
+            if (pid != 0 && ViewerSessionActive() && !g_app_excluded.load(std::memory_order_relaxed)) {
+                /* mode picked by hand in ReverseNX-RT: nobody asked SaltyNX yet
+                 * (not while a game starts: its port serves one at a time) */
+                if (!g_salty_mapped && now - s_start_ns > UINT64_C(15000000000) && now - s_try_ns > UINT64_C(5000000000)) {
+                    s_try_ns = now;
+                    static_cast<void>(MapSaltyShared());
+                }
+                if (g_salty_mapped) {
+                    const volatile auto1080::Block *b = auto1080::Find(shmemGetAddr(std::addressof(g_salty_shmem)));
+                    docked = b != nullptr && b->def == 0 && b->docked == 1;
+                }
+            }
+            g_docked_mode_pid.store(docked ? pid : 0, std::memory_order_relaxed);
+            if (docked && now - s_file_ns >= UINT64_C(2000000000)) {   /* the overlay's switch, on unless it says 0 */
+                s_file_ns = now;
+                char v[8];
+                s_on = !(armfile::IniValue(g_auto1080_txt, ReadAuto1080File(), "clocks", v, sizeof(v)) && std::strcmp(v, "0") == 0);
+            }
+            const bool want = docked && s_on;
+            if (!want && !s_holder.Held()) { return; }
+
+            if (!s_open) {
+                SmUse sm_clk;
+                ::Result rc = smGetService(std::addressof(s_sys), "apm:sys");
+                if (R_SUCCEEDED(rc)) { rc = ::psmInitialize(); }
+                if (R_FAILED(rc)) { LogLine("dock clock: apm:sys or psm unavailable, rc=0x%x", rc); s_failed = true; return; }
+                s_open = true;
+            }
+            u32 cfg = 0, gpu = 0;
+            PsmChargerType charger = PsmChargerType_Unconnected;
+            static_cast<void>(serviceDispatchOut(std::addressof(s_sys), 7, cfg));
+            static_cast<void>(::psmGetChargerType(std::addressof(charger)));
+            static_cast<void>(ClockRateOf(PcvModule_GPU, std::addressof(gpu)));
+            const u32 hz = s_holder.Step(want, charger != PsmChargerType_Unconnected, gpu, dockclk::ConfigGpuHz(cfg), now);
+            if (hz == 0) { return; }
+            const u32 rc = ClockRateSet(PcvModule_GPU, hz);
+            if (s_said++ < 40) {
+                u32 after = 0, cpu = 0, mem = 0;
+                static_cast<void>(ClockRateOf(PcvModule_GPU, std::addressof(after)));
+                static_cast<void>(ClockRateOf(PcvModule_CPU, std::addressof(cpu)));
+                static_cast<void>(ClockRateOf(PcvModule_EMC, std::addressof(mem)));
+                LogLine("dock clock: GPU %u -> %u MHz (rc=0x%x, now %u); %s, charger %u, configuration %08x, CPU %u, memory %u MHz", gpu / 1000000, hz / 1000000, rc,
+                        after / 1000000, want ? "the game is in docked mode" : "given back", static_cast<u32>(charger), cfg, cpu / 1000000, mem / 1000000);
+            }
+        }
+
+        /* the system applet in front (applet_mitm_front.hpp), for its sound */
+        void FrontAppletLook() {
+            static constinit u64 s_pids[128] = {};
+            static constinit front::Tracker s_tracker;
+            s32 n = 0;
+            if (R_FAILED(::svcGetProcessList(std::addressof(n), s_pids, util::size(s_pids)))) { return; }
+            n = std::min<s32>(n, util::size(s_pids));
+            const u64 pid = s_tracker.Look(s_pids, static_cast<size_t>(n), [](u64 p) {
+                u64 tid = 0;
+                return R_SUCCEEDED(::pminfoGetProgramId(std::addressof(tid), p)) ? tid : UINT64_C(0);
+            });
+            g_front_applet_pid.store(pid, std::memory_order_relaxed);
+        }
+
         void AppWatchThread(void *) {
             u64 last = ~UINT64_C(0);
             const bool info_ok = [] { SmUse sm_pm; return R_SUCCEEDED(::pminfoInitialize()); }();
@@ -635,7 +813,13 @@ namespace ams::mitm::applet {
                     LogProcessMemory(now);
                     if (app_left) { LogAppLeftovers(); }
                 }
-                os::SleepThread(TimeSpan::FromMilliSeconds(100));
+                if (static constinit u64 s_look_ns = 0; info_ok && armTicksToNs(armGetSystemTick()) - s_look_ns >= UINT64_C(95000000)) {
+                    s_look_ns = armTicksToNs(armGetSystemTick());
+                    FrontAppletLook();
+                }
+                const bool soon = Auto1080Step(now, g_app_tid.load(std::memory_order_relaxed));
+                DockClocksStep(now);
+                os::SleepThread(TimeSpan::FromMilliSeconds(soon ? 5 : 100));
             }
         }
     }
