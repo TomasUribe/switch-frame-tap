@@ -6,6 +6,8 @@
 #include "applet_mitm_service.hpp"
 #include "applet_mitm_nv.hpp"
 #include "applet_mitm_uisource.hpp"
+#include "applet_mitm_am.hpp"
+#include "applet_mitm_poolcalm.hpp"
 
 namespace ams::mitm::applet {
 
@@ -57,7 +59,7 @@ namespace ams::mitm::applet {
         /* v0.7.14: the applets that end up needing (nearly) the whole Applet
          * pool are the web ones - the browser, the eShop, manuals and news,
          * the Nintendo Account and Wi-Fi login pages */
-        bool WebAppletRunning() {
+        u64 WebAppletPid() {
             /* firmware 22.0 replaced the shop, web, login and auth applets
              * with systemWeb (0x1042) and openWeb (0x1043); the old ids are
              * stubs there (switchbrew 22.0.0) */
@@ -65,10 +67,11 @@ namespace ams::mitm::applet {
                                            0x0100000000001042ull, 0x0100000000001043ull };
             for (const u64 id : Web) {
                 os::ProcessId pid{};
-                if (R_SUCCEEDED(::ams::pm::dmnt::GetProcessId(std::addressof(pid), ncm::ProgramId{id})) && pid.value != 0) { return true; }
+                if (R_SUCCEEDED(::ams::pm::dmnt::GetProcessId(std::addressof(pid), ncm::ProgramId{id})) && pid.value != 0) { return pid.value; }
             }
-            return false;
+            return 0;
         }
+        bool WebAppletRunning() { return WebAppletPid() != 0; }
 
         /* v0.7.14: what the Applet pool says about the stream. Only a web
          * applet (it may want the whole pool) or a pool within 48 MB of full
@@ -305,6 +308,13 @@ namespace ams::mitm::applet {
         constinit std::atomic<u64> g_pool_moved_ns{0};
         constinit std::atomic<u64> g_donor_change_ns{0};
         constexpr u64 PoolCalmNs = 2'000'000'000ull;
+        /* the web applet behind the game in front has had its start-up peak
+         * (applet_mitm_poolcalm.hpp): 0.5 s is enough then - the 2 s were most
+         * of the black picture after 3D All-Stars' "-" menu */
+        constinit std::atomic<bool> g_web_peak_over{false};
+        u64 PoolCalmNeedNs() {
+            return g_web_peak_over.load(std::memory_order_relaxed) && GameIsInFront(g_app_pid.load(std::memory_order_relaxed)) ? 500'000'000ull : PoolCalmNs;
+        }
 
         /* v0.7.14: systemWeb (firmware 22+: the eShop, news pages, logins)
          * asks for its whole memory as it starts - faster than any poll: with
@@ -388,6 +398,7 @@ namespace ams::mitm::applet {
             u64 checked_mb = 0, base_mb = 0;   /* base_mb: the pool when our memory came (v0.7.17) */
             bool was_mapped = false;
             u64 calm_prev_mb = 0;
+            poolcalm::WebStart web_start;
             for (u32 tick = 0;; ++tick) {
                 os::SleepThread(TimeSpan::FromMilliSeconds(20));
                 WebHookStep();
@@ -396,10 +407,14 @@ namespace ams::mitm::applet {
                     u64 c = 0, l = 0;
                     if (R_SUCCEEDED(::ams::pm::dmnt::AtmosphereGetCurrentLimitInfo(std::addressof(c), std::addressof(l), ::ams::pm::ResourceLimitGroup_Applet, svc::LimitableResource_PhysicalMemoryMax))) {
                         const u64 m = c >> 20, now = armTicksToNs(armGetSystemTick());
+                        const u64 own = g_mapped ? g_size >> 20 : 0;
+                        const bool peak_over = web_start.Step(WebAppletPid(), m > own ? m - own : 0);
                         const u64 d = m > calm_prev_mb ? m - calm_prev_mb : calm_prev_mb - m;
                         if (calm_prev_mb != 0 && d >= 16 && now - g_donor_change_ns.load(std::memory_order_relaxed) >= 1'500'000'000ull) {
                             g_pool_moved_ns.store(now, std::memory_order_relaxed);
                         }
+                        /* after the time of the last move */
+                        g_web_peak_over.store(peak_over, std::memory_order_relaxed);
                         calm_prev_mb = m;
                     }
                 }
@@ -518,7 +533,7 @@ namespace ams::mitm::applet {
         }
         {
             const u64 moved = g_pool_moved_ns.load(std::memory_order_relaxed);
-            if (moved != 0 && now - moved < PoolCalmNs) { s_stable_ns = 0; return true; }
+            if (moved != 0 && now - moved < PoolCalmNeedNs()) { s_stable_ns = 0; return true; }
         }
         u64 cur = 0, lim = 0;
         if (R_FAILED(::ams::pm::dmnt::AtmosphereGetCurrentLimitInfo(std::addressof(cur), std::addressof(lim), ::ams::pm::ResourceLimitGroup_Applet, svc::LimitableResource_PhysicalMemoryMax))) { return true; }
@@ -528,7 +543,10 @@ namespace ams::mitm::applet {
         const bool calm_after_move = moved != 0 && moved + 1'000'000'000ull >= start;
         if (s_stable_ns == 0 || mb > s_prev_mb + 4) { s_stable_ns = now; }
         s_prev_mb = mb;
-        if (!calm_after_move && now - s_stable_ns < SettledNs) { return true; }
+        /* a game's start: the peak falls into the 1.5 s after our own memory
+         * went back, when moves are not counted - MinHoldNs is past it */
+        const bool peak_over = PoolCalmNeedNs() < PoolCalmNs;
+        if (!calm_after_move && !peak_over && now - s_stable_ns < SettledNs) { return true; }
         g_hold_until_ns.store(0, std::memory_order_relaxed);
         LogLine("donor: the Applet pool settled at %llu MB after %llu ms - no more waiting", static_cast<unsigned long long>(mb),
                 static_cast<unsigned long long>((now - start) / 1000000));
@@ -630,7 +648,7 @@ namespace ams::mitm::applet {
          * (287 vs ~300 MB), and the donor taken there left it 2 MB short
          * of its next peak (2003-0008) */
         const u64 moved = g_pool_moved_ns.load(std::memory_order_relaxed);
-        if (moved != 0 && armTicksToNs(armGetSystemTick()) - moved < PoolCalmNs) { return true; }
+        if (moved != 0 && armTicksToNs(armGetSystemTick()) - moved < PoolCalmNeedNs()) { return true; }
         /* v0.7.16: a web applet beside the stream needs WebRoomMb more
          * (Super Mario 3D All-Stars runs every game with OfflineWeb open) */
         return free_mb < MinDonorMb + TightMb + WebRoomMb;

@@ -60,6 +60,8 @@ run "generated headers are current (nvenc_replay gen is a no-op)" \
     bash -c "python3 tools/nvenc_replay.py gen >/dev/null && python3 tools/vic_csc.py gen >/dev/null && git diff --quiet -- tier4/applet-mitm/source/nvenc_grc_idr.h tier4/applet-mitm/source/nvenc_grc_hdrs.h tier4/applet-mitm/source/nvenc_grc_p.h tier4/applet-mitm/source/vic_csc_bt709.h"
 run "nvenc_replay: SPS/PPS writer, stream headers, Run F check path" python3 tools/nvenc_replay.py selftest
 run "vic_csc: the VIC matrix law, BT.709/601 designs, Run H verifies" python3 tools/vic_csc.py selftest
+run "the web applet behind a game: when its start-up peak is over" \
+    bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/poolcalm_test.cpp -o $tmp/poolcalm_test && $tmp/poolcalm_test >/dev/null"
 run "vic_csc: Run H's 528 values under the law" python3 tools/vic_csc.py verify logs/m82-runH-vic-csc.bin
 run "nvframe_check: layouts, colour, NVENC-read diagnosis, 1080p frame + GOP" python3 tools/nvframe_check.py selftest
 run "nvp_check: IDR + P GOP, drift test" python3 tools/nvp_check.py selftest
