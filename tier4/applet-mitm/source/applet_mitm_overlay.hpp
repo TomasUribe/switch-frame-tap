@@ -26,6 +26,10 @@ namespace ams::mitm::applet {
      * the overlay probe's file the wrap alone (ovl3 started the thread before
      * reading the file - it never ran) */
     void OverlayArm(bool on);
+    /* overlayDisp's process id when overlays are streamed (0: not), and
+     * whether the power menu or the quick settings are up */
+    u64 OverlaySoundPid();
+    bool OverlayMenuOpen();
     bool OverlaysArmed();
 
     /* the VIC side. The engines lend the overlays a buffer area the VIC can
@@ -47,7 +51,10 @@ namespace ams::mitm::applet {
         u32 x, y;                        /* where it goes on a 1280x720 screen */
         u32 dw, dh;                      /* and how big it is there (w, h unless it was copied smaller) */
     };
-    /* the overlays showing now, bottom first (0..max) */
-    u32 OverlayPlanes(OverlayPlane *out, u32 max);
+    /* the overlays showing now, bottom first (0..max). flip: the VIC job will
+     * flip its output upside down, so they are wanted stored upside down - the
+     * surface then has ovlflip::PaddedRows(h) rows, the picture at its end.
+     * After a change it takes the overlays' thread a moment to redo them */
+    u32 OverlayPlanes(OverlayPlane *out, u32 max, bool flip);
 
 }

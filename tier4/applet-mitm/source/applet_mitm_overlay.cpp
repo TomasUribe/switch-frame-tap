@@ -54,6 +54,8 @@
 #include "applet_mitm_ovlprobe.hpp"
 #include "applet_mitm_overlay.hpp"
 #include "applet_mitm_teslageo.hpp"
+#include "applet_mitm_ovlflip.hpp"
+#include "applet_mitm_ovlhalf.hpp"
 #include "vic40_config.hpp"
 
 namespace ams::mitm::applet {
@@ -140,7 +142,16 @@ namespace ams::mitm::applet {
         constexpr u64 OdBufBytes = UINT64_C(1280) * 768 * 4;     /* one overlayDisp buffer */
         constexpr u64 OdRegionBytes = 2 * OdBufBytes;            /* 7680 KB */
 
-        /* what the VIC side reads: bit 0 the buffer, bit 1 set once it holds pixels */
+        /* the game on screen presents upside down (flip-V) and the VIC job
+         * flips its output: the overlays are stored upside down for it
+         * (applet_mitm_ovlflip.hpp). g_flip_want: the stream's word, from each
+         * frame; g_flip: what the overlay thread writes now */
+        constinit std::atomic<bool> g_flip_want{false};
+        constinit bool g_flip = false;
+        u32 FlipBit() { return g_flip ? 4u : 0u; }
+
+        /* what the VIC side reads: bit 0 the buffer, bit 1 set once it holds
+         * pixels, bit 2 they are upside down */
         constinit std::atomic<u32> g_bar_pub{0};
         constinit std::atomic<u64> g_bar_change_tick{0};
         constinit std::atomic<u32> g_tesla_pub{0};
@@ -343,6 +354,7 @@ namespace ams::mitm::applet {
          * differs from the last look it is read again SettleMs later: two
          * reads that agree are a finished picture (not one being drawn) -
          * copied in */
+        bool FullScreenShows(u64 buf);
         constinit u32 g_bar_hash[2] = {}, g_bar_turn = 0;
         constinit bool g_bar_seen[2] = {};
         void StepBar() {
@@ -363,18 +375,28 @@ namespace ams::mitm::applet {
             if (!DbgRead(g_od.h, r0, va, BarBytes)) { Detach(g_od, "read failed"); return; }
             if (Fnv(r0, BarBytes) != h) {
                 /* being drawn: it still changes, so what shows stays up */
-                if (pub & 2) { g_bar_change_tick.store(armGetSystemTick(), std::memory_order_relaxed); }
+                if ((pub & 2) && !FullScreenShows(va)) { g_bar_change_tick.store(armGetSystemTick(), std::memory_order_relaxed); }
                 return;
             }
+            /* the power menu dims this corner as well: that is not the volume
+             * bar (it stood there as a dark box for 2.5 s after each fade) */
+            if (FullScreenShows(va)) { g_bar_change_tick.store(0, std::memory_order_relaxed); return; }
             g_bar_hash[b] = h;
             const bool any = Unpremultiply(r0, BarBytes);
             const u32 di = (pub & 2) ? ((pub & 1) ^ 1) : 0;    /* never the buffer being shown */
+            if (g_flip) { ovlflip::FlipBlocks(r0, BarBytes); }
             std::memcpy(g_area + OffBar[di], r0, BarBytes);
             armDCacheFlush(g_area + OffBar[di], BarBytes);
             g_bar_change_tick.store(any ? armGetSystemTick() : 0, std::memory_order_relaxed);
-            g_bar_pub.store(di | (any ? 2u : 0u), std::memory_order_release);
+            g_bar_pub.store(di | (any ? 2u : 0u) | FlipBit(), std::memory_order_release);
             ++g_bar_copies;
         }
+
+        bool BlockShows(u64 buf, u32 brow, u32 col);
+        /* does this overlayDisp buffer hold a full-screen overlay (the power
+         * menu, or it fading in or out)? It dims everything, the volume bar's
+         * corner and the quick settings' strip too */
+        bool FullScreenShows(u64 buf) { return BlockShows(buf, 2, 10) && BlockShows(buf, 2, 40); }
 
         /* is anything drawn in this 8 KB block (a GOB column of a 128-row
          * block row)? */
@@ -392,33 +414,8 @@ namespace ams::mitm::applet {
          * (premultiplied, then made straight), and the VIC scales it back up -
          * soft, but all of it. R: the 128-row block row of the input */
         void HalveRow(const u8 *in, u32 R, u8 *dst) {
-            for (u32 oy = 0; oy < 64; ++oy) {
-                const u32 Y = R * 64 + oy;
-                if (Y >= FsH) { break; }
-                const u32 iy = 2 * oy;                       /* rows iy, iy + 1 of the input block row - one GOB row */
-                const u8 *srow = in + (iy / 8) * 512;
-                const u32 yy = iy % 8;
-                u8 *drow = dst + (Y / 128) * FsCols * BlockBytes + ((Y % 128) / 8) * 512;
-                const u32 dyy = Y % 8;
-                for (u32 ox = 0; ox < FsW; ++ox) {
-                    const u32 ix = 2 * ox;
-                    const u8 *g = srow + (ix / 16) * BlockBytes;
-                    const u8 *p00 = g + g_dst_off[yy][ix % 16], *p01 = g + g_dst_off[yy][(ix % 16) + 1];
-                    const u8 *p10 = g + g_dst_off[yy + 1][ix % 16], *p11 = g + g_dst_off[yy + 1][(ix % 16) + 1];
-                    const u32 a = (p00[3] + p01[3] + p10[3] + p11[3] + 2) / 4;
-                    u32 px = 0;
-                    if (a != 0) {
-                        const u32 inv = g_inv[a];
-                        u32 c[3];
-                        for (u32 k = 0; k < 3; ++k) {
-                            const u32 v = (((p00[k] + p01[k] + p10[k] + p11[k] + 2) / 4) * inv) >> 16;
-                            c[k] = v > 255 ? 255 : v;
-                        }
-                        px = c[0] | (c[1] << 8) | (c[2] << 16) | (a << 24);
-                    }
-                    *reinterpret_cast<u32 *>(drow + (ox / 16) * BlockBytes + g_dst_off[dyy][ox % 16]) = px;
-                }
-            }
+            static_assert(ovlhalf::W == FsW && ovlhalf::H == FsH && ovlhalf::Cols == FsCols);
+            ovlhalf::HalveRow(in, R, dst, g_flip, g_inv);
         }
 
         /* a quick check of a read: four 64-bit lanes, so the multiplies
@@ -449,10 +446,18 @@ namespace ams::mitm::applet {
          * overlayDisp's buffers (1.4 MB, or 3.75 MB for the full screen -
          * reads run at ~1.7 GB/s, the ovl2 probe) and hashing it by 128-row
          * strips. A strip that differs from what shows means a new picture or
-         * one being drawn: the panel is read again SettleMs later, and only if
-         * every strip still reads the same is it written - the strips our
-         * hidden buffer does not hold yet - and shown. If it moved, the other
-         * buffer is tried: the one being drawn is not the one on screen. */
+         * one being drawn: it is read again SettleMs later, and taken only if
+         * it still reads the same and has no holes (ovlhalf::Finished). The
+         * strips that changed are taken together or not at all: all were read
+         * before the first is read again, so they are of one moment (the
+         * highlight's frame lies across two of them in the quick settings: its
+         * upper and lower edge pulsed and moved apart). Only after
+         * TogetherTries looks in a row without a quiet moment, and for the
+         * first picture, each strip on its own. If something moved and
+         * nothing was shown, the other buffer is tried: the one being drawn is
+         * not the one on screen. */
+        constexpr u32 ProbeCol = 28;                 /* x 448-463: the left edge of the power menu's dialog */
+        constexpr u32 TogetherTries = 10;
         struct Panel {
             const char *name;
             u32 col0, cols;                          /* GOB columns of an overlayDisp buffer */
@@ -460,23 +465,27 @@ namespace ams::mitm::applet {
             std::atomic<u32> *pub;
             std::atomic<bool> *active;
             u32 turn;                                /* the overlayDisp buffer looked at next */
-            u64 held[2][6];                          /* per buffer of ours: each strip's hash */
-            bool held_valid[2];
+            u64 held[2][6];                          /* per buffer of ours: each strip's hash, 0 = none */
             u32 copies, torn;
             /* v0.7.25 (#127): each overlayDisp buffer's strips when last looked
              * at. A buffer that has not changed since is an older picture (the
              * one not being drawn) - copying it each other look flipped the
              * stream between it and the new one: the quick settings flickered */
-            u64 seen[2][6];
-            bool seen_valid[2];
+            u64 seen[2][6];                          /* 0 = not known */
+            u64 hot_ns[6], probe[2][6];              /* when each strip last changed; its block at ProbeCol */
+            u32 missed, apart;                       /* looks in a row without all changed strips; pictures put together strip by strip */
+            u32 holes[6], unfinished;                /* looks in a row that found the strip half drawn; all of them */
         };
-        constinit Panel g_qs = { "the quick settings", QsCol0, QsCols, false, &g_qs_pub, &g_qs_active, 0, {}, {}, 0, 0, {}, {} };
-        constinit Panel g_fs = { "a full-screen one (the power menu?)", 0, 80, true, &g_fs_pub, &g_fs_active, 0, {}, {}, 0, 0, {}, {} };
+        constinit Panel g_qs = { "the quick settings", QsCol0, QsCols, false, &g_qs_pub, &g_qs_active, 0, {}, 0, 0, {}, {}, {}, 0, 0, {}, 0 };
+        constinit Panel g_fs = { "a full-screen one (the power menu?)", 0, 80, true, &g_fs_pub, &g_fs_active, 0, {}, 0, 0, {}, {}, {}, 0, 0, {}, 0 };
 
         void PanelReset(Panel &p) {
             p.pub->store(0, std::memory_order_relaxed);
-            p.held_valid[0] = p.held_valid[1] = false;
-            p.seen_valid[0] = p.seen_valid[1] = false;
+            std::memset(p.held, 0, sizeof(p.held));
+            std::memset(p.seen, 0, sizeof(p.seen));
+            std::memset(p.holes, 0, sizeof(p.holes));
+            std::memset(p.probe, 0, sizeof(p.probe));
+            p.missed = 0;
         }
 
         enum class Look { Same, Copied, Moving, Failed };
@@ -489,39 +498,97 @@ namespace ams::mitm::applet {
             const u32 pub = p.pub->load(std::memory_order_relaxed);
             const bool shown = (pub & 2) != 0;
             const u32 si = pub & 1;
-            u64 h1[6];
-            bool same = shown;
-            for (u32 r = 0; r < 6; ++r) {
-                if (!DbgRead(g_od.h, in, buf + (r * 80 + p.col0) * BlockBytes, row_bytes)) { return Look::Failed; }
-                h1[r] = Hash64(in, row_bytes);
-                if (p.held[si][r] != h1[r]) { same = false; }
-            }
-            bool unchanged = p.seen_valid[b];
-            for (u32 r = 0; r < 6; ++r) { if (p.seen[b][r] != h1[r]) { unchanged = false; } p.seen[b][r] = h1[r]; }
-            p.seen_valid[b] = true;
-            if (same || (unchanged && shown)) { return Look::Same; }
-            Pump(g_od);
-            os::SleepThread(TimeSpan::FromMilliSeconds(SettleMs));
-            Pump(g_od);
-            /* every strip again, in the same order: each read the same across
-             * the wait, so the copy is the buffer as it was during it */
             const u32 di = shown ? (si ^ 1) : 0;
             u8 *dst = g_area + OffBig[di];
+            bool moved = false, fresh = false, news = false;
+            u64 h1[6] = {}, t1[6] = {};              /* the strips with something new in them; 0 = none */
+            u64 same[6] = {};                        /* those that read as what shows, and moved in the last second */
+            bool differs = false;
             for (u32 r = 0; r < 6; ++r) {
-                if (!DbgRead(g_od.h, in, buf + (r * 80 + p.col0) * BlockBytes, row_bytes)) { return Look::Failed; }
-                const u64 h = Hash64(in, row_bytes);
-                if (h != h1[r]) { ++p.torn; return Look::Moving; }
-                if (p.held_valid[di] && p.held[di][r] == h) { continue; }   /* that buffer has this strip already */
+                const u64 va = buf + (r * 80 + p.col0) * BlockBytes;
+                /* the highlight is in one or two strips: of those that stood
+                 * still for a second only the block at the dialog's left edge
+                 * (the highlight's frame is there), and all of it now and then */
+                if (p.half && shown && NowNs() - p.hot_ns[r] > UINT64_C(1000000000) && ((p.turn >> 1) & 7) != 0) {
+                    if (!DbgRead(g_od.h, in, va + ProbeCol * BlockBytes, BlockBytes)) { return Look::Failed; }
+                    const u64 h = Hash64(in, BlockBytes);
+                    if (p.probe[b][r] == h) { continue; }
+                    p.probe[b][r] = h;
+                }
+                if (!DbgRead(g_od.h, in, va, row_bytes)) { return Look::Failed; }
+                const u64 t = NowNs(), h = Hash64(in, row_bytes);
+                const bool old = p.seen[b][r] == h;
+                p.seen[b][r] = h;
+                /* it reads as what shows: the looks that found it half drawn no
+                 * longer count (they added up over seconds of good ones, and
+                 * every 20th was shown: a glitch each 2.3 s) */
+                if (shown && p.held[si][r] == h) { p.holes[r] = 0; }
+                /* what shows already - or, in this buffer, the older picture */
+                if (p.held[shown ? si : di][r] == h) {
+                    if (shown && t - p.hot_ns[r] < UINT64_C(1000000000)) { same[r] = h; }
+                    continue;
+                }
+                differs = true;
+                h1[r] = h;
+                t1[r] = t;
+                if (shown && old) { continue; }      /* taken along if another strip is new: this buffer is the newer one then */
+                p.hot_ns[r] = t;
+                news = true;
+            }
+            if (!differs) { p.missed = 0; }
+            if (!news) { return Look::Same; }
+            const bool together = shown && p.missed < TogetherTries;
+            for (u32 r = 0; r < 6; ++r) {
+                if (h1[r] == 0) { continue; }
+                if (together && moved) { break; }
+                const u64 va = buf + (r * 80 + p.col0) * BlockBytes, h = h1[r];
+                if (const u64 age = NowNs() - t1[r]; age < SettleMs * UINT64_C(1000000)) {
+                    Pump(g_od);
+                    os::SleepThread(TimeSpan::FromNanoSeconds(static_cast<s64>(SettleMs * UINT64_C(1000000) - age)));
+                }
+                Pump(g_od);
+                if (!DbgRead(g_od.h, in, va, row_bytes)) { return Look::Failed; }
+                if (Hash64(in, row_bytes) != h) { p.seen[b][r] = 0; moved = true; continue; }
+                /* it stood still, but in the middle of being drawn. After a
+                 * second of nothing else it is taken as it is */
+                if (!(p.half ? ovlhalf::Finished(in, r) : ovlhalf::PanelFinished(in, r, p.cols)) && ++p.holes[r] < 20) { p.seen[b][r] = 0; moved = true; ++p.unfinished; continue; }
+                p.holes[r] = 0;
+                if (shown && !fresh) {
+                    /* the hidden buffer starts as a copy of what shows */
+                    std::memcpy(dst, g_area + OffBig[si], p.half ? FsBuf : BigBuf);
+                    std::memcpy(p.held[di], p.held[si], sizeof(p.held[di]));
+                }
+                fresh = true;
                 if (p.half) { HalveRow(in, r, dst); }
                 else {
                     static_cast<void>(Unpremultiply(in, row_bytes));
-                    std::memcpy(dst + r * row_bytes, in, row_bytes);
+                    if (g_flip) { ovlflip::FlipBlocks(in, row_bytes); }
+                    std::memcpy(dst + (g_flip ? 5 - r : r) * row_bytes, in, row_bytes);
                 }
                 p.held[di][r] = h;
             }
-            p.held_valid[di] = true;
+            /* a strip read before the drawing began and the next one after it:
+             * the first still has to read as it did */
+            for (u32 r = 0; together && !moved && r < 6; ++r) {
+                if (same[r] == 0) { continue; }
+                Pump(g_od);
+                if (!DbgRead(g_od.h, in, buf + (r * 80 + p.col0) * BlockBytes, row_bytes)) { return Look::Failed; }
+                moved = Hash64(in, row_bytes) != same[r];
+            }
+            if (moved) { ++p.torn; }
+            if (together && moved) {
+                /* not this one: the hidden buffer is copied anew the next time */
+                for (u32 r = 0; r < 6; ++r) { if (h1[r] != 0) { p.seen[b][r] = 0; } }
+                ++p.missed;
+                return Look::Moving;
+            }
+            bool whole = fresh;
+            for (u32 r = 0; r < 6; ++r) { whole = whole && p.held[di][r] != 0; }
+            if (!whole) { return moved || fresh ? Look::Moving : Look::Same; }
             armDCacheFlush(dst, BigBuf);
-            p.pub->store(di | 2u, std::memory_order_release);
+            p.pub->store(di | 2u | FlipBit(), std::memory_order_release);
+            if (shown && !together) { ++p.apart; }
+            p.missed = 0;
             ++p.copies;
             return Look::Copied;
         }
@@ -537,7 +604,8 @@ namespace ams::mitm::applet {
                 if (p.active->load(std::memory_order_relaxed)) {
                     p.active->store(false, std::memory_order_relaxed);
                     p.pub->store(0, std::memory_order_relaxed);
-                    LogLine("overlays: %s closed", p.name);
+                    LogLine("overlays: %s closed (this minute: %u pictures taken, %u looks caught it being drawn; %u strips half drawn, %u pictures strip by strip)", p.name, p.copies, p.torn, p.unfinished, p.apart);
+                    p.unfinished = p.apart = 0;
                 }
                 return;
             }
@@ -552,14 +620,16 @@ namespace ams::mitm::applet {
 
         void StepPanels() {
             const u64 buf = g_od.base + (g_fs.turn & 1) * OdBufBytes;
-            const bool fs = BlockShows(buf, 2, 10) && BlockShows(buf, 2, 40);
+            const bool fs = FullScreenShows(buf);
             PanelWatch(g_fs, fs);
             if (fs) {
                 if (g_qs_active.load(std::memory_order_relaxed)) { PanelWatch(g_qs, false); }
                 return;
             }
             const u64 qbuf = g_od.base + (g_qs.turn & 1) * OdBufBytes;
-            PanelWatch(g_qs, BlockShows(qbuf, 2, 65));
+            /* the other buffer may still hold the power menu's last dimmed
+             * picture: its right side was shown as the quick settings */
+            PanelWatch(g_qs, BlockShows(qbuf, 2, 65) && !FullScreenShows(qbuf));
         }
 
         /* Tesla: while it presents, its last queued buffer 10 times a second */
@@ -736,12 +806,15 @@ namespace ams::mitm::applet {
                     const u32 col0 = c * 14, nc = geo.cols - col0 < 14 ? geo.cols - col0 : 14;
                     ConvertTeslaCols(in + col0 * BlockBytes, out, nc);
                     const size_t off = static_cast<size_t>(2 * col0) * BlockBytes, len = static_cast<size_t>(2 * nc) * BlockBytes;
+                    if (g_flip) { ovlflip::FlipBlocks(out, len); }
                     std::memcpy(dst + off, out, len);
                     armDCacheFlush(dst + off, len);
                 } else {
                     ConvertTeslaCols(in + c * TeslaSrcRow, out, 14);
-                    std::memcpy(dst + c * TeslaDstRow, out, TeslaDstRow);
-                    armDCacheFlush(dst + c * TeslaDstRow, TeslaDstRow);
+                    if (g_flip) { ovlflip::FlipBlocks(out, TeslaDstRow); }
+                    u8 *to = dst + (g_flip ? 5 - c : c) * TeslaDstRow;
+                    std::memcpy(to, out, TeslaDstRow);
+                    armDCacheFlush(to, TeslaDstRow);
                 }
                 g_tesla_held[di][c] = rh[c];
                 ++g_tesla_rows;
@@ -751,7 +824,7 @@ namespace ams::mitm::applet {
                                    : TeslaDim{ TeslaW, TeslaH, TeslaW, TeslaH };
             g_tesla_held_valid[di] = true;
             g_tesla_hash = h;
-            g_tesla_pub.store(di | 2u, std::memory_order_release);
+            g_tesla_pub.store(di | 2u | FlipBit(), std::memory_order_release);
             ++g_tesla_frames;
         }
 
@@ -790,11 +863,22 @@ namespace ams::mitm::applet {
                         tables = true;
                     }
                     const u64 t0 = NowNs();
+                    if (const bool want = g_flip_want.load(std::memory_order_relaxed); want != g_flip) {
+                        /* the other way up from here on: nothing we hold fits */
+                        g_flip = want;
+                        g_bar_pub.store(0, std::memory_order_relaxed);
+                        g_tesla_pub.store(0, std::memory_order_relaxed);
+                        g_tesla_held_valid[0] = g_tesla_held_valid[1] = false;
+                        PanelReset(g_qs);
+                        PanelReset(g_fs);
+                        LogLine("overlays: stored %s now, as the game presents", want ? "upside down" : "the right way up");
+                    }
                     if ((tick % 10) == 0) {
                         StepBar();
                     }
-                    /* the panels: 20 looks a second */
-                    if ((tick % 5) == 0 && g_od.h != svc::InvalidHandle) { StepPanels(); }
+                    /* the panels: 20 looks a second to notice one; open, the
+                     * quick settings 50 and the power menu as many as it takes */
+                    if (((tick % 5) == 0 || ((tick % 2) == 0 && g_qs_active.load(std::memory_order_relaxed)) || g_fs_active.load(std::memory_order_relaxed)) && g_od.h != svc::InvalidHandle) { StepPanels(); }
                     StepTesla();   /* it keeps its own pace */
                     g_work_ns += NowNs() - t0;
                 }
@@ -838,6 +922,9 @@ namespace ams::mitm::applet {
 
     bool OverlaysArmed() { return g_armed; }
 
+    bool OverlayMenuOpen() { return g_fs_active.load(std::memory_order_relaxed) || g_qs_active.load(std::memory_order_relaxed); }
+    u64 OverlaySoundPid() { return g_armed ? PidOf(OverlayDispProgramId) : 0; }
+
     void OverlaySetCalibrated(bool ok) {
         g_calibrated.store(ok, std::memory_order_relaxed);
         if (!ok) { LogLine("overlays: OFF for this boot - the blend check failed"); }
@@ -876,7 +963,9 @@ namespace ams::mitm::applet {
         g_fs_active.store(false, std::memory_order_relaxed);
     }
 
-    u32 OverlayPlanes(OverlayPlane *out, u32 max) {
+    u32 OverlayPlanes(OverlayPlane *out, u32 max, bool flip) {
+        g_flip_want.store(flip, std::memory_order_relaxed);
+        const u32 up = flip ? 6u : 2u;   /* holds pixels, this way up */
         if (!g_calibrated.load(std::memory_order_relaxed) || !g_area_up.load(std::memory_order_acquire)) { return 0; }
         const u32 dev = g_area_dev.load(std::memory_order_relaxed);
         if (dev == 0) { return 0; }
@@ -884,22 +973,22 @@ namespace ams::mitm::applet {
         const u32 fp = g_fs_pub.load(std::memory_order_acquire);
         const u32 qp = g_qs_pub.load(std::memory_order_acquire);
         const u32 tp = g_tesla_pub.load(std::memory_order_acquire);
-        if (n < max && g_fs_active.load(std::memory_order_relaxed) && (fp & 2)) {
+        if (n < max && g_fs_active.load(std::memory_order_relaxed) && (fp & 6) == up) {
             out[n++] = { dev + static_cast<u32>(OffBig[fp & 1]), FsW, FsH, vic::PIXFMT_A8R8G8B8, 0, 0, 1280, 720 };
             static bool said = false;
             if (!said) { said = true; LogLine("overlays: a full-screen one (the power menu) is in the stream (first frame)"); }
-        } else if (n < max && g_qs_active.load(std::memory_order_relaxed) && (qp & 2)) {
+        } else if (n < max && g_qs_active.load(std::memory_order_relaxed) && (qp & 6) == up) {
             out[n++] = { dev + static_cast<u32>(OffBig[qp & 1]), QsW, QsH, vic::PIXFMT_A8R8G8B8, QsX, 0, QsW, QsH };
             static bool said = false;
             if (!said) { said = true; LogLine("overlays: the quick settings are in the stream (first frame)"); }
-        } else if (n < max && (tp & 2) && AgoNs(g_tesla_present_tick.load(std::memory_order_relaxed)) < TeslaHold()) {
+        } else if (n < max && (tp & 6) == up && AgoNs(g_tesla_present_tick.load(std::memory_order_relaxed)) < TeslaHold()) {
             const TeslaDim &td = g_tesla_dim[tp & 1];
             out[n++] = { dev + static_cast<u32>(OffBig[tp & 1]), td.w, td.h, vic::PIXFMT_A8R8G8B8, 0, 0, td.dw, td.dh };
             static bool said = false;
             if (!said) { said = true; LogLine("overlays: Tesla is in the stream (first frame)"); }
         }
         const u32 bp = g_bar_pub.load(std::memory_order_acquire);
-        if (n < max && (bp & 2) && AgoNs(g_bar_change_tick.load(std::memory_order_relaxed)) < BarHoldNs) {
+        if (n < max && (bp & 6) == up && AgoNs(g_bar_change_tick.load(std::memory_order_relaxed)) < BarHoldNs) {
             out[n++] = { dev + static_cast<u32>(OffBar[bp & 1]), BarW, BarH, vic::PIXFMT_A8R8G8B8, 0, 0, BarW, BarH };
             static bool said = false;
             if (!said) { said = true; LogLine("overlays: the volume bar is in the stream (first frame)"); }
