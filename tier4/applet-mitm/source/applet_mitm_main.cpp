@@ -691,7 +691,12 @@ namespace ams {
         void HeartbeatThread(void *) {
             for (u32 i = 1; ; i++) {
                 for (u32 t = 0; t < 12; ++t) {
-                    os::SleepThread(TimeSpan::FromMilliSeconds(250));
+                    /* 250 ms in all; what is in front of the game is asked for in between too,
+                     * so that a window opened over it is not noticed up to 250 ms late */
+                    for (u32 k = 0; k < 3; ++k) {
+                        if (k != 0) { mitm::applet::RefreshViewerFocus(); }
+                        os::SleepThread(TimeSpan::FromMilliSeconds(k == 0 ? 84 : 83));
+                    }
                     if (g_ballast_mb != 0 && armTicksToNs(armGetSystemTick()) >= static_cast<u64>(g_ballast_delay_s) * UINT64_C(1000000000)) { BallastTake(); }
                     /* v0.7.13: the stacks' high-water marks, 2 and 10 minutes in, then hourly */
                     if (t == 0 && (i == 40 || i == 200 || (i > 200 && i % 1200 == 0))) { mitm::applet::LogStackUse(); }

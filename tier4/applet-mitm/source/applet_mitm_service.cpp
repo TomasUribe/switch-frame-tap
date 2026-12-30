@@ -6,6 +6,7 @@
 #include "applet_mitm_gbuf.hpp"
 #include "applet_mitm_nv.hpp"
 #include "applet_mitm_am.hpp"
+#include "applet_mitm_uisource.hpp"
 #include "applet_mitm_control.hpp"
 #include "applet_mitm_uibinder.hpp"
 #include <atomic>
@@ -330,9 +331,13 @@ namespace ams::mitm::applet {
             /* v0.7.14: while the HOME menu streams, a game's presents only
              * say that the game is back (the UI session ends on that) */
             if (album) { g_applet_target_pid.store(ci.process_id.value, std::memory_order_relaxed); }
-            else if (ci.process_id.value == g_app_pid.load(std::memory_order_relaxed)) { g_app_present_tick.store(armGetSystemTick(), std::memory_order_relaxed); }
+            else if (ci.process_id.value == g_app_pid.load(std::memory_order_relaxed)) {
+                g_app_present_tick.store(armGetSystemTick(), std::memory_order_relaxed);
+                g_app_shown_pid.store(ci.process_id.value, std::memory_order_relaxed);
+            }
             if (g_ui_session_active.load(std::memory_order_relaxed)) {
-                if (!GameIsBackground(ci.process_id.value)) { g_game_presented_in_ui.store(true, std::memory_order_relaxed); }
+                const bool ui_quiet = armTicksToNs(armGetSystemTick()) - g_ui_drawn_ns.load(std::memory_order_relaxed) >= UINT64_C(150000000);
+                if (ui_quiet && !GameIsBackground(ci.process_id.value)) { g_game_presented_in_ui.store(true, std::memory_order_relaxed); }
             } else {
                 g_present_pid.store(ci.process_id.value, std::memory_order_relaxed);
                 RecordPresent(qs, have_fence, fn, fv, xf, crop);
@@ -490,6 +495,7 @@ namespace ams::mitm::applet {
 
     /* ---- vi:u root ---------------------------------------------------- */
 
+    constinit std::atomic<u64> g_app_shown_pid{0};
     constinit std::atomic<u64> g_app_pid{0};
     constinit std::atomic<u64> g_crop_full_pid{0};
 

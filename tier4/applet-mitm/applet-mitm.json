@@ -42,6 +42,7 @@
         "appletOE",
         "lbl",
         "dispdrv",
+        "caps:sc",
         "aud:a",
         "audrec:u",
         "audout:u",
