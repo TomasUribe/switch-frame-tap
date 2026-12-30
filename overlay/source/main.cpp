@@ -84,10 +84,17 @@ namespace {
 
     /* v0.1.1b: the never-attach list - for apps that refuse to run under a
      * debugger (TiCo's protected builds) */
-    void SftapSetAppExcluded(u64 tid, bool excluded) {
-        if (!SftapConnect()) { return; }
+    Result SftapSetAppExcluded(u64 tid, bool excluded) {
+        if (!SftapConnect()) { return MAKERESULT(Module_Libnx, LibnxError_NotFound); }
         const struct { u64 tid; u8 excluded; u8 pad[7]; } in = { tid, static_cast<u8>(excluded ? 1 : 0), {} };
-        serviceDispatchIn(&g_sftap, 3, in);
+        Result rc = serviceDispatchIn(&g_sftap, 3, in);
+        if (R_FAILED(rc)) {
+            /* the session is gone (the module restarted): once more on a new one */
+            serviceClose(&g_sftap);
+            g_sftap_open = false;
+            if (SftapConnect()) { rc = serviceDispatchIn(&g_sftap, 3, in); }
+        }
+        return rc;
     }
 
     /* v0.7.18: the module reads config.ini again (sftap 2, as the app does after saving) */
@@ -269,12 +276,23 @@ namespace {
                 list->addItem(m_toggle);
                 m_app = new tsl::elm::ListItem("Stream this app");
                 m_app->setClickListener([this](u64 keys) {
-                    if ((keys & HidNpadButton_A) && m_have && m_st.version >= 3 && m_st.app_tid != 0) {
-                        SftapSetAppExcluded(m_st.app_tid, m_st.app_excluded == 0);
-                        m_tick = 0;
+                    if (!(keys & HidNpadButton_A)) { return false; }
+                    /* what it does, or why not, is on the line at once: a press
+                     * that never reached the module looked like nothing */
+                    m_have = SftapStatus(&m_st);
+                    if (!m_have) { m_app->setValue("Module not reached", true); m_tick = 1; return true; }
+                    if (m_st.version < 3 || m_st.app_tid == 0) { m_app->setValue("No app", true); m_tick = 1; return true; }
+                    const bool skip = m_st.app_excluded == 0;
+                    if (const Result rc = SftapSetAppExcluded(m_st.app_tid, skip); R_FAILED(rc)) {
+                        char b[32];
+                        std::snprintf(b, sizeof(b), "Error 0x%x", rc);
+                        m_app->setValue(b, true);
+                        m_tick = 1;   /* stays for half a second, then the state again */
                         return true;
                     }
-                    return false;
+                    m_app->setValue(skip ? "Off" : "On", skip);
+                    m_tick = 1;
+                    return true;
                 });
                 list->addItem(m_app);
                 {

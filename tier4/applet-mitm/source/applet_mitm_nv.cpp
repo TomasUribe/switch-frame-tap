@@ -3579,6 +3579,10 @@ namespace ams::mitm::applet {
              * All-Stars runs its games with OfflineWeb open; pressing "-"
              * moved its menu onto a layer of its own, this session followed
              * it (upside down) and the console went down a second later */
+            /* nor the HOME menu over such a game: it came up fine, but closing
+             * the game from there lets OfflineWeb grow to ~490 of the 500 MB
+             * within one look at the pool, and with our 42 MB still in it the
+             * console went down (LibAppletOf 2003-0008) */
             if (WebAppletOpen()) {
                 static bool said = false;
                 if (!said) { LogLine("   live-ui: a web applet is open - the HOME menu is not streamed meanwhile"); said = true; }
@@ -3730,13 +3734,21 @@ namespace ams::mitm::applet {
          * never-attach list, as "Stream this app" off in the overlay does, so
          * its next start runs untouched. Not the Homebrew Menu over a game
          * (hbl runs under the game's program id, which would then be skipped)
-         * nor the Album's homebrew. */
+         * nor the Album's homebrew.
+         * Only the first attach in the app's life counts, and only the second
+         * start in a row that ends so: Kingdom Hearts, attached to again after
+         * a look at the HOME menu and closed by the player 2.5 s later, was
+         * skipped nine minutes into the game. */
         constexpr u64 AutoSkipNs = UINT64_C(6000000000);
         struct AttachRecord { u64 tid; u64 ns; bool candidate; };
 
         AttachRecord NoteAttach(u64 pid, bool applet_target) {
             AttachRecord r = { g_app_tid.load(std::memory_order_relaxed), armTicksToNs(armGetSystemTick()), false };
-            if (applet_target || r.tid == 0 || g_pmdmnt_rc != 0) { return r; }
+            static constinit u64 s_attached_pid = 0;
+            if (applet_target) { return r; }
+            const bool again = s_attached_pid == pid;
+            s_attached_pid = pid;
+            if (again || r.tid == 0 || g_pmdmnt_rc != 0) { return r; }
             os::NativeHandle h = os::InvalidNativeHandle;
             ncm::ProgramLocation loc = {};
             cfg::OverrideStatus st = {};
@@ -3749,7 +3761,15 @@ namespace ams::mitm::applet {
 
         void AutoSkipIfClosedAtOnce(const AttachRecord &a) {
             const u64 ms = (armTicksToNs(armGetSystemTick()) - a.ns) / UINT64_C(1000000);
-            if (!a.candidate || ms * UINT64_C(1000000) > AutoSkipNs) { return; }
+            static constinit u64 s_once_tid = 0;
+            if (!a.candidate) { return; }
+            if (ms * UINT64_C(1000000) > AutoSkipNs) { if (s_once_tid == a.tid) { s_once_tid = 0; } return; }
+            if (s_once_tid != a.tid) {
+                s_once_tid = a.tid;
+                LogLine("   live: %016llx closed itself %llu ms after the stream attached - skipped if its next start ends so too",
+                        static_cast<unsigned long long>(a.tid), static_cast<unsigned long long>(ms));
+                return;
+            }
             SetExcluded(a.tid, true);
             LogLine("   live: %016llx closed itself %llu ms after the stream attached (anti-debug, as TiCo) - skipped from now on; \"Stream this app\" in the overlay brings it back",
                     static_cast<unsigned long long>(a.tid), static_cast<unsigned long long>(ms));
@@ -6702,7 +6722,7 @@ namespace ams::mitm::applet {
              * unless slot_base is a region exactly the swapchain's size and
              * the slots are offsets in it (MK8) */
             void PrepareSlots(::ams::svc::Handle dbg, u64 slot_base, const char *who) {
-                sep = sep_locked = still_guessed = false;
+                sep = sep_locked = still_guessed = guess_trusted = false;
                 sig_points = SigPoints;
                 u64 span = buf_bytes;
                 for (u32 k = 0; k < nslots; ++k) { if (slot_off[k] + static_cast<u64>(buf_bytes) > span) { span = slot_off[k] + static_cast<u64>(buf_bytes); } }
@@ -6818,10 +6838,14 @@ namespace ams::mitm::applet {
                  * Stardew Valley's 14-19 candidates took 28-43 ms a frame
                  * (17-23 fps) and never matched. Its slots were among those the
                  * display maps. Direct reads keep every candidate as before. */
-                if ((!sep_layout || DbgIsDmnt(dbg)) && ncand > nslots) {
+                /* and for direct reads when the display maps exactly as many as
+                 * there are slots: Super Mario 64 (3D All-Stars) has 3 of 11,
+                 * never matched in the 2.5 s, or matched slot 2 to a copy the
+                 * display does not map (625/1000) */
+                if (ncand > nslots) {
                     u32 kept = 0;
                     for (u32 c = 0; c < ncand; ++c) { if (devc[c] >= 2) { ++kept; } }
-                    if (kept >= nslots && kept < ncand) {
+                    if ((!sep_layout || DbgIsDmnt(dbg) || kept == nslots) && kept >= nslots && kept < ncand) {
                         u32 k2 = 0;
                         for (u32 c = 0; c < ncand; ++c) { if (devc[c] >= 2) { cand[k2] = cand[c]; devc[k2] = devc[c]; ++k2; } }
                         LogLine("   %s: %u of %u candidates kept - the regions mapped for 2 or more devices (the display's too)", who, kept, ncand);
@@ -7397,9 +7421,16 @@ namespace ams::mitm::applet {
             void HoldForMatch(::ams::svc::Handle dbg) {
                 if (hold_done || !sep || sep_locked || still_guessed || guess_trusted) { return; }
                 hold_done = true;
+                /* only the slots themselves left to tell apart: their order is all
+                 * that is open (Super Mario Galaxy and Sunshine: 0 and 1 swapped),
+                 * a moving picture shows it within 24 frames */
+                const u64 max_ns = chain_display && ncand == nslots ? UINT64_C(1200000000) : UINT64_C(2500000000);
                 const u64 t0 = armTicksToNs(armGetSystemTick());
                 u32 c = g_queue_count.load(std::memory_order_acquire);
-                while (!sep_locked && !still_guessed && armTicksToNs(armGetSystemTick()) - t0 < UINT64_C(2500000000)) {
+                /* not while an applet waits for our memory: it starts after 1.5 s
+                 * whether it is back or not (Super Mario Galaxy opened OfflineWeb
+                 * just as this began, and got it with 0.1 s to spare) */
+                while (!sep_locked && !still_guessed && !g_applet_needs_memory.load(std::memory_order_relaxed) && armTicksToNs(armGetSystemTick()) - t0 < max_ns) {
                     if (g_queue_count.load(std::memory_order_acquire) == c) { os::SleepThread(TimeSpan::FromMilliSeconds(1)); continue; }
                     ++c;
                     PresentSnap p;
@@ -8421,8 +8452,12 @@ namespace ams::mitm::applet {
                     if (qt != 0) {
                         const u64 age_ms = armTicksToNs(armGetSystemTick() - qt) / UINT64_C(1000000);
                         const char *home_why = nullptr;
-                        /* v0.7.17: 0.5 s with a web applet's menu over the game */
-                        const bool web_fast = age_ms >= 500 && WebMenuUp();
+                        /* v0.7.17: 0.5 s with a web applet's menu over the game.
+                         * Not while am says the game is in front: Super Mario
+                         * 64 (3D All-Stars) stands still ~0.55 s between two
+                         * areas with OfflineWeb open as always, and each door
+                         * cost ~6 s of black picture */
+                        const bool web_fast = age_ms >= 500 && !GameIsInFront(g_live_pid.load(std::memory_order_relaxed)) && WebMenuUp();
                         if (web_fast || HomeDetachShouldFire(age_ms, g_home_detach_ms, g_home_fallback_ms, std::addressof(home_why))) {
                             why = "HOME / game stopped presenting";
                             if (web_fast && home_why == nullptr) { home_why = "web menu over game"; }
@@ -8981,8 +9016,12 @@ namespace ams::mitm::applet {
                     if (qt != 0) {
                         const u64 age_ms = armTicksToNs(armGetSystemTick() - qt) / UINT64_C(1000000);
                         const char *home_why = nullptr;
-                        /* v0.7.17: 0.5 s with a web applet's menu over the game */
-                        const bool web_fast = age_ms >= 500 && WebMenuUp();
+                        /* v0.7.17: 0.5 s with a web applet's menu over the game.
+                         * Not while am says the game is in front: Super Mario
+                         * 64 (3D All-Stars) stands still ~0.55 s between two
+                         * areas with OfflineWeb open as always, and each door
+                         * cost ~6 s of black picture */
+                        const bool web_fast = age_ms >= 500 && !GameIsInFront(g_live_pid.load(std::memory_order_relaxed)) && WebMenuUp();
                         if (web_fast || HomeDetachShouldFire(age_ms, g_home_detach_ms, g_home_fallback_ms, std::addressof(home_why))) {
                             why = "HOME / game stopped presenting";
                             if (web_fast && home_why == nullptr) { home_why = "web menu over game"; }

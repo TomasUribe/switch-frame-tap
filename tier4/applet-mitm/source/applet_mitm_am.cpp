@@ -30,6 +30,12 @@ namespace ams::mitm::applet {
         return (snapshot >> 8) == pid && (state == 2 || state == 3);
     }
 
+    bool GameIsInFront(u64 pid) {
+        if (!pid || !HomeFocusEnabled()) { return false; }
+        const u64 snapshot = g_dock_focus_snapshot.load(std::memory_order_relaxed);
+        return (snapshot >> 8) == pid && static_cast<u8>(snapshot) == 1;
+    }
+
     namespace {
 
         /* Forwarded objects are closed with the wrapper: a domain object of

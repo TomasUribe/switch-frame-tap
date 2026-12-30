@@ -54,6 +54,8 @@ namespace ams::mitm::applet {
 
     /* Explicit LibraryApplet (2) or HOME/sleep (3), exact PID and HOME-enabled viewer. */
     bool GameIsBackground(u64 pid);
+    /* am says the game is in front (false: it is not, or am was not asked) */
+    bool GameIsInFront(u64 pid);
     bool ViewerSessionActive();
     void ViewerUsbDisconnected();
     bool HomeFocusEnabled();
