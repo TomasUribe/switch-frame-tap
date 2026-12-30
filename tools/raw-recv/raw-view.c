@@ -153,6 +153,9 @@ static const char *g_shot = NULL;    /* --shot: save the last frame drawn (overl
 static int g_open_settings = 0;      /* --settings / --padmenu: the drawer open at start, on page 1 / 2 (tests) */
 static const char *g_mp4 = NULL;     /* --mp4 FILE: record into FILE from the start (tests) */
 static const char *g_rec_dir = NULL; /* --rec-dir DIR: where R saves (default Videos/Switch Frame Tap) */
+/* Settings -> Debug mode: the console's log arrives live, in console.log
+ * (report.h); --console-log FILE turns it on for one run */
+static int g_debug_mode = 0, g_debug_cli = 0;
 static char g_viewer_log_path[1200] = "";   /* v0.7.24: viewer.log, for Report a problem (report.h) */
 static int g_win_w = 0, g_win_h = 0;  /* --window WxH: keep the window this size (tests) */
 /* Remembered window box (viewer.ini). Applied at create; kept across stream start. */
@@ -807,6 +810,7 @@ static void prefs_load(void)
         if (sscanf(line, "stats_overlay=%d", &hm) == 1 && hm >= 0 && hm < HUD_MODES) g_hud = hm;
         if (sscanf(line, "vsync=%d", &hm) == 1) g_vsync = hm != 0;
         if (sscanf(line, "smooth_pacing=%d", &hm) == 1) g_pacing = hm != 0;
+        if (sscanf(line, "debug_mode=%d", &hm) == 1) g_debug_mode = hm != 0;
         if (sscanf(line, "volume=%d", &hm) == 1 && hm >= 0 && hm <= 100) SDL_AtomicSet(&g_volume, hm);
         if (sscanf(line, "upscaler=%127s", v) == 1) up_set_by_key(v);
         if (sscanf(line, "fsr_sharpness=%d", &hm) == 1 && hm >= 0 && hm <= 100) g_fsr_sharpness = hm;
@@ -937,6 +941,7 @@ static void prefs_save(void)
     fprintf(f, "volume=%d\n", SDL_AtomicGet(&g_volume));
     fprintf(f, "fsr_sharpness=%d\n", g_fsr_sharpness);
     fprintf(f, "smooth_pacing=%d\n", g_pacing);
+    fprintf(f, "debug_mode=%d\n", g_debug_mode);
     fprintf(f, "render_scale=%d\n", g_up_scale);
     fprintf(f, "one_file_recording=%d\n", g_rec_one_file);
     pad_prefs_save(f);
@@ -1532,12 +1537,14 @@ static void key_send_pending(void)
      * size the recording started at (it scales the picture), so the MP4 stays
      * one file; "SFTU" lets it follow the game again (#44). */
     /* v0.7.19: "SFTL" only with "One file per recording" on (Settings) */
-    static const unsigned char msg_crop[12] = { 'S', 'F', 'T', 'K', 'S', 'F', 'T', 'C', 'S', 'F', 'T', 'U' };
-    static const unsigned char msg_nocrop[12] = { 'S', 'F', 'T', 'K', 'S', 'F', 'T', 'D', 'S', 'F', 'T', 'L' };
-    static const unsigned char msg_nocrop_free[12] = { 'S', 'F', 'T', 'K', 'S', 'F', 'T', 'D', 'S', 'F', 'T', 'U' };
+    /* + "SFTV" with Debug mode on - the console's log lines as they are written (console.log, report.h) */
+    static const unsigned char msg_crop[16] = { 'S', 'F', 'T', 'K', 'S', 'F', 'T', 'C', 'S', 'F', 'T', 'U', 'S', 'F', 'T', 'V' };
+    static const unsigned char msg_nocrop[16] = { 'S', 'F', 'T', 'K', 'S', 'F', 'T', 'D', 'S', 'F', 'T', 'L', 'S', 'F', 'T', 'V' };
+    static const unsigned char msg_nocrop_free[16] = { 'S', 'F', 'T', 'K', 'S', 'F', 'T', 'D', 'S', 'F', 'T', 'U', 'S', 'F', 'T', 'V' };
     const unsigned char *msg = rec_active() ? (g_rec_one_file ? msg_nocrop : msg_nocrop_free) : msg_crop;
+    const int msg_len = g_debug_mode || g_debug_cli ? 16 : 12;
     SDL_LockMutex(g_tx_m);
-    if (g_sock != SOCK_BAD) { send(g_sock, (const char *)msg, sizeof(msg_crop), 0); }
+    if (g_sock != SOCK_BAD) { send(g_sock, (const char *)msg, msg_len, 0); }
     else if (g_usb) {
         /* v0.7.18: the console takes a request only while a buffer of its own
          * waits for it - between two, the 20 ms run out and the request was
@@ -1545,7 +1552,7 @@ static void key_send_pending(void)
          * tries 150 ms apart. */
         static int tries = 0;
         int n = 0;
-        const int rc = libusb_bulk_transfer(g_usb, SFT_EP_OUT, (unsigned char *)msg, sizeof(msg_crop), &n, 20);
+        const int rc = libusb_bulk_transfer(g_usb, SFT_EP_OUT, (unsigned char *)msg, msg_len, &n, 20);
         if (rc == LIBUSB_ERROR_TIMEOUT && n == 0 && ++tries < 14) { SDL_AtomicSet(&g_want_key, 1); s_retry_at = SDL_GetTicks64() + 150; }
         else { tries = 0; s_retry_at = 0; }
     }
@@ -1604,6 +1611,7 @@ static int reader_main(void *arg)
             static uint8_t abuf[64 * 1024];
             if (hdr.length > sizeof(abuf)) { static uint8_t sink[4096]; for (uint32_t k = 0; k < hdr.length; k += sizeof(sink)) read_exact(sink, (hdr.length - k) < sizeof(sink) ? (hdr.length - k) : sizeof(sink), 5000); continue; }
             if (read_exact(abuf, hdr.length, 5000) != (int)hdr.length) continue;
+            if (hdr.flags & SFT_FLAG_LIVELOG) { console_log_packet(abuf, hdr.length); continue; }
             if (hdr.flags & SFT_FLAG_REPORT) { report_packet(abuf, hdr.length, hdr.height == 1); continue; }   /* v0.7.24 */
             if (hdr.flags & SFT_FLAG_STATUS) { status_packet(abuf, hdr.length); continue; }
             audio_packet(abuf, hdr.length, hdr.width, hdr.height);
@@ -2355,6 +2363,18 @@ static void act_pacing(int on)
     prefs_save();
     hud_toast(g_pacing ? "Smooth pacing on: frames at the game's rhythm" : "Smooth pacing off: each frame as soon as it arrives");
     fprintf(stderr, "\nsmooth pacing %s\n", g_pacing ? "on" : "off");
+}
+
+/* the console's log, live (report.h). Off: its lines are no longer written; the
+ * console stops sending them when the connection starts anew */
+static void act_debug(int on)
+{
+    g_debug_mode = on;
+    if (!on) g_debug_cli = 0;
+    prefs_save();
+    if (on) key_request();     /* the request goes along with this message */
+    hud_toast(on ? "Debug mode on: the Switch's log is saved live" : "Debug mode off");
+    fprintf(stderr, "\ndebug mode %s\n", on ? "on" : "off");
 }
 
 static void act_rec_one_file(int on)
@@ -3887,6 +3907,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--padmenu")) g_open_settings = 2;    /* tests: ...on the Controller page */
         else if (!strncmp(argv[i], "--padtab=", 9)) g_pad_tab = atoi(argv[i] + 9) % 3;
         else if (!strcmp(argv[i], "--ptr")) g_test_ptr = 1;
+        else if (!strcmp(argv[i], "--console-log") && i + 1 < argc) { snprintf(g_console_log_path, sizeof(g_console_log_path), "%s", argv[++i]); g_debug_cli = 1; }
         else if (!strcmp(argv[i], "--report")) g_report_cli = g_report_test = 1;          /* tests: Report a problem, once connected */
         else if (!strncmp(argv[i], "--padscroll=", 12)) g_test_scroll = (float)atoi(argv[i] + 12);   /* tests: the page scrolled */
         else if (!strcmp(argv[i], "--update")) { prefs_load(); return upd_cli(argv, 1); }

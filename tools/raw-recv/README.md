@@ -26,6 +26,13 @@ make                                   # must say "raw-view built WITH H.264"
 `viewer.prev.log`. On KDE Wayland the viewer prefers the native Wayland driver
 and falls back to X11 only if it cannot start.
 
+**Debug mode** (Settings, HELP) saves the console's own log live too, while a
+game streams: its new lines go
+to `console.log` beside `viewer.log` (the run before: `console.prev.log`;
+`--console-log FILE` picks another file). `tail -f` it. It needs a sysmodule
+that knows "SFTV"; older ones ignore the request. Tested on Linux only so far;
+more in the [main README](../../README.md#reading-the-log-live-debug-mode).
+
 `python3 ../sft_tool.py stats|last|artifacts|head` inspects recordings.
 
 macOS: [Metal FSR 1](METAL-FSR.md) integrates with the Upscaling setting (U);

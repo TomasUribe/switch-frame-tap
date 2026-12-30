@@ -44,6 +44,8 @@ run "version order for the updaters (common/sft_version.h)" \
     bash -c "gcc -std=c99 -Wall common/test/version_test.c -o $tmp/version_test && $tmp/version_test"
 run "viewer messages: old words, controller state, TCP split anywhere (v0.7.20)" \
     bash -c "g++ -std=c++20 -Wall -Itier4/applet-mitm/source tier4/applet-mitm/test/viewermsg_test.cpp -o $tmp/viewermsg_test && $tmp/viewermsg_test"
+run "live console log: ring, failed sends, overwritten lines" \
+    bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/live_log_test.cpp -o $tmp/live_log_test && $tmp/live_log_test"
 run "six-channel narrator folding, clipping, unchanged stereo/mono" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/audio_downmix_test.cpp -o $tmp/audio_downmix_test && $tmp/audio_downmix_test"
 run "early encode collection: pending, ready, once only, cancelled (PR #12)" \
@@ -65,6 +67,7 @@ run "nvframe_check: layouts, colour, NVENC-read diagnosis, 1080p frame + GOP" py
 run "nvp_check: IDR + P GOP, drift test" python3 tools/nvp_check.py selftest
 run "udev rules that tag uaccess sort before 73-seat-late (70-, not 99-)" bash tools/test/udev_rules_test.sh
 run "raw-view builds (with H.264)" bash -c "make -s -B -C tools/raw-recv raw-view | grep -q 'WITH H.264'"
+run "live console log end to end: a fake console -> raw-view -> console.log" python3 tools/raw-recv/live_log_test.py
 run "zero-copy VAAPI -> OpenGL builds (and off with ZEROCOPY=0); SFT_GUI_TESTS=1: same colours" bash tools/test/zerocopy_test.sh
 run "stream end to end: console packets -> raw-view -> H.264" python3 tools/sft_stream_test.py
 run "recording: console H.264 + audio -> MP4 (every frame decodes, AAC at 440 Hz)" bash tools/raw-recv/mp4_record_test.sh
