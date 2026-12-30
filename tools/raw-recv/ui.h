@@ -1443,7 +1443,7 @@ static void menu_draw(SDL_Renderer *ren)
     case MENU_WRONG_DEVICE:
         sc = UI_WARN; pill = "ANOTHER USB PROGRAM";
         head = "Another USB program has the Switch";
-        snprintf(nextbuf, sizeof(nextbuf), "The PC sees \"%s\". Remove it from the SD card and reboot, or use Network.", g_menu_other[0] ? g_menu_other : "SysDVR");
+        snprintf(nextbuf, sizeof(nextbuf), "The PC sees %s. %s", g_menu_other, g_menu_other_fix);
         next = nextbuf;
         break;
     case MENU_PAUSED:
