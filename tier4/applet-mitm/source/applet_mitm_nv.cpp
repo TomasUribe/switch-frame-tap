@@ -59,6 +59,7 @@
 #include "applet_mitm_gop.hpp"
 #include "applet_mitm_ovlprobe.hpp"
 #include "applet_mitm_overlay.hpp"
+#include "applet_mitm_ovlflip.hpp"
 #include "applet_mitm_vpad.hpp"
 #include <atomic>
 #include <cstring>
@@ -1131,6 +1132,9 @@ namespace ams::mitm::applet {
         constinit const BlendSlot *g_ovl_slots = nullptr;
         constinit u32 g_ovl_nslots = 0;
         constexpr u32 MaxOverlaySlots = 2;
+        /* the overlays over a game that presents upside down (flip-V): only
+         * once OverlayFlipCheck saw the VIC flip them as we expect */
+        constinit bool g_ovl_flip_ok = false;
 
         void FillSlot(vic::VicConfigStruct *c, u32 idx, const BlendSlot &b) {
             vic::SlotConfig *slot = std::addressof(c->slotStruct[idx].slotConfig);
@@ -1140,8 +1144,8 @@ namespace ams::mitm::applet {
             slot->ConstantAlpha       = b.constant_alpha ? 1 : 0;
             slot->SourceRectLeft      = 0;
             slot->SourceRectRight     = static_cast<u64>(b.src.rect_w - 1) << 16;
-            slot->SourceRectTop       = 0;
-            slot->SourceRectBottom    = static_cast<u64>(b.src.rect_h - 1) << 16;
+            slot->SourceRectTop       = static_cast<u64>(b.src.rect_y) << 16;
+            slot->SourceRectBottom    = static_cast<u64>(b.src.rect_y + b.src.rect_h - 1) << 16;
             slot->DestRectLeft        = b.dst_l;
             slot->DestRectRight       = b.dst_r;
             slot->DestRectTop         = b.dst_t;
@@ -1186,10 +1190,10 @@ namespace ams::mitm::applet {
          * of its 1920x1080 surface and the viewer shows only that; Ultrahand,
          * placed over the whole surface, came out zoomed 1.5x with its left
          * half outside the picture. */
-        u32 OverlaySlotsFor(const OutDesc &out, u32 vx, u32 vy, u32 vw, u32 vh, BlendSlot *ov) {
+        u32 OverlaySlotsFor(const OutDesc &out, u32 vx, u32 vy, u32 vw, u32 vh, bool flip, BlendSlot *ov) {
             if (vw == 0 || vh == 0 || vx + vw > out.w || vy + vh > out.h) { vx = vy = 0; vw = out.w; vh = out.h; }
             OverlayPlane p[MaxOverlaySlots];
-            const u32 n = OverlayPlanes(p, MaxOverlaySlots);
+            const u32 n = OverlayPlanes(p, MaxOverlaySlots, flip);
             for (u32 i = 0; i < n; ++i) {
                 BlendSlot &b = ov[i];
                 b = {};
@@ -1201,6 +1205,15 @@ namespace ams::mitm::applet {
                 b.dst_r = (r > vx + vw ? vx + vw : r) - 1;
                 b.dst_b = (bt > vy + vh ? vy + vh : bt) - 1;
                 b.k1 = 1023;
+                if (flip) {
+                    /* the output flip turns this round again: the surface is
+                     * upside down (its padding on top), its place mirrored */
+                    b.src.h      = ovlflip::PaddedRows(p[i].h);
+                    b.src.rect_y = ovlflip::FirstRow(p[i].h);
+                    const u32 top = b.dst_t;
+                    b.dst_t = out.h - 1 - b.dst_b;
+                    b.dst_b = out.h - 1 - top;
+                }
             }
             return n;
         }
@@ -1684,6 +1697,36 @@ namespace ams::mitm::applet {
             VicStage("csc:done");
         }
 
+        /* The same cards with the output flipped upside down: does the flip
+         * mirror slot 1's place and picture too, and does its source rect
+         * start where told? Slot 1: the 16 rows of the overlay card from row 8
+         * (8 black, 8 white) at the top of the output. Flipped they must come
+         * out at the bottom, black last. If not, a game that presents upside
+         * down gets no overlays, as before. */
+        void OverlayFlipCheck(const JobCtx &ctx, BlendSlot b) {
+            constexpr u32 H = 32, Stride = 256;
+            b.src.rect_y = 8;
+            b.src.rect_h = 16;
+            b.dst_t = 0;
+            b.dst_b = 15;
+            g_ovl_slots = std::addressof(b);
+            g_ovl_nslots = 1;
+            g_strip_flip = 2;
+            std::memset(g_vic_dst_buf, 0xAB, DstSize);
+            const bool done = RunOneJob("ovl:flip", VicJob::BlitStrip, true, ctx);
+            g_strip_flip = 0;
+            g_ovl_slots = nullptr;
+            g_ovl_nslots = 0;
+            /* the red byte in the middle of rows 4 (background), 12 (too), 20 (white), 28 (black) */
+            u8 v[4];
+            for (u32 i = 0; i < 4; ++i) { v[i] = g_vic_dst_buf[(i * (H / 4) + 4) * Stride * 4 + 32 * 4]; }
+            auto near = [](u32 a, u32 want) { return (a > want ? a - want : want - a) <= 3; };
+            g_ovl_flip_ok = done && near(v[0], 40) && near(v[1], 40) && near(v[2], 255) && near(v[3], 0);
+            LogLine("   overlays: flip check %s - rows %02x %02x %02x %02x (want 28 28 ff 00)%s",
+                    !done ? "DID NOT COMPLETE" : (g_ovl_flip_ok ? "passed" : "FAILED"), v[0], v[1], v[2], v[3],
+                    g_ovl_flip_ok ? "" : " - no overlays over games that present upside down");
+        }
+
         /* ---- v0.7.14: the overlays' blend check ----------------------------
          * Before overlays are blended into the stream, one VIC job on cards we
          * own checks what they rely on: the format the stream reads game
@@ -1739,6 +1782,7 @@ namespace ams::mitm::applet {
             LogLine("   overlays: blend check %s - transparent %02x%02x%02x (bg %02x%02x%02x), black %02x%02x%02x, white %02x%02x%02x, half %02x%02x%02x",
                     !done ? "DID NOT COMPLETE" : (ok ? "passed" : "FAILED"),
                     o[0][0], o[0][1], o[0][2], Bg[0], Bg[1], Bg[2], o[1][0], o[1][1], o[1][2], o[2][0], o[2][1], o[2][2], o[3][0], o[3][1], o[3][2]);
+            if (ok) { OverlayFlipCheck(ctx, b); }
             return ok;
         }
 
@@ -7865,8 +7909,10 @@ namespace ams::mitm::applet {
                 CropCentered(g_strip_src, g_strip_out);             /* v0.7.16 */
                 CropOffset(g_strip_src);                            /* v0.7.20 */
                 g_strip_flip = present_flip;
-                /* v0.7.14: the overlays showing now, over the game (not on a
-                 * flipped present: the output flip would mirror them) */
+                /* v0.7.14: the overlays showing now, over the game. On an
+                 * upside-down present (flip-V: Doom, Paper Mario) they are
+                 * stored and placed upside down, and the output flip rights
+                 * them; not on a mirrored one (flip-H, 180 degrees) */
                 BlendSlot ov[MaxOverlaySlots];
                 u32 vx = 0, vy = 0, vw = g_strip_out.w, vh = g_strip_out.h;
                 if (dyn_out != 0) {
@@ -7875,7 +7921,8 @@ namespace ams::mitm::applet {
                     vh = dyn_out & 0xFFFF;
                     if (dyn_center) { vx = ((g_strip_out.w - vw) / 2) & ~1u; vy = ((g_strip_out.h - vh) / 2) & ~1u; }   /* as the viewer's frame_crop */
                 }
-                g_ovl_nslots = present_flip == 0 ? OverlaySlotsFor(g_strip_out, vx, vy, vw, vh, ov) : 0;
+                const bool ovl_flip = present_flip == 2 && g_ovl_flip_ok;
+                g_ovl_nslots = present_flip == 0 || ovl_flip ? OverlaySlotsFor(g_strip_out, vx, vy, vw, vh, ovl_flip, ov) : 0;
                 g_ovl_slots = g_ovl_nslots != 0 ? ov : nullptr;
                 ON_SCOPE_EXIT { g_strip_flip = 0; g_ovl_slots = nullptr; g_ovl_nslots = 0; };
                 JobCtx vc{ vfd, cmd_handle, vsyncpt, cfg_addr, arena_vic + (cur != 0 ? cur : Lay().off_cur), slot_vic, 0, 0, 0, 0, SelfSrc };

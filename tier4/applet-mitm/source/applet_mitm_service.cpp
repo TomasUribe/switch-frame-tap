@@ -4,6 +4,7 @@
 #include "applet_mitm_sm.hpp"
 #include "applet_mitm_log.hpp"
 #include "applet_mitm_gbuf.hpp"
+#include "applet_mitm_front.hpp"
 #include "applet_mitm_nv.hpp"
 #include "applet_mitm_am.hpp"
 #include "applet_mitm_control.hpp"
@@ -491,6 +492,7 @@ namespace ams::mitm::applet {
     /* ---- vi:u root ---------------------------------------------------- */
 
     constinit std::atomic<u64> g_app_pid{0};
+    constinit std::atomic<u64> g_front_applet_pid{0};
     constinit std::atomic<u64> g_crop_full_pid{0};
 
     namespace {
@@ -611,6 +613,20 @@ namespace ams::mitm::applet {
             LogLine("app left: after 3 s Application memory %llu KB", static_cast<unsigned long long>(mem / 1024));
         }
 
+        /* the system applet in front (applet_mitm_front.hpp), for its sound */
+        void FrontAppletLook() {
+            static constinit u64 s_pids[128] = {};
+            static constinit front::Tracker s_tracker;
+            s32 n = 0;
+            if (R_FAILED(::svcGetProcessList(std::addressof(n), s_pids, util::size(s_pids)))) { return; }
+            n = std::min<s32>(n, util::size(s_pids));
+            const u64 pid = s_tracker.Look(s_pids, static_cast<size_t>(n), [](u64 p) {
+                u64 tid = 0;
+                return R_SUCCEEDED(::pminfoGetProgramId(std::addressof(tid), p)) ? tid : UINT64_C(0);
+            });
+            g_front_applet_pid.store(pid, std::memory_order_relaxed);
+        }
+
         void AppWatchThread(void *) {
             u64 last = ~UINT64_C(0);
             const bool info_ok = [] { SmUse sm_pm; return R_SUCCEEDED(::pminfoInitialize()); }();
@@ -618,6 +634,10 @@ namespace ams::mitm::applet {
                 os::ProcessId pid{};
                 const u64 now = R_SUCCEEDED(::ams::pm::dmnt::GetApplicationProcessId(std::addressof(pid))) ? pid.value : 0;
                 g_app_pid.store(now, std::memory_order_relaxed);
+                if (static constinit u64 s_look_ns = 0; info_ok && armTicksToNs(armGetSystemTick()) - s_look_ns >= UINT64_C(95000000)) {
+                    s_look_ns = armTicksToNs(armGetSystemTick());
+                    FrontAppletLook();
+                }
                 if (now != last) {
                     /* v0.1.1b: which program it is, and whether it is excluded */
                     u64 tid = 0;

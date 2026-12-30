@@ -56,6 +56,12 @@ run "slot matcher: one buffer per swapchain slot (Smash Ultimate), matched while
     bash -c "g++ -std=c++20 -O2 -Itier4/applet-mitm/source tier4/applet-mitm/test/slotmatch_test.cpp -o $tmp/slotmatch_test && $tmp/slotmatch_test >/dev/null"
 run "tesla geometries: stock 448x720 plus larger libultrahand layers (MangoHUD)" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/teslageo_test.cpp -o $tmp/teslageo_test && $tmp/teslageo_test >/dev/null"
+run "overlays upside down: block-linear flip for games that present flip-V (Doom)" \
+    bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/ovlflip_test.cpp -o $tmp/ovlflip_test && $tmp/ovlflip_test >/dev/null"
+run "the power menu at half size: the same pixels as a plain version, upside down too" \
+    bash -c "g++ -std=c++20 -O2 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/ovlhalf_test.cpp -o $tmp/ovlhalf_test && $tmp/ovlhalf_test >/dev/null"
+run "the system applet in front, whose sound is streamed" \
+    bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/front_test.cpp -o $tmp/front_test && $tmp/front_test >/dev/null"
 run "generated headers are current (nvenc_replay gen is a no-op)" \
     bash -c "python3 tools/nvenc_replay.py gen >/dev/null && python3 tools/vic_csc.py gen >/dev/null && git diff --quiet -- tier4/applet-mitm/source/nvenc_grc_idr.h tier4/applet-mitm/source/nvenc_grc_hdrs.h tier4/applet-mitm/source/nvenc_grc_p.h tier4/applet-mitm/source/vic_csc_bt709.h"
 run "nvenc_replay: SPS/PPS writer, stream headers, Run F check path" python3 tools/nvenc_replay.py selftest

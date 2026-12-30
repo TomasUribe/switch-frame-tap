@@ -6,6 +6,7 @@
 #include "applet_mitm_service.hpp"
 #include "applet_mitm_nv.hpp"
 #include "applet_mitm_donor.hpp"
+#include "applet_mitm_overlay.hpp"
 #include "stream_volume.hpp"
 
 namespace ams::mitm::applet {
@@ -293,7 +294,7 @@ namespace ams::mitm::applet {
          * aruid, fade: sound2's layout 0). The recorder hears a process only
          * as loud as that; am sets it per game. PokeMMO stayed silent in the
          * recorder while three other homebrew were heard. */
-        void RecVolume(u64 pid) {
+        void RecVolume(u64 pid, const char *who = "the game's") {
             ::Service aud = {};
             ::Result rc = 0;
             {
@@ -304,7 +305,7 @@ namespace ams::mitm::applet {
             float rec = -1.0f, master = -1.0f;
             const ::Result r1 = serviceDispatchInOut(&aud, 8, pid, rec);
             const ::Result r2 = serviceDispatchInOut(&aud, 4, pid, master);
-            LogLine("audio: the game's record volume %d/1000 (rc=0x%x), master volume %d/1000 (rc=0x%x)", Milli(rec), r1, Milli(master), r2);
+            LogLine("audio: %s record volume %d/1000 (rc=0x%x), master volume %d/1000 (rc=0x%x)", who, Milli(rec), r1, Milli(master), r2);
             if (R_SUCCEEDED(r1) && rec < 0.999f) {
                 const struct { float vol; u32 pad; u64 aruid; u64 fade; } in = { 1.0f, 0, pid, 0 };
                 const ::Result r3 = serviceDispatchIn(&aud, 9, in);
@@ -413,16 +414,32 @@ namespace ams::mitm::applet {
         constexpr u64 QlaunchId = UINT64_C(0x0100000000001000);
         constexpr u64 AlbumId   = UINT64_C(0x010000000000100D);
 
+        /* the Album and homebrew in its place stream as a game does, not
+         * through the HOME menu's path - they were silent */
+        bool AppletStreams() {
+            const u64 front = g_front_applet_pid.load(std::memory_order_relaxed);
+            return front != 0 && g_live_pid.load(std::memory_order_relaxed) == front;
+        }
+
+        /* an applet whose recorder failed: qlaunch's instead, until it closes */
+        constinit u64 g_applet_no_rec = 0;
+
         bool HomeWanted() {
             // Stock HOME sets g_ui_session_active. SwitchU streams as Album/100D
             // (live game path) and never arms that flag — also record while its
             // menu is open or HOME audio stays silent on SwitchU.
             return g_audio_enabled.load(std::memory_order_relaxed) && g_audio_active.load(std::memory_order_relaxed) &&
-                   (g_ui_session_active.load(std::memory_order_relaxed) || SwitchUOpen());
+                   (g_ui_session_active.load(std::memory_order_relaxed) || SwitchUOpen() || AppletStreams());
         }
 
-        /* Prefer SwitchU's menu (100D) when it is the HOME stand-in; else qlaunch. */
+        /* The system applet in front; then SwitchU's menu (100D) when it is
+         * the HOME stand-in; else qlaunch. */
         bool ResolveHomePid(os::ProcessId *out, const char **out_who) {
+            if (const u64 front = g_front_applet_pid.load(std::memory_order_relaxed); front != 0 && front != g_applet_no_rec) {
+                out->value = front;
+                *out_who = "a system applet";
+                return true;
+            }
             if (SwitchUOpen()) {
                 if (R_SUCCEEDED(::ams::pm::dmnt::GetProcessId(out, ncm::ProgramId{AlbumId})) && out->value != 0) {
                     *out_who = "SwitchU's menu";
@@ -452,21 +469,43 @@ namespace ams::mitm::applet {
                     who, Milli(rec), r1, Milli(master), r2);
         }
 
+        /* the power menu and the quick settings make their own sounds: they are
+         * overlayDisp's, and qlaunch's recorder stays silent for them even with
+         * overlayDisp's record volume at full. So while one is up, a recorder of
+         * its own: overlayDisp's process id, or aruid 0 (it once had a system
+         * sound in it) - the other one after an opening without any sound */
+        constinit bool g_menu_zero = false, g_menu_heard = false;
+        constinit u32 g_menu_failures = 0;
+        constexpr u64 MenuTailNs = UINT64_C(400000000);   /* its closing sound */
+
         void HomeThread(void *) {
             u32 failures = 0;
+            bool skip_wait = false;
             for (;;) {
-                os::SleepThread(TimeSpan::FromMilliSeconds(200));
-                if (failures >= 3 || !HomeWanted()) { continue; }
+                if (!skip_wait) { os::SleepThread(TimeSpan::FromMilliSeconds(200)); }
+                skip_wait = false;
+                if (failures >= 3 || !HomeWanted()) { g_home_running.store(false, std::memory_order_relaxed); continue; }
                 os::ProcessId pid{0};
                 const char *who = "qlaunch";
-                if (!ResolveHomePid(std::addressof(pid), std::addressof(who))) {
+                const bool menu_up = g_menu_failures < 4 && OverlayMenuOpen();
+                const u64 od = menu_up ? OverlaySoundPid() : 0;
+                const bool menu = od != 0;
+                if (menu_up && !menu) { ++g_menu_failures; }   /* or the two recorders would take turns without a pause */
+                if (menu) {
+                    pid.value = g_menu_zero ? 0 : od;
+                    who = g_menu_zero ? "the overlays' (as aruid 0)" : "the overlays'";
+                } else if (!ResolveHomePid(std::addressof(pid), std::addressof(who))) {
                     if (++failures >= 3) { LogLine("audio: HOME/SwitchU process id not found - no HOME menu sound this boot"); }
                     os::SleepThread(TimeSpan::FromSeconds(5));
                     continue;
                 }
                 ::Service srv = {};
                 ::Event ev = {};
+                const bool applet = !menu && pid.value == g_front_applet_pid.load(std::memory_order_relaxed);
+                if (menu) { RecVolume(od, "the overlays'"); }
                 if (!RecOpen(&srv, &ev, HomeRec, pid.value)) {
+                    if (menu) { ++g_menu_failures; g_menu_zero = !g_menu_zero; continue; }
+                    if (applet) { g_applet_no_rec = pid.value; continue; }
                     if (++failures >= 3) { LogLine("audio: the HOME menu's recorder did not open 3 times - no HOME menu sound this boot"); }
                     os::SleepThread(TimeSpan::FromSeconds(5));
                     continue;
@@ -474,21 +513,31 @@ namespace ams::mitm::applet {
                 failures = 0;
                 LogLine("audio: the HOME menu streams - recording %s mix (aruid %llu)",
                         who, static_cast<unsigned long long>(pid.value));
-                HomeVolumes(pid.value, who);
+                if (applet) { RecVolume(pid.value, who); } else if (!menu) { HomeVolumes(pid.value, who); }
                 g_home_running.store(true, std::memory_order_relaxed);
                 u64 bytes = 0;
                 u32 peak = 0, windows = 0, loud = 0;
                 u64 win_t0 = armTicksToNs(armGetSystemTick());
+                bool moved = false;   /* an applet opened or closed: record that one */
+                const u64 opened = win_t0;
+                u64 menu_seen = win_t0;
+                bool any = false;
                 while (HomeWanted()) {
+                    if (menu) {
+                        const u64 now = armTicksToNs(armGetSystemTick());
+                        if (OverlayMenuOpen()) { menu_seen = now; }
+                        else if (now - menu_seen > MenuTailNs) { moved = true; break; }
+                    } else if (g_menu_failures < 4 && OverlayMenuOpen()) { moved = true; break; }
+                    else if (const u64 front = g_front_applet_pid.load(std::memory_order_relaxed); applet ? front != pid.value : (front != 0 && front != pid.value && front != g_applet_no_rec)) { moved = true; break; }
                     if (R_FAILED(eventWait(&ev, 200000000))) { continue; }
                     const bool ok = RecRelease(&srv, HomeRec, [&](const u8 *pcm, size_t n) {
                         const u32 p = Peak(pcm, n);
                         if (p > peak) { peak = p; }
-                        if (p != 0) { ++loud; }
+                        if (p != 0) { ++loud; any = true; }
                         bytes += n;
                         Push(pcm, n & ~static_cast<size_t>(3));
                     });
-                    if (!ok) { ++failures; break; }
+                    if (!ok) { if (menu) { ++g_menu_failures; } else if (applet) { g_applet_no_rec = pid.value; } else { ++failures; } break; }
                     /* the first minute, every 10 s: is there any sound in it - the
                      * one thing this recorder is not yet known to give on every firmware */
                     if (windows < 6 && armTicksToNs(armGetSystemTick()) - win_t0 >= UINT64_C(10000000000)) {
@@ -500,9 +549,19 @@ namespace ams::mitm::applet {
                         win_t0 = armTicksToNs(armGetSystemTick());
                     }
                 }
-                g_home_running.store(false, std::memory_order_relaxed);
+                /* moving on: the ring stays the HOME side's, no game sound in between */
+                if (!moved) { g_home_running.store(false, std::memory_order_relaxed); }
                 RecClose(&srv, &ev);
-                LogLine("audio: the HOME menu's recorder closed after %llu KB", static_cast<unsigned long long>(bytes >> 10));
+                LogLine("audio: the HOME menu's recorder (%s) closed after %llu KB, loudest sample since the last report %u%s", who, static_cast<unsigned long long>(bytes >> 10), peak,
+                        moved ? (menu ? " - the overlay closed" : " - an applet or an overlay's menu is in front") : "");
+                if (menu) {
+                    g_menu_heard = g_menu_heard || any;
+                    if (!g_menu_heard && armTicksToNs(armGetSystemTick()) - opened > UINT64_C(1500000000)) {
+                        g_menu_zero = !g_menu_zero;
+                        LogLine("audio: no sound from the overlays' menu this way - %s the next time", g_menu_zero ? "aruid 0" : "its process id");
+                    }
+                }
+                skip_wait = moved;
             }
         }
 
