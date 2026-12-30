@@ -1,5 +1,6 @@
 #include "applet_mitm_log.hpp"
 #include "applet_mitm_nv.hpp"
+#include "live_log.hpp"
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
@@ -31,6 +32,11 @@ namespace ams::mitm::applet {
         constinit u64 g_defer_tick = 0;   /* v0.7.14: held at most ~3 s - nothing waits forever for its release */
         constinit char g_defer_buf[8192];
         constinit size_t g_defer_len = 0;
+
+        /* its own lock, held for a copy only: g_lock is also held while a line
+         * goes to the SD card, and the stream must not wait for that */
+        constinit os::SdkMutex g_live_lock;
+        constinit sft::LiveLog<16_KB> g_live;
 
         void AppendToLog(const char *data, size_t n) {
             fs::FileHandle f;
@@ -183,6 +189,10 @@ namespace ams::mitm::applet {
         if (n < 0) { return; }
         if (static_cast<size_t>(n) > sizeof(line) - 2) { n = sizeof(line) - 2; }
         line[n++] = '\n';
+        {
+            std::scoped_lock live(g_live_lock);
+            g_live.Put(line, static_cast<size_t>(n));
+        }
 
         if (Quiet()) {
             if (g_defer_len + static_cast<size_t>(n) > sizeof(g_defer_buf)) {
@@ -208,6 +218,16 @@ namespace ams::mitm::applet {
         WriteHeld();   /* what a stream held, first */
         /* open/append/close every line so a crash can't lose it */
         AppendToLog(line, static_cast<size_t>(n));
+    }
+
+    size_t LiveLogPeek(u8 *out, size_t cap, u64 *next) {
+        std::scoped_lock lk(g_live_lock);
+        return g_live.Peek(reinterpret_cast<char *>(out), cap, next);
+    }
+
+    void LiveLogSent(u64 next) {
+        std::scoped_lock lk(g_live_lock);
+        g_live.Sent(next);
     }
 
     void LogDefer(bool on) {

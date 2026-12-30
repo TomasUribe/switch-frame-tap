@@ -72,6 +72,13 @@ namespace ams::mitm::applet {
     enum class ReportLink { Stream, Net, UsbIdle };
     bool ViewerReportPump(ReportLink link, u32 max_pieces);
 
+    /* "SFTV" from the viewer: ViewerReportPump also sends new log lines as they
+     * come, from memory - nothing is read from or written to the SD card.
+     * LiveLogPeek: the next of them (0: none); LiveLogSent once they are out. */
+    void ViewerWantsLiveLog(bool on);
+    size_t LiveLogPeek(u8 *out, size_t cap, u64 *next);
+    void LiveLogSent(u64 next);
+
     /* v0.7.7: an abort that says why first - the line reaches the SD card
      * (every LogLine is flushed) before the console shows the fatal screen.
      * Only once the log is open: sm::Initialize, before it, cannot use it. */

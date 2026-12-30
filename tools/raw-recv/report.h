@@ -8,6 +8,7 @@
  * folder, and the folder opens. A console older than 0.7.24 does not answer:
  * after 8 s the file holds the viewer's side alone, and says so. */
 #define SFT_FLAG_REPORT  256u
+#define SFT_FLAG_LIVELOG 512u   /* with AUDIO (rate 0): the console's log lines, as they are written */
 
 enum { REP_IDLE = 0, REP_ASKING, REP_SAVED, REP_FAILED };
 static SDL_atomic_t g_rep_state;
@@ -96,6 +97,63 @@ static void report_mkdir(const char *dir)
 #else
     mkdir(dir, 0755);
 #endif
+}
+
+/* The console's log, live (Settings -> Debug mode): its new lines go to
+ * console.log beside viewer.log (or --console-log FILE) as they arrive, so the
+ * file can be followed while a game streams. The run before is kept as
+ * console.prev.log. Only the reader thread writes here. */
+static char g_console_log_path[1200] = "";
+static void console_log_place(void)
+{
+    char dir[1024] = "";
+    if (g_console_log_path[0]) return;
+    if (g_viewer_log_path[0]) {
+        snprintf(dir, sizeof(dir), "%.1000s", g_viewer_log_path);
+        char *name = strrchr(dir, '/'), *bs = strrchr(dir, '\\');
+        if (!name || (bs && bs > name)) name = bs;
+        if (name) name[1] = 0; else dir[0] = 0;
+    } else {                              /* started without --app: the same folder */
+#ifdef _WIN32
+        char *p = SDL_GetPrefPath("switch-frame-tap", "viewer");
+        if (!p) return;
+        snprintf(dir, sizeof(dir), "%s", p);
+        SDL_free(p);
+#else
+        const char *state = getenv("XDG_STATE_HOME"), *home = getenv("HOME");
+        if (state && state[0]) snprintf(dir, sizeof(dir), "%s/", state);
+        else if (home && home[0]) snprintf(dir, sizeof(dir), "%s/.local/state/", home);
+        else return;
+        for (char *q = dir + 1; *q; q++) {
+            if (*q == '/') { *q = 0; report_mkdir(dir); *q = '/'; }
+        }
+        snprintf(dir + strlen(dir), sizeof(dir) - strlen(dir), "switch-frame-tap/");
+        report_mkdir(dir);
+#endif
+    }
+    char prev[1200], path[1200];
+    snprintf(path, sizeof(path), "%sconsole.log", dir);
+    snprintf(prev, sizeof(prev), "%sconsole.prev.log", dir);
+    remove(prev);
+    rename(path, prev);
+    snprintf(g_console_log_path, sizeof(g_console_log_path), "%s", path);
+}
+
+static void console_log_packet(const uint8_t *d, uint32_t n)
+{
+    static FILE *f = NULL;
+    static int tried = 0;
+    if (!g_debug_mode && !g_debug_cli) return;
+    if (!tried) {
+        tried = 1;
+        console_log_place();
+        if (!g_console_log_path[0]) return;
+        f = report_fopen(g_console_log_path, "wb");
+        fprintf(stderr, "console log: %s %s\n", f ? "live in" : "cannot write", g_console_log_path);
+    }
+    if (!f) return;
+    fwrite(d, 1, n, f);
+    fflush(f);
 }
 
 static void report_save(void)
