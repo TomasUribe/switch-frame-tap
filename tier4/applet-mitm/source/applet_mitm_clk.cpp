@@ -6,7 +6,8 @@
  * switches:
  *
  *   clkrst (8.0.0+)     0  OpenSession {u32 module, u32 unk} -> IClkrstSession
- *   IClkrstSession      8  GetClockRate -> u32 hz
+ *   IClkrstSession      7  SetClockRate {u32 hz}
+ *                       8  GetClockRate -> u32 hz
  *
  *   mm:u (2.0.0+)       4  InitializeWithId {u32 module, u32 unk, u32 autoclear} -> u32 id
  *                       5  FinalizeWithId   {u32 id}
@@ -214,6 +215,21 @@ namespace ams::mitm::applet {
         const ::Result rc = ClkrstRate(std::addressof(clk), pcv_module, out_hz);
         serviceClose(std::addressof(clk));
         return R_SUCCEEDED(rc);
+    }
+
+    u32 ClockRateSet(u32 pcv_module, u32 hz) {
+        Service clk = {}, sess = {};
+        SmUse sm_clk;
+        ::Result rc = smGetService(std::addressof(clk), "clkrst");
+        if (R_FAILED(rc)) { return rc; }
+        const struct { u32 module; u32 unk; } in = { pcv_module, 3 };
+        rc = serviceDispatchIn(std::addressof(clk), 0, in, .out_num_objects = 1, .out_objects = std::addressof(sess));
+        if (R_SUCCEEDED(rc)) {
+            rc = serviceDispatchIn(std::addressof(sess), 7, hz);   /* SetClockRate */
+            serviceClose(std::addressof(sess));
+        }
+        serviceClose(std::addressof(clk));
+        return rc;
     }
 
     void ClockSurvey(const char *label) {

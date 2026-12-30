@@ -45,7 +45,9 @@
         "aud:a",
         "audrec:u",
         "audout:u",
-        "audctl"
+        "audctl",
+        "apm:sys",
+        "psm"
     ],
     "service_host": [
         "vi:u",

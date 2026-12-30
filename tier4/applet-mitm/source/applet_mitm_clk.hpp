@@ -52,6 +52,13 @@ namespace ams::mitm::applet {
     extern std::atomic<bool> g_memory_boost;
     void MemoryBoost(bool on);
 
+    constexpr u32 PcvModule_CPU   = 0x40000001;
+    constexpr u32 PcvModule_GPU   = 0x40000002;
+    constexpr u32 PcvModule_EMC   = 0x40000039;
+
+    /* sets one module's clock through clkrst; the result code */
+    u32 ClockRateSet(u32 pcv_module, u32 hz);
+
     /* The clock clkrst reports for one module. False if it could not be read. */
     bool ClockRateOf(u32 pcv_module, u32 *out_hz);
 

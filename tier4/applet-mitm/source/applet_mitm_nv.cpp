@@ -6488,7 +6488,11 @@ namespace ams::mitm::applet {
                 }
                 const ContentProbe pr = ProbeContent(dbg, addr, stride_px, bh_log2);
                 const u64 tid = g_app_tid.load(std::memory_order_relaxed);
-                const bool stale_ok = pid == 0 || (g_stale_unreliable_pid != pid && (tid == 0 || g_stale_unreliable_tid != tid));   /* v0.7.18, v0.7.19 */
+                /* a game known to be in docked mode has not gone back to 720p: its
+                 * picture stands still (Super Mario 3D All-Stars' menu was cut to
+                 * its top left corner for 4 s) */
+                const bool docked = pid != 0 && g_docked_mode_pid.load(std::memory_order_relaxed) == pid;
+                const bool stale_ok = !docked && (pid == 0 || (g_stale_unreliable_pid != pid && (tid == 0 || g_stale_unreliable_tid != tid)));   /* v0.7.18, v0.7.19 */
                 const s32 vote = reader.Read(static_cast<u32>(slot), pr, crop_full, stale_ok);
                 /* 720p after 8 checks in a row (2 s), 1080p after 2 (0.5 s) */
                 small_streak = (vote == 1 || vote == 2) ? small_streak + 1 : 0;
