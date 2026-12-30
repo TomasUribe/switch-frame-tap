@@ -64,9 +64,12 @@ run "vic_csc: Run H's 528 values under the law" python3 tools/vic_csc.py verify 
 run "nvframe_check: layouts, colour, NVENC-read diagnosis, 1080p frame + GOP" python3 tools/nvframe_check.py selftest
 run "nvp_check: IDR + P GOP, drift test" python3 tools/nvp_check.py selftest
 run "udev rules that tag uaccess sort before 73-seat-late (70-, not 99-)" bash tools/test/udev_rules_test.sh
+run "smooth pacing: even gaps, a small delay, no lasting delay after a stall" \
+    bash -c "cc -O2 -Wall -Wextra -Werror tools/raw-recv/pacing-test.c -o $tmp/pacing_test -lm && $tmp/pacing_test >/dev/null"
 run "raw-view builds (with H.264)" bash -c "make -s -B -C tools/raw-recv raw-view | grep -q 'WITH H.264'"
 run "zero-copy VAAPI -> OpenGL builds (and off with ZEROCOPY=0); SFT_GUI_TESTS=1: same colours" bash tools/test/zerocopy_test.sh
 run "stream end to end: console packets -> raw-view -> H.264" python3 tools/sft_stream_test.py
+run "dynamic resolution: the part the game drew fills the picture, no bars, no old edges" python3 tools/raw-recv/crop_test.py
 run "recording: console H.264 + audio -> MP4 (every frame decodes, AAC at 440 Hz)" bash tools/raw-recv/mp4_record_test.sh
 run "controller: raw-view -> a fake console (virtual controller, keepalive, only when asked; v0.7.20)" python3 tools/raw-recv/pad_test.py
 run "sft_tool: stats, gaps, decode check, head, drift test, artifact detector" python3 tools/sft_tool.py selftest
