@@ -62,6 +62,8 @@ run "nvenc_replay: SPS/PPS writer, stream headers, Run F check path" python3 too
 run "vic_csc: the VIC matrix law, BT.709/601 designs, Run H verifies" python3 tools/vic_csc.py selftest
 run "vic_csc: Run H's 528 values under the law" python3 tools/vic_csc.py verify logs/m82-runH-vic-csc.bin
 run "nvframe_check: layouts, colour, NVENC-read diagnosis, 1080p frame + GOP" python3 tools/nvframe_check.py selftest
+run "the screen capture (JPEG) into a block-linear picture, broken files too" \
+    bash -c "g++ -std=c++20 -O1 -Wall -Wextra -Werror tier4/applet-mitm/test/jpeg_bl_test.cpp -o $tmp/jpeg_bl_test && $tmp/jpeg_bl_test tier4/applet-mitm/test/jpeg_bl_422.jpg >/dev/null"
 run "nvp_check: IDR + P GOP, drift test" python3 tools/nvp_check.py selftest
 run "udev rules that tag uaccess sort before 73-seat-late (70-, not 99-)" bash tools/test/udev_rules_test.sh
 run "raw-view builds (with H.264)" bash -c "make -s -B -C tools/raw-recv raw-view | grep -q 'WITH H.264'"

@@ -150,6 +150,7 @@ namespace ams::mitm::applet {
      * our answer synchronously (sm_service_manager.cpp GetMitmServiceHandleImpl,
      * and aborts if it fails), and pm can be waiting on sm while it launches a
      * program - a deadlock that would freeze the console. */
+    extern std::atomic<u64> g_app_shown_pid;      /* the last application that presented a frame */
     extern std::atomic<u64> g_app_pid;
 
     inline bool IsRunningApplication(os::ProcessId pid) {

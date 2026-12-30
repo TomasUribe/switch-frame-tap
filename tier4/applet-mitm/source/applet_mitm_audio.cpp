@@ -1,4 +1,5 @@
 #include "dock_audio_mix.hpp"
+#include "applet_mitm_am.hpp"
 #include "applet_mitm_audio.hpp"
 #include "audio_downmix.hpp"
 #include "applet_mitm_sm.hpp"
@@ -322,7 +323,7 @@ namespace ams::mitm::applet {
         }
 
         void RecThread(void *) {
-            u64 app_seen = 0, app_since = 0;
+            u64 app_seen = 0, app_since = 0, behind = 0;   /* behind: when it was last seen behind the HOME menu */
             u32 failures = 0;
             for (;;) {
                 os::SleepThread(TimeSpan::FromMilliSeconds(500));
@@ -330,6 +331,13 @@ namespace ams::mitm::applet {
                 const u64 now = armTicksToNs(armGetSystemTick());
                 if (app != app_seen) { app_seen = app; app_since = now; failures = 0; }
                 if (!g_audio_enabled.load(std::memory_order_relaxed) || app == 0 || failures >= 3) { continue; }
+                /* not while it is behind the HOME menu: am has its record volume at 0
+                 * there. Homebrew that draws on was taken for one grc:d gives no
+                 * sound, its volume was raised, and it played over the HOME menu in
+                 * the stream (the HOME menu's recorder hears every loud process).
+                 * Back in front, grc:d gets a second to have its sound again. */
+                if (GameIsBackground(app)) { behind = now; continue; }
+                if (behind != 0 && now - behind < UINT64_C(1000000000)) { continue; }
                 /* grc:d has the game's sound (or it just started): nothing to do */
                 const u64 grc = g_grc_data_ns.load(std::memory_order_relaxed);
                 /* a homebrew (vi:m) after 3 s; anything else after 15 s - a
@@ -366,11 +374,17 @@ namespace ams::mitm::applet {
                 g_audio_state.store(1, std::memory_order_relaxed);
                 u64 bytes = 0;
                 u32 peak = 0, windows = 0;
+                bool was_behind = false;
                 u64 win_t0 = armTicksToNs(armGetSystemTick());
                 for (;;) {
                     if (g_app_pid.load(std::memory_order_relaxed) != app || !g_audio_enabled.load(std::memory_order_relaxed)) { break; }
                     const u64 g = g_grc_data_ns.load(std::memory_order_relaxed);
                     if (g != 0 && g > app_since && armTicksToNs(armGetSystemTick()) - g < UINT64_C(500000000)) { LogLine("audio: grc:d has sound again - the recorder stops"); break; }
+                    /* am turns it down behind the HOME menu; in front again, up again */
+                    if (const bool b = GameIsBackground(app); b != was_behind) {
+                        was_behind = b;
+                        if (!b) { RecVolume(app); }
+                    }
                     if (R_FAILED(eventWait(&ev, 200000000))) { continue; }
                     const bool ok = RecRelease(&srv, GameRec, [&](const u8 *pcm, size_t n) {
                         if (windows < 6) { const u32 p = Peak(pcm, n); if (p > peak) { peak = p; } }

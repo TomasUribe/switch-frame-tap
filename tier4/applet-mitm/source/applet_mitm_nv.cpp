@@ -3779,6 +3779,8 @@ namespace ams::mitm::applet {
             u32 skip_gen = 0;          /* v0.7.17: ...or for its next buffer set (PokeMMO: a splash first, its game buffers 7 s later) */
             bool said_wait_viewer = false, said_wait_game = false;
             u64 hidden_since_ns = 0;   /* app alive but not presenting - load vs HOME */
+            u64 covered_ns = 0;        /* when a game's session ended because the system said something is in front of it */
+            u64 covered_pid = 0;       /* ...and that game */
             bool said_hidden_wait = false;
             u32 sessions = 0;
             bool said_off = false;
@@ -3884,9 +3886,20 @@ namespace ams::mitm::applet {
                     skip_pid = 0;
                     said_wait_game = false;
                 }
-                if ((have_app && pid.value != skip_pid) || applet_pid != 0) {
-                    /* presenting? a suspended or loading-from-boot game is not */
+                if (applet_pid != 0) {
                     os::SleepThread(TimeSpan::FromMilliSeconds(200));
+                } else if (have_app && pid.value != skip_pid) {
+                    /* presenting? a suspended or loading-from-boot game is not.
+                     * Up to 200 ms, but no longer than the answer takes: these
+                     * waits were most of the ~0.8 s a window opened over a game
+                     * (controller settings) took to show. A game not streamed
+                     * yet gets all of them: its buffers may still be coming. */
+                    const bool known = pid.value == covered_pid;
+                    /* just left with the HOME button (am does not always say so): a short look will do */
+                    const bool left = known && HomeButtonRecent(3000) && armTicksToNs(armGetSystemTick()) - covered_ns < UINT64_C(3000000000);
+                    for (u32 w = 0; w < (left ? 8u : 40u) && !GameIsBackground(pid.value) && !(known && g_queue_count.load(std::memory_order_relaxed) != q_before); ++w) {
+                        os::SleepThread(TimeSpan::FromMilliSeconds(5));
+                    }
                 }
                 bool presenting = g_queue_count.load(std::memory_order_relaxed) != q_before;
                 if (have_app && GameIsBackground(pid.value)) { presenting = false; }
@@ -3924,13 +3937,24 @@ namespace ams::mitm::applet {
                      * nothing of the HOME menu drew: not again for a second */
                     static u64 s_ui_look_ns = 0;
                     const u64 look_now = armTicksToNs(armGetSystemTick());
-                    const bool look = !have_app || !UiSourceIdle() || look_now - s_ui_look_ns >= UINT64_C(1000000000);
+                    /* just after HOME the menu does not draw yet: looked at again
+                     * at once, and nothing is given back meanwhile - closing the
+                     * engines and setting them up again took 4.5 s */
+                    const auto home_soon = [&] {
+                        /* the same for a window over the game: it draws a moment after the game is told */
+                        const bool covered = covered_ns != 0 && armTicksToNs(armGetSystemTick()) - covered_ns < UINT64_C(3000000000) &&
+                                             have_app && GameIsBackground(pid.value) && !WebAppletOpen();
+                        return (HomeButtonRecent(3000) || covered) && UiSourceIdle() && !SwitchUOpen() && !AppletHoldActive() &&
+                               !g_applet_needs_memory.load(std::memory_order_relaxed) && applet_pid == 0;
+                    };
+                    const bool look = !have_app || !UiSourceIdle() || look_now - s_ui_look_ns >= UINT64_C(1000000000) || home_soon();
                     if (g_ui_stream_armed && look) {
                         s_ui_look_ns = look_now;
                         if (RunUiSession(vfd, nvmap_fd, cmd_handle, syncpt, cfg_addr, sessions)) {
                             said_wait_game = false;
                             continue;
                         }
+                        if (home_soon()) { os::SleepThread(TimeSpan::FromMilliSeconds(10)); continue; }
                         /* home_menu on but UI could not start: free now on confirm
                          * so SwitchU / Album is not racing a mapped donor. */
                         if (g_donor_mode && g_detach_on_home) {
@@ -4127,7 +4151,13 @@ namespace ams::mitm::applet {
                 /* v0.7.14: with the HOME menu streaming, its session follows a
                  * game's at once - the 1 s pause was most of the 1.35 s the
                  * viewer stood still when a game was quit (ovl3d) */
-                else if (end == StreamEnd::GameGone && g_ui_stream_armed) { os::SleepThread(TimeSpan::FromMilliSeconds(300)); }
+                else if (end == StreamEnd::GameGone && g_ui_stream_armed) {
+                    /* the system says what is in front, or HOME was pressed and the
+                     * game stopped drawing: nothing to wait for (these waits were
+                     * ~0.7 s of the 1.5 s HOME took to show) */
+                    if (!target_exited && !applet_target && (GameIsBackground(pid.value) || HomeButtonRecent(1500))) { covered_ns = armTicksToNs(armGetSystemTick()); covered_pid = pid.value; }
+                    else { covered_ns = 0; os::SleepThread(TimeSpan::FromMilliSeconds(300)); }
+                }
                 else if (end != StreamEnd::Reconfigure && end != StreamEnd::Disabled && end != StreamEnd::Regrow) { os::SleepThread(TimeSpan::FromSeconds(1)); }
                 else if (end == StreamEnd::Reconfigure && g_size_restart_gen != ~0u && g_size_restart_gen == g_game_surface.generation) {
                     /* v0.7.24 (#114, #98): only the picture size changed, in the
@@ -7536,6 +7566,7 @@ namespace ams::mitm::applet {
              * knows the slot MAY be the game's again: Smash's menus re-read
              * 78 frames in one session, each a full copy). */
             u64 last_read = 0;
+            u32 logo_serial = 0;   /* the screen capture in g_ind_buf (UiLogoAt) */
 
             bool ChangedSinceRead(::ams::svc::Handle dbg) const {
                 for (u32 k = 0; k < 8; ++k) {
@@ -7590,6 +7621,7 @@ namespace ams::mitm::applet {
              * there, and Vic() converts the slot where it is */
             bool InPlace(::ams::svc::Handle dbg, u64 slot_base, s32 slot, u32 count, u64 *read_ns, u32 *sig) {
                 ip_slot = -1;
+                if (UiLogoAt(slot_base)) { return false; }
                 if (!ip_ready || ip_hold || InPlaceId(slot) == 0) { return false; }
                 /* v0.7.27 (#57): the VIC cannot read at 0 - look once where the
                  * object of a slot at its start sits, before its first frame */
@@ -7620,6 +7652,7 @@ namespace ams::mitm::applet {
 
             bool ReadSlot(::ams::svc::Handle dbg, u64 base, u64 *read_ns, u32 *sig) {
                 const u64 t0 = armTicksToNs(armGetSystemTick());
+                const bool same_place = last_read == base;
                 last_read = base;
                 mid_poll_ns = 0;
                 /* v0.7.14: never past the capture region (the first frame is
@@ -7632,6 +7665,15 @@ namespace ams::mitm::applet {
                         if (!said) { LogLine("   slot read of %zu KB refused: the capture region is %zu KB", need / 1024, g_ind_size / 1024); said = true; }
                         return false;
                     }
+                }
+                if (UiLogoAt(base)) {   /* a screen capture: decoded here in place of the copy */
+                    if (!same_place || logo_serial != UiLogoSerial()) {
+                        logo_serial = UiLogoDecode(g_ind_buf);
+                        armDCacheFlush(g_ind_buf, ReadBytes());
+                    }
+                    *sig = logo_serial;
+                    *read_ns = armTicksToNs(armGetSystemTick()) - t0;
+                    return true;
                 }
                 if (CornerFast()) {
                     for (u32 br = 0; br < CornerBlockRows; ++br) {
@@ -7877,6 +7919,7 @@ namespace ams::mitm::applet {
                 }
                 g_ovl_nslots = present_flip == 0 ? OverlaySlotsFor(g_strip_out, vx, vy, vw, vh, ov) : 0;
                 g_ovl_slots = g_ovl_nslots != 0 ? ov : nullptr;
+                if (UiLogoAt(last_read)) { g_ovl_slots = nullptr; g_ovl_nslots = 0; }   /* a screen capture has them already */
                 ON_SCOPE_EXIT { g_strip_flip = 0; g_ovl_slots = nullptr; g_ovl_nslots = 0; };
                 JobCtx vc{ vfd, cmd_handle, vsyncpt, cfg_addr, arena_vic + (cur != 0 ? cur : Lay().off_cur), slot_vic, 0, 0, 0, 0, SelfSrc };
                 vc.out_is_dst_buf = false;

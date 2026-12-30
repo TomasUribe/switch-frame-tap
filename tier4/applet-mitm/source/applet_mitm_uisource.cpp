@@ -4,10 +4,14 @@
 #include <cstring>
 #include "applet_mitm_log.hpp"
 #include "applet_mitm_dmdbg.hpp"
+#include "applet_mitm_sm.hpp"
+#include "applet_mitm_service.hpp"
+#include "jpeg_bl.hpp"
 
 namespace ams::mitm::applet {
 
     constinit bool g_ui_stream_armed = false;
+    constinit std::atomic<u64> g_ui_drawn_ns{0};
 
     namespace {
 
@@ -149,14 +153,94 @@ namespace ams::mitm::applet {
             const u64 fence[4] = { (static_cast<u64>(m.fence_id) << 32) | m.fence_value, 0, 0, 0 };
             static constexpr s32 NoCrop[4] = { 0, 0, 0, 0 };
             RecordPresent(m.slot, true, 1, fence, 0, NoCrop);
+            g_ui_drawn_ns.store(NowNs(), std::memory_order_relaxed);
             ++g_fed;
             ++g_win_fed;
             g_win_layer = m.layer;
             if (m.slot >= 0 && m.slot < 8) { ++g_win_slots[m.slot]; }
         }
 
+        /* ---- the start of a game: the Nintendo and Switch logos ----
+         * The HOME menu stops drawing when a game is chosen, and the logos are on
+         * screen until the game draws, ~10 s later. They are not in the shared
+         * buffer (its slots 5 and 6 held a game's textures then), but the
+         * console's own screen capture (caps:sc, a JPEG in ~35 ms, overlays
+         * and all) has them. Each one is presented as LogoSlot, which no HOME
+         * menu frame uses, and decoded where the capture would copy that slot. */
+        constexpr s32 LogoSlot = 5;
+        constexpr u64 LogoQuietNs = UINT64_C(120000000), LogoMaxNs = UINT64_C(90000000000);
+        /* .bss: caps:sc's buffer must be memory the kernel lends by IPC, and
+         * shared memory (FeatureMemory) is not */
+        alignas(os::MemoryPageSize) constinit u8 g_logo_jpeg[CAPSSC_JPEG_BUFFER_SIZE];
+        constinit jpegbl::Decoder g_logo_decoder;
+        constinit os::SdkMutex g_logo_lock;                       /* the JPEG */
+        constinit u64 g_logo_size = 0;
+        constinit std::atomic<u32> g_logo_serial{0}, g_logo_shown{0};   /* taken, decoded */
+        constinit std::atomic<u32> g_logo_decode_us{0}, g_logo_broken{0};
+        constinit u64 g_logo_taken_ns = 0, g_logo_next_ns = 0, g_logo_capture_us = 0;
+        constinit u32 g_logo_n = 0, g_logo_failed = 0;
+        constinit bool g_logo_caps = false;
+
+        /* an app is running that has not drawn yet */
+        bool AppStarting(u64 now) {
+            static constinit std::atomic<u64> s_pid{0}, s_since{0};
+            const u64 pid = g_app_pid.load(std::memory_order_relaxed);
+            if (pid != s_pid.load(std::memory_order_relaxed)) {
+                s_since.store(now, std::memory_order_relaxed);
+                s_pid.store(pid, std::memory_order_relaxed);
+            }
+            return pid != 0 && g_app_shown_pid.load(std::memory_order_relaxed) != pid && !g_app_excluded.load(std::memory_order_relaxed) &&
+                   now - s_since.load(std::memory_order_relaxed) < LogoMaxNs;
+        }
+
+        void LogoEnd() {
+            if (g_logo_n != 0 || g_logo_failed != 0) {
+                LogLine("   ui: a game's start: %u screen captures, avg %llu us (the last decoded in %u us), %u failed, %u broken", g_logo_n,
+                        static_cast<unsigned long long>(g_logo_n != 0 ? g_logo_capture_us / g_logo_n : 0), g_logo_decode_us.load(std::memory_order_relaxed),
+                        g_logo_failed, g_logo_broken.exchange(0, std::memory_order_relaxed));
+            }
+            g_logo_n = g_logo_failed = 0;
+            g_logo_capture_us = 0;
+            if (g_logo_caps) { ::capsscExit(); g_logo_caps = false; }
+        }
+
+        void LogoStep(u64 now, u64 last_drawn) {
+            if (now - last_drawn < LogoQuietNs || !AppStarting(now)) { LogoEnd(); return; }
+            if (now < g_logo_next_ns) { return; }
+            /* the last one is still to be taken (at most 200 ms: the stream may be busy) */
+            if (g_logo_n != 0 && g_logo_shown.load(std::memory_order_acquire) != g_logo_serial.load(std::memory_order_relaxed) && now - g_logo_taken_ns < UINT64_C(200000000)) { return; }
+            ::Result rc = 0;
+            if (!g_logo_caps) {
+                SmUse sm_caps;
+                rc = ::capsscInitialize();
+                g_logo_caps = R_SUCCEEDED(rc);
+            }
+            u64 size = 0;
+            if (g_logo_caps) {
+                std::scoped_lock lk(g_logo_lock);
+                rc = ::capsscCaptureJpegScreenShot(std::addressof(size), g_logo_jpeg, sizeof(g_logo_jpeg), ViLayerStack_Default, 100000000);
+                if (R_SUCCEEDED(rc) && size != 0 && size <= sizeof(g_logo_jpeg)) {
+                    g_logo_size = size;
+                    g_logo_serial.fetch_add(1, std::memory_order_release);
+                } else {
+                    size = 0;
+                }
+            }
+            if (size == 0) {
+                g_logo_next_ns = now + UINT64_C(100000000);
+                if (g_logo_failed++ < 3) { LogLine("   ui: a game's start: screen capture rc=0x%x", rc); }
+                return;
+            }
+            g_logo_taken_ns = NowNs();
+            g_logo_capture_us += (g_logo_taken_ns - now) / 1000;
+            if (g_logo_n++ == 0) { LogLine("   ui: a game starts - its logos from the screen capture"); }
+            static constexpr u64 NoFence[4] = {};
+            static constexpr s32 NoCrop[4] = {};
+            RecordPresent(LogoSlot, false, 0, NoFence, 0, NoCrop);
+        }
+
         /* ~1 ms: the followed message; every 20 ms: all of them (another
-         * layer came to the front); nothing moving for 2 s: scan again */
+         * layer came to the front); nothing moving: scan again */
         void FeedThread(void *) {
             const u64 t_start = NowNs();
             u64 last_all = 0, last_any = NowNs(), last_scan = NowNs(), last_win = NowNs();
@@ -203,12 +287,18 @@ namespace ams::mitm::applet {
                 /* nothing found yet: again every 200 ms for the session's first 3 s
                  * (a scan reads ~7 MB of vi - not something to repeat forever) */
                 const bool none = g_active < 0 && now - t_start < UINT64_C(3000000000) && now - last_scan > UINT64_C(200000000);
-                if (none || (now - last_any > UINT64_C(2000000000) && now - last_scan > UINT64_C(2000000000))) {
+                /* a window opened for the first time (controller settings): its
+                 * message is in no list yet, and the picture stood still for the
+                 * 2 s below. The first 3 s of a quiet spell: look every 250 ms. */
+                const bool opened = !AppStarting(now) && now - last_any > UINT64_C(100000000) && now - last_any < UINT64_C(3000000000) && now - last_scan > UINT64_C(250000000);
+                if (none || opened || (now - last_any > UINT64_C(2000000000) && now - last_scan > UINT64_C(2000000000))) {
                     last_scan = now;
                     Scan();
                 }
+                LogoStep(now, last_any);
                 os::SleepThread(TimeSpan::FromMicroSeconds(900));
             }
+            LogoEnd();
         }
 
     }
@@ -253,6 +343,24 @@ namespace ams::mitm::applet {
 
     bool UiSourceIdle() { return g_ui_idle; }
 
+    bool UiLogoAt(u64 addr) {
+        return g_ui_session_active.load(std::memory_order_relaxed) && g_logo_serial.load(std::memory_order_relaxed) != 0 &&
+               addr == g_base + static_cast<u64>(LogoSlot) * SlotBytes;
+    }
+
+    u32 UiLogoSerial() { return g_logo_serial.load(std::memory_order_acquire); }
+
+    u32 UiLogoDecode(u8 *out) {
+        static_assert(jpegbl::OutBytes == SlotBytes);
+        std::scoped_lock lk(g_logo_lock);
+        const u64 t0 = NowNs();
+        const u32 serial = g_logo_serial.load(std::memory_order_relaxed);
+        if (!g_logo_decoder.Decode(g_logo_jpeg, static_cast<size_t>(g_logo_size), out)) { g_logo_broken.fetch_add(1, std::memory_order_relaxed); }
+        g_logo_decode_us.store(static_cast<u32>((NowNs() - t0) / 1000), std::memory_order_relaxed);
+        g_logo_shown.store(serial, std::memory_order_release);
+        return serial;
+    }
+
     bool UiSourceStart(::ams::svc::Handle dbg, u64 pid, u64 base) {
         AMS_UNUSED(pid);
         if (g_work == nullptr) {
@@ -296,6 +404,7 @@ namespace ams::mitm::applet {
         } else {
             g_ui_idle = true;
         }
+        if (g_ui_idle && AppStarting(NowNs())) { g_ui_idle = false; g_active = -1; }   /* the logos: LogoStep feeds them */
         if (g_ui_idle) {
             static u32 said = 0;
             if (said++ < 3) { LogLine("   ui: nothing of the HOME menu is drawing (a game's loading pause?) - not streaming it"); }
