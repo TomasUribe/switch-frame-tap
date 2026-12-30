@@ -63,6 +63,10 @@ run "vic_csc: the VIC matrix law, BT.709/601 designs, Run H verifies" python3 to
 run "vic_csc: Run H's 528 values under the law" python3 tools/vic_csc.py verify logs/m82-runH-vic-csc.bin
 run "nvframe_check: layouts, colour, NVENC-read diagnosis, 1080p frame + GOP" python3 tools/nvframe_check.py selftest
 run "nvp_check: IDR + P GOP, drift test" python3 tools/nvp_check.py selftest
+run "automatic 1080p: which games, and never over a mode saved in ReverseNX-RT" \
+    bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/auto1080_test.cpp -o $tmp/auto1080_test && $tmp/auto1080_test >/dev/null"
+run "docked GPU clock: set for a game in docked mode, given back, never over a real dock" \
+    bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/dockclk_test.cpp -o $tmp/dockclk_test && $tmp/dockclk_test >/dev/null"
 run "udev rules that tag uaccess sort before 73-seat-late (70-, not 99-)" bash tools/test/udev_rules_test.sh
 run "raw-view builds (with H.264)" bash -c "make -s -B -C tools/raw-recv raw-view | grep -q 'WITH H.264'"
 run "zero-copy VAAPI -> OpenGL builds (and off with ZEROCOPY=0); SFT_GUI_TESTS=1: same colours" bash tools/test/zerocopy_test.sh
