@@ -55,7 +55,7 @@ static void ui_open(int open);
 static void ui_page(int page);
 
 enum { H_NONE, H_SETTINGS, H_CLOSE, H_BACKDROP, H_CONN, H_IP, H_FULL, H_VSYNC, H_PACING, H_ASPECT, H_ORIENT, H_ORIENTBTN,
-       H_ORIENTCYCLE, H_CHROMELESS, H_UPS, H_HUD, H_HWDEC,
+       H_ORIENTCYCLE, H_FOLLOWSWU, H_CHROMELESS, H_UPS, H_HUD, H_HWDEC,
        H_PIC, H_PIC_RESET, H_SOUND, H_VOLUME, H_REC, H_PANEL, H_FSR_SHARP, H_SUPPORT, H_SCROLL,
        H_WIN_MIN, H_WIN_MAX, H_WIN_CLOSE, H_UPD, H_UPD_BETA, H_UPD_AUTO, H_PIN, H_REC1, H_PAD, H_PADKB,
        H_PADMENU, H_PADBACK, H_PADMOUSE, H_PADTAB, H_PADBIND, H_PADMBTN, H_PADMODE, H_PADINV, H_PADSL, H_PADCHANGE,
@@ -920,6 +920,15 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
                             (int)cxi, (int)(y + ui_d(24)), ui_px(13), 0, UI_DIM, 0, (int)cwi);
                 ui_seg(ren, xri, 0, y + ui_d(48), orients, 4, oi, H_ORIENT, 13, cwi);
                 y += h_or + gap_y;
+            }
+            if (switchu_hint_fresh()) {
+                ui_row(H_FOLLOWSWU, 0, y, h);
+                ui_label(ren, cxi, y, h, "Follow SwitchU orientation",
+                         g_follow_swu ? "Viewer matches SwitchU HOME (and games held the same way)"
+                                      : "Off; use Display orientation or T",
+                         ui_focused(H_FOLLOWSWU, 0), cwi);
+                ui_toggle(ren, xri, y + tog_y, g_follow_swu, H_FOLLOWSWU, 1);
+                y += h + gap_y;
             }
             ui_row(H_ORIENTBTN, 0, y, h);
             ui_label(ren, cxi, y, h, "Orientation button", g_orient_btn ? "Cycle control in the top chrome" : "Hidden; use Settings or T", ui_focused(H_ORIENTBTN, 0), cwi);
@@ -1935,6 +1944,9 @@ static void ui_change(SDL_Window *win, SDL_Renderer *ren, int id, int arg, int d
         g_orient_cycle = orient_sanitize_cycle(g_orient_cycle);
         prefs_save();
         break;
+    case H_FOLLOWSWU:
+        act_follow_swu(!g_follow_swu);
+        break;
     case H_ORIENTCYCLE:
         act_orient_cycle_set(arg, !(orient_sanitize_cycle(g_orient_cycle) & (1 << (arg & 3))));
         break;
@@ -2106,6 +2118,9 @@ static int ui_event(SDL_Window *win, SDL_Renderer *ren, const SDL_Event *e)
                 g_orient_btn = h->arg != 0;
                 g_orient_cycle = orient_sanitize_cycle(g_orient_cycle);
                 prefs_save();
+                break;
+            case H_FOLLOWSWU:
+                act_follow_swu(h->arg);
                 break;
             case H_ORIENTCYCLE:
                 act_orient_cycle_set(h->arg, !(orient_sanitize_cycle(g_orient_cycle) & (1 << (h->arg & 3))));

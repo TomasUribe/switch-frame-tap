@@ -1602,6 +1602,87 @@ namespace ams::mitm::applet {
         return true;
     }
 
+    /* SwitchU HOME angle for the viewer's Follow SwitchU toggle.
+     * Packet is audio + 512 with rate 0, so older viewers drop it. */
+    namespace {
+        alignas(0x1000) constinit u8 g_swu_hdr[0x1000];
+        alignas(0x1000) constinit u8 g_swu_body[0x1000];
+        constinit u64 g_swu_poll_ns = 0;
+        constinit u64 g_swu_sent_ns = 0;
+        constinit u8 g_swu_installed = 0;
+        constinit u16 g_swu_orient = 0;
+        constinit u32 g_swu_seq = 0;
+    }
+
+    static u16 ParseSwitchUHomeOrient(const char *buf) {
+        const char *p = std::strstr(buf, "\"homeOrientation\"");
+        if (p == nullptr) { return 0; }
+        p += 17;   /* quoted "homeOrientation" key */
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') { ++p; }
+        if (*p != ':') { return 0; }
+        ++p;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') { ++p; }
+        if (*p != '"') { return 0; }
+        ++p;
+        if (std::strncmp(p, "rot90\"", 6) == 0 || std::strncmp(p, "90\"", 3) == 0) { return 90; }
+        if (std::strncmp(p, "rot270\"", 7) == 0 || std::strncmp(p, "270\"", 4) == 0) { return 270; }
+        if (std::strncmp(p, "rot180\"", 7) == 0 || std::strncmp(p, "180\"", 4) == 0) { return 180; }
+        return 0;
+    }
+
+    static void PollSwitchUHint() {
+        const u64 now = armTicksToNs(armGetSystemTick());
+        if (g_swu_poll_ns != 0 && now - g_swu_poll_ns < UINT64_C(250000000)) { return; }
+        g_swu_poll_ns = now;
+        fs::DirectoryEntryType t = {}, q = {}, q2 = {};
+        const bool folder = R_SUCCEEDED(fs::GetEntryType(std::addressof(t), "sdmc:/config/SwitchU")) && t == fs::DirectoryEntryType_Directory;
+        const bool nsp = R_SUCCEEDED(fs::GetEntryType(std::addressof(q), "sdmc:/atmosphere/contents/0100000000001000/exefs.nsp")) && q == fs::DirectoryEntryType_File;
+        const bool nsp2 = R_SUCCEEDED(fs::GetEntryType(std::addressof(q2), "sdmc:/ams_contents/0100000000001000/exefs.nsp")) && q2 == fs::DirectoryEntryType_File;
+        if (!folder || !(nsp || nsp2)) {
+            g_swu_installed = 0;
+            g_swu_orient = 0;
+            return;
+        }
+        g_swu_installed = 1;
+        static char json[16 * 1024];
+        json[0] = '\0';
+        fs::FileHandle f;
+        size_t n = 0;
+        if (R_SUCCEEDED(fs::OpenFile(std::addressof(f), "sdmc:/config/SwitchU/settings.json", fs::OpenMode_Read))) {
+            s64 fsz = 0;
+            if (R_SUCCEEDED(fs::GetFileSize(std::addressof(fsz), f)) && fsz > 0) {
+                n = static_cast<size_t>(fsz);
+                if (n > sizeof(json) - 1) { n = sizeof(json) - 1; }
+                if (R_FAILED(fs::ReadFile(f, 0, json, n))) { n = 0; }
+            }
+            fs::CloseFile(f);
+        }
+        json[n] = '\0';
+        g_swu_orient = n != 0 ? ParseSwitchUHomeOrient(json) : 0;
+    }
+
+    bool ViewerSwitchUPump(ReportLink link) {
+        PollSwitchUHint();
+        const u64 now = armTicksToNs(armGetSystemTick());
+        if (g_swu_sent_ns != 0 && now - g_swu_sent_ns < UINT64_C(400000000)) { return true; }
+        g_swu_sent_ns = now;
+        struct Hint { u32 version; u8 installed; u8 pad; u16 orient; };
+        static_assert(sizeof(Hint) == 8);
+        const u32 h[8] = { 0x52544653u, 2u | ((8u | 512u | VPadHdrFlag()) << 16), 0, 0, 0, static_cast<u32>(sizeof(Hint)), 0, g_swu_seq++ };
+        Hint hint = {};
+        hint.version = 1;
+        hint.installed = g_swu_installed;
+        hint.orient = g_swu_orient;
+        std::memcpy(g_swu_hdr, h, sizeof(h));
+        std::memcpy(g_swu_body, std::addressof(hint), sizeof(hint));
+        switch (link) {
+            case ReportLink::Stream:  return UsbSendBuffer(g_swu_hdr, sizeof(h), nullptr) && UsbSendBuffer(g_swu_body, sizeof(hint), nullptr);
+            case ReportLink::Net:     return NetSendBuffer(g_swu_hdr, sizeof(h)) && NetSendBuffer(g_swu_body, sizeof(hint));
+            case ReportLink::UsbIdle: return UsbPostWait(g_swu_hdr, sizeof(h), 300) && UsbPostWait(g_swu_body, static_cast<u32>(sizeof(hint)), 300);
+        }
+        return true;
+    }
+
     namespace {
         constinit bool g_usb_released = false;
     }
@@ -1656,6 +1737,7 @@ namespace ams::mitm::applet {
                 }
             }
             static_cast<void>(ViewerReportPump(ReportLink::Net, 64));   /* v0.7.24: Report a problem */
+            static_cast<void>(ViewerSwitchUPump(ReportLink::Net));
             return true;
         }
         if (!UsbReady()) { return false; }
@@ -1694,6 +1776,7 @@ namespace ams::mitm::applet {
         }
         if (const u32 r = g_viewer_reason.load(std::memory_order_relaxed); r != ViewerReason_None) { UsbSendStatus(r); }
         static_cast<void>(ViewerReportPump(ReportLink::UsbIdle, 64));   /* v0.7.24: Report a problem */
+        static_cast<void>(ViewerSwitchUPump(ReportLink::UsbIdle));
         return true;
     }
 

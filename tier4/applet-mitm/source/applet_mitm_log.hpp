@@ -71,6 +71,9 @@ namespace ams::mitm::applet {
     void ViewerWantsReport();
     enum class ReportLink { Stream, Net, UsbIdle };
     bool ViewerReportPump(ReportLink link, u32 max_pieces);
+    /* Tell the viewer whether SwitchU is installed and its saved HOME angle
+     * (settings.json homeOrientation). Old viewers drop the packet. */
+    bool ViewerSwitchUPump(ReportLink link);
 
     /* v0.7.7: an abort that says why first - the line reaches the SD card
      * (every LogLine is flushed) before the console shows the fatal screen.

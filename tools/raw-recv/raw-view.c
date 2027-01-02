@@ -127,6 +127,7 @@
 #define SFT_FLAG_CROP     32u   /* v0.7.16: with H264 - block_h_log2 is the part of the picture the game drew (w << 16 | h) */
 #define SFT_FLAG_CROP_MID 64u   /* v0.7.16: with CROP - that part is in the middle of the picture, not at its top left */
 #define SFT_FLAG_INPUT   128u   /* v0.7.20: this console takes our controller (on every header but plain audio) */
+#define SFT_FLAG_SWITCHU 512u   /* with AUDIO (rate 0): SwitchU installed + HOME angle */
 
 #pragma pack(push, 1)
 typedef struct {
@@ -175,6 +176,11 @@ static int g_lock_aspect_cli = -1;   /* -1 = use prefs; 0/1 from --no-aspect-loc
 /* Picture rotation for Flip-Grip / TATE (degrees CW). Settings chrome stays upright. */
 static int g_orient = 0;             /* 0, 90, 180, 270 */
 static int g_orient_cw = 1;          /* viewer.ini orient_cw=1: 90/270 already use CW labels */
+static int g_orient_manual = 0;      /* last angle the user picked; restored when Follow SwitchU is off */
+static int g_follow_swu = 0;         /* Settings: Follow SwitchU orientation */
+static SDL_atomic_t g_swu_installed; /* 1 while a fresh SwitchU hint says SwitchU is on the card */
+static SDL_atomic_t g_swu_orient;    /* 0 / 90 / 180 / 270 from that hint */
+static Uint64 g_swu_hint_t = 0;      /* SDL_GetTicks64 of the last hint */
 static int g_orient_btn = 0;         /* top-chrome cycle button (off by default: T and Settings do it) */
 /* Bits for which angles the chrome/Y cycle visits: bit0=0°,1=90°,2=180°,3=270°. */
 static int g_orient_cycle = 0x0F;
@@ -812,6 +818,7 @@ static void prefs_load(void)
         if (sscanf(line, "orient_button=%d", &hm) == 1) g_orient_btn = hm != 0;
         if (sscanf(line, "orient_cycle=%d", &hm) == 1) g_orient_cycle = hm & 0x0F;
         if (sscanf(line, "orient_cw=%d", &hm) == 1) g_orient_cw = hm != 0;
+        if (sscanf(line, "follow_switchu_orient=%d", &hm) == 1) g_follow_swu = hm != 0;
         if (sscanf(line, "chromeless=%d", &hm) == 1) g_chromeless = hm != 0;
         if (sscanf(line, "always_on_top=%d", &hm) == 1) g_always_on_top = hm != 0;
         if (sscanf(line, "one_file_recording=%d", &hm) == 1) g_rec_one_file = hm != 0;
@@ -841,10 +848,12 @@ static void prefs_load(void)
         g_orient_cycle = orient_cycle_swap_90_270(g_orient_cycle);
         g_orient_cw = 1;
         g_orient_cycle = orient_sanitize_cycle(g_orient_cycle);
+        g_orient_manual = g_orient;
         prefs_save();
         return;
     }
     g_orient_cycle = orient_sanitize_cycle(g_orient_cycle);
+    g_orient_manual = g_orient;
 }
 
 /* Live CLI playback restores volume without loading unrelated app preferences. */
@@ -937,7 +946,7 @@ static void prefs_save(void)
     prefs_path(path, sizeof(path));
     FILE *f = fopen(path, "w");
     if (!f) return;
-    fprintf(f, "connection=%s\nlast_ip=%s\nstats_overlay=%d\nvsync=%d\nupscaler=%s\nhwdec=%d\nlock_aspect=%d\norientation=%d\norient_button=%d\norient_cycle=%d\norient_cw=%d\nchromeless=%d\nalways_on_top=%d\npicture=%d,%d,%d,%d,%d\n", g_conn == CONN_NET ? "network" : "usb", g_last_ip, g_hud, g_vsync, up_key[g_upscaler], g_hwdec, g_lock_aspect, g_orient, g_orient_btn, g_orient_cycle & 0x0F, g_orient_cw, g_chromeless, g_always_on_top,
+    fprintf(f, "connection=%s\nlast_ip=%s\nstats_overlay=%d\nvsync=%d\nupscaler=%s\nhwdec=%d\nlock_aspect=%d\norientation=%d\norient_button=%d\norient_cycle=%d\norient_cw=%d\nfollow_switchu_orient=%d\nchromeless=%d\nalways_on_top=%d\npicture=%d,%d,%d,%d,%d\n", g_conn == CONN_NET ? "network" : "usb", g_last_ip, g_hud, g_vsync, up_key[g_upscaler], g_hwdec, g_lock_aspect, g_orient_manual, g_orient_btn, g_orient_cycle & 0x0F, g_orient_cw, g_follow_swu, g_chromeless, g_always_on_top,
             g_pic.bright, g_pic.contrast, g_pic.sat, g_pic.gamma10, g_pic.sharp);
     fprintf(f, "volume=%d\n", SDL_AtomicGet(&g_volume));
     fprintf(f, "fsr_sharpness=%d\n", g_fsr_sharpness);
@@ -1362,6 +1371,29 @@ static SDL_SpinLock g_status_lock = 0;
 static sft_status_t g_status;
 static Uint64 g_status_t = 0;
 
+typedef struct { uint32_t version; uint8_t installed; uint8_t pad; uint16_t orient; } sft_switchu_t;
+
+static int orient_deg_ok(int deg)
+{
+    return deg == 0 || deg == 90 || deg == 180 || deg == 270;
+}
+
+static int switchu_hint_fresh(void)
+{
+    return g_swu_hint_t != 0 && SDL_GetTicks64() - g_swu_hint_t < 4000
+        && SDL_AtomicGet(&g_swu_installed);
+}
+
+static void switchu_packet(const uint8_t *d, uint32_t n)
+{
+    if (n < sizeof(sft_switchu_t)) return;
+    sft_switchu_t hint;
+    memcpy(&hint, d, sizeof(hint));
+    SDL_AtomicSet(&g_swu_installed, hint.installed ? 1 : 0);
+    SDL_AtomicSet(&g_swu_orient, orient_deg_ok(hint.orient) ? hint.orient : 0);
+    g_swu_hint_t = SDL_GetTicks64();
+}
+
 static void status_packet(const uint8_t *d, uint32_t n)
 {
     if (n < sizeof(sft_status_t)) return;
@@ -1495,6 +1527,7 @@ static int reader_main(void *arg)
             if (read_exact(abuf, hdr.length, 5000) != (int)hdr.length) continue;
             if (hdr.flags & SFT_FLAG_REPORT) { report_packet(abuf, hdr.length, hdr.height == 1); continue; }   /* v0.7.24 */
             if (hdr.flags & SFT_FLAG_STATUS) { status_packet(abuf, hdr.length); continue; }
+            if (hdr.flags & SFT_FLAG_SWITCHU) { switchu_packet(abuf, hdr.length); continue; }
             audio_packet(abuf, hdr.length, hdr.width, hdr.height);
             rec_audio(abuf, hdr.length, hdr.width, hdr.height, t);
             continue;
@@ -1533,6 +1566,8 @@ static void reader_start(void)
     g_qh = g_qn = 0;
     g_rd_stop = 0;
     SDL_AtomicSet(&g_console_takes_pad, 0);
+    SDL_AtomicSet(&g_swu_installed, 0);
+    g_swu_hint_t = 0;
     key_request();                     /* v0.7.13: tells the console this viewer can ask */
     g_rd = SDL_CreateThread(reader_main, "usb-reader", NULL);
     pad_start();                       /* v0.7.20 */
@@ -2205,13 +2240,40 @@ static void act_rec_one_file(int on)
     fprintf(stderr, "\none file per recording %s\n", g_rec_one_file ? "on" : "off");
 }
 
-static void act_orient_set(int deg)
+static void orient_apply_live(int deg)
 {
-    if (deg != 0 && deg != 90 && deg != 180 && deg != 270) deg = 0;
+    if (!orient_deg_ok(deg)) deg = 0;
     if (g_orient == deg) return;
     const int prev = g_orient;
     g_orient = deg;
     aspect_apply_orient_window(g_paint_win, prev);
+}
+
+static void orient_follow_tick(void)
+{
+    if (g_swu_hint_t != 0 && SDL_GetTicks64() - g_swu_hint_t >= 4000) {
+        SDL_AtomicSet(&g_swu_installed, 0);
+    }
+    if (!g_follow_swu || !switchu_hint_fresh()) return;
+    orient_apply_live(SDL_AtomicGet(&g_swu_orient));
+}
+
+static void act_follow_swu(int on)
+{
+    g_follow_swu = on != 0;
+    if (g_follow_swu) orient_follow_tick();
+    else orient_apply_live(g_orient_manual);
+    prefs_save();
+    hud_toast(g_follow_swu ? "Following SwitchU orientation" : "SwitchU orientation follow off");
+}
+
+static void act_orient_set(int deg)
+{
+    if (deg != 0 && deg != 90 && deg != 180 && deg != 270) deg = 0;
+    g_follow_swu = 0;
+    g_orient_manual = deg;
+    if (g_orient == deg) { prefs_save(); return; }
+    orient_apply_live(deg);
     prefs_save();
     char t[48];
     if (g_orient == 0) snprintf(t, sizeof(t), "Orientation: landscape");
@@ -2221,6 +2283,7 @@ static void act_orient_set(int deg)
 
 static void act_orient_cycle(void)
 {
+    g_follow_swu = 0;
     const int mask = orient_sanitize_cycle(g_orient_cycle);
     const int start = orient_bit_for_deg(g_orient);
     for (int step = 1; step <= 4; step++) {
@@ -2531,6 +2594,7 @@ static void app_events(SDL_Window *win, SDL_Renderer *ren, SDL_Texture *tex)
                    win ? !!(SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS) : -1);
         g_ui_last_loop_ms = now;
     }
+    orient_follow_tick();
     if (g_need_aspect_snap) {
         g_need_aspect_snap = 0;
         aspect_constrain_window(win);
@@ -3934,7 +3998,10 @@ int main(int argc, char **argv)
             if (read_exact(payload, hdr.length, 5000) != (int)hdr.length) continue;
             memset(payload + hdr.length, 0, 64);
             if (g_mp4) t_hdr = t_synth;
-            if (hdr.flags & SFT_FLAG_AUDIO) { rec_audio(payload, hdr.length, hdr.width, hdr.height, t_hdr); continue; }   /* v0.3: sound is the live pipeline's */
+            if (hdr.flags & SFT_FLAG_AUDIO) {
+                if (hdr.flags & SFT_FLAG_SWITCHU) { switchu_packet(payload, hdr.length); continue; }
+                rec_audio(payload, hdr.length, hdr.width, hdr.height, t_hdr); continue;
+            }   /* v0.3: sound is the live pipeline's */
         } else if (!reader_pop(&hdr, &payload, &cap, &t_hdr, g_app ? 50 : 200, &left)) {
             continue;
         }
