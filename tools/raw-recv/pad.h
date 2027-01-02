@@ -396,9 +396,10 @@ static void pad_orient_vec(int32_t *x, int32_t *y)
 {
     if (g_orient == 0 || (!*x && !*y)) return;
     const int32_t ox = *x, oy = *y;
-    if (g_orient == 90) { *x = -oy; *y = ox; }
+    /* Match display CW after the 90/270 label fix in raw-view.c. */
+    if (g_orient == 90) { *x = oy; *y = -ox; }
     else if (g_orient == 180) { *x = -ox; *y = -oy; }
-    else if (g_orient == 270) { *x = oy; *y = -ox; }
+    else if (g_orient == 270) { *x = -oy; *y = ox; }
 }
 
 static void pad_orient_dpad(uint64_t *b)
@@ -410,9 +411,9 @@ static void pad_orient_dpad(uint64_t *b)
     *b &= ~(L | U | R | D);
     const int x = !!(m & R) - !!(m & L), y = !!(m & U) - !!(m & D);
     int nx = x, ny = y;
-    if (g_orient == 90) { nx = -y; ny = x; }
+    if (g_orient == 90) { nx = y; ny = -x; }
     else if (g_orient == 180) { nx = -x; ny = -y; }
-    else if (g_orient == 270) { nx = y; ny = -x; }
+    else if (g_orient == 270) { nx = -y; ny = x; }
     if (nx < 0) *b |= L; else if (nx > 0) *b |= R;
     if (ny > 0) *b |= U; else if (ny < 0) *b |= D;
 }

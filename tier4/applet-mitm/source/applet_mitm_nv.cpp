@@ -8792,6 +8792,7 @@ namespace ams::mitm::applet {
                 }
                 /* v0.7.24: Report a problem - a piece of the log a frame, while asked */
                 if (!ViewerReportPump(ReportLink::Stream, 1)) { why = "USB report send failed (viewer gone?)"; end = StreamEnd::ViewerGone; return true; }
+                static_cast<void>(ViewerSwitchUPump(ReportLink::Stream));
                 const u64 t4 = armTicksToNs(armGetSystemTick());
                 armDCacheFlush(s.x.a + L.off_bits, bytes);
                 std::memcpy(g_stream_stage[parity] + HdrsLen, s.x.a + L.off_bits, bytes);
