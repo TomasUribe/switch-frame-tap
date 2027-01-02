@@ -174,6 +174,7 @@ static int g_lock_aspect = 0;
 static int g_lock_aspect_cli = -1;   /* -1 = use prefs; 0/1 from --no-aspect-lock / --aspect-lock */
 /* Picture rotation for Flip-Grip / TATE (degrees CW). Settings chrome stays upright. */
 static int g_orient = 0;             /* 0, 90, 180, 270 */
+static int g_orient_cw = 1;          /* viewer.ini orient_cw=1: 90/270 already use CW labels */
 static int g_orient_btn = 0;         /* top-chrome cycle button (off by default: T and Settings do it) */
 /* Bits for which angles the chrome/Y cycle visits: bit0=0°,1=90°,2=180°,3=270°. */
 static int g_orient_cycle = 0x0F;
@@ -201,6 +202,22 @@ static int orient_sanitize_cycle(int mask)
     mask |= 1 << orient_bit_for_deg(g_orient);
     mask |= 1; /* landscape */
     if (mask == (1 << orient_bit_for_deg(g_orient))) mask |= 2; /* +90° */
+    return mask & 0x0F;
+}
+/* Old saves used CCW 90/270. Swap those two so the picture and T-cycle stay put. */
+static int orient_swap_90_270(int deg)
+{
+    if (deg == 90) return 270;
+    if (deg == 270) return 90;
+    return deg;
+}
+static int orient_cycle_swap_90_270(int mask)
+{
+    const int bit90 = (mask >> 1) & 1;
+    const int bit270 = (mask >> 3) & 1;
+    mask &= ~0x0A;
+    if (bit90) mask |= 1 << 3;
+    if (bit270) mask |= 1 << 1;
     return mask & 0x0F;
 }
 /* Optional borderless window; drag the client area to move. Default off. */
@@ -774,6 +791,7 @@ static void prefs_load(void)
     prefs_path(path, sizeof(path));
     FILE *f = fopen(path, "r");
     if (!f) return;
+    g_orient_cw = 0;                 /* missing flag: prefs predate CW 90/270 labels */
     char line[256];
     while (fgets(line, sizeof(line), f)) {
         char v[128];
@@ -793,6 +811,7 @@ static void prefs_load(void)
             (hm == 0 || hm == 90 || hm == 180 || hm == 270)) g_orient = hm;
         if (sscanf(line, "orient_button=%d", &hm) == 1) g_orient_btn = hm != 0;
         if (sscanf(line, "orient_cycle=%d", &hm) == 1) g_orient_cycle = hm & 0x0F;
+        if (sscanf(line, "orient_cw=%d", &hm) == 1) g_orient_cw = hm != 0;
         if (sscanf(line, "chromeless=%d", &hm) == 1) g_chromeless = hm != 0;
         if (sscanf(line, "always_on_top=%d", &hm) == 1) g_always_on_top = hm != 0;
         if (sscanf(line, "one_file_recording=%d", &hm) == 1) g_rec_one_file = hm != 0;
@@ -815,6 +834,16 @@ static void prefs_load(void)
         }
     }
     fclose(f);
+    if (!g_orient_cw) {
+        /* One-time: 90↔270 so an update does not turn a saved portrait upside down.
+         * Landscape / 180 stay; a fully-on cycle (all four angles) is unchanged. */
+        g_orient = orient_swap_90_270(g_orient);
+        g_orient_cycle = orient_cycle_swap_90_270(g_orient_cycle);
+        g_orient_cw = 1;
+        g_orient_cycle = orient_sanitize_cycle(g_orient_cycle);
+        prefs_save();
+        return;
+    }
     g_orient_cycle = orient_sanitize_cycle(g_orient_cycle);
 }
 
@@ -908,7 +937,7 @@ static void prefs_save(void)
     prefs_path(path, sizeof(path));
     FILE *f = fopen(path, "w");
     if (!f) return;
-    fprintf(f, "connection=%s\nlast_ip=%s\nstats_overlay=%d\nvsync=%d\nupscaler=%s\nhwdec=%d\nlock_aspect=%d\norientation=%d\norient_button=%d\norient_cycle=%d\nchromeless=%d\nalways_on_top=%d\npicture=%d,%d,%d,%d,%d\n", g_conn == CONN_NET ? "network" : "usb", g_last_ip, g_hud, g_vsync, up_key[g_upscaler], g_hwdec, g_lock_aspect, g_orient, g_orient_btn, g_orient_cycle & 0x0F, g_chromeless, g_always_on_top,
+    fprintf(f, "connection=%s\nlast_ip=%s\nstats_overlay=%d\nvsync=%d\nupscaler=%s\nhwdec=%d\nlock_aspect=%d\norientation=%d\norient_button=%d\norient_cycle=%d\norient_cw=%d\nchromeless=%d\nalways_on_top=%d\npicture=%d,%d,%d,%d,%d\n", g_conn == CONN_NET ? "network" : "usb", g_last_ip, g_hud, g_vsync, up_key[g_upscaler], g_hwdec, g_lock_aspect, g_orient, g_orient_btn, g_orient_cycle & 0x0F, g_orient_cw, g_chromeless, g_always_on_top,
             g_pic.bright, g_pic.contrast, g_pic.sat, g_pic.gamma10, g_pic.sharp);
     fprintf(f, "volume=%d\n", SDL_AtomicGet(&g_volume));
     fprintf(f, "fsr_sharpness=%d\n", g_fsr_sharpness);
